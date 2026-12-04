@@ -31,9 +31,22 @@ export type {
 } from "./user_interactions.js";
 export { forkHyperchartRun, getHyperchartBranch, listHyperchartBranchPage } from "./branches.js";
 export type { ForkBranchOptions, ForkBranchResult } from "./branches.js";
-export { findRewindMatch, rewindHyperchartRun, semanticStatesForRecord } from "./rewind.js";
+export {
+	findRewindMatch,
+	planHyperchartRunRewindToSeq,
+	rewindHyperchartRun,
+	rewindHyperchartRunToSeq,
+	semanticStatesForRecord,
+} from "./rewind.js";
 export type { RunTerminalState } from "../execution/run_outcome.js";
-export type { RewindMode, RewindOptions, RewindResult } from "./rewind.js";
+export type {
+	RewindMode,
+	RewindOptions,
+	RewindResult,
+	RunBranchRewindMove,
+	RunRewindToSeqOptions,
+	RunRewindToSeqPlan,
+} from "./rewind.js";
 export {
 	requestLiveRunnerBranchMove,
 	requestLiveRunnerUserResponse,
