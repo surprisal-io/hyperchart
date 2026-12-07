@@ -808,10 +808,13 @@ function compound(options: {
   states: Record<string, StateCst>;
   transitions?: TransitionMapCst;
   onDone?: string;
+  after?: AfterCst;
 }): CompoundStateCst;
 ```
 
 A compound has one active child. It must contain a direct final child. Outside a parallel region it must route completion through `onDone`.
+
+Optional `after: { delayMs, target }` adds a scope deadline to the compound state (`delayMs` must be a positive integer and `target` must be a sibling of the compound). The timer starts on compound entry, survives internal child transitions and loops without resetting, and is cancelled whenever the compound exits. Firing transitions to `target` and cancels all active descendant work. `after` is not allowed on parallel regions (direct children of `parallel`), `parallel`, `map`, `final`, or messaging states.
 
 ```ts
 pipeline: compound({
@@ -1056,6 +1059,9 @@ Normalization converts Zod to plain JSON Schema in the AST. Runtime validation u
 | `MISSING_ON_DONE` | A completable container has no exit target. |
 | `UNKNOWN_TRANSITION_TARGET` | Transition target is not a sibling at its declaration level. |
 | `UNKNOWN_ON_DONE_TARGET` | `onDone` target does not exist. |
+| `INVALID_AFTER` | `after` is malformed, `delayMs` is not a positive integer, or `target` is empty. |
+| `UNKNOWN_AFTER_TARGET` | `after.target` is not a sibling at its declaration level. |
+| `UNSUPPORTED_AFTER` | `after` was declared on a state kind that does not support deadlines (`parallel`, `map`, parallel regions, `final`, messaging states). |
 | `UNKNOWN_INPUT_RESULT` | `result()` does not name an action state. |
 | `NON_DOMINATED_REF` | A result or artifact producer does not dominate its consumer. |
 | `UNKNOWN_INPUT` | `input()` has no visible declaration. |

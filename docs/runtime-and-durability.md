@@ -299,3 +299,7 @@ A historical `artifactVersion()` read resolves directly to the verified object
 already in the artifact store; it neither creates a workspace copy nor rolls back
 the live filename. There are no new journal record kinds or
 control transitions. See [saved artifact revisions](api/dsl.md#saved-artifact-revisions).
+
+## Compound-state deadlines
+
+A `compound` state with `after: { delayMs, target }` persists two durable facts: `state_timer/started` on entry (before descendant invokes or spawns under that compound) and `state_timer/fired` if the deadline expires before the compound exits. `TimerEffect.firesAt` is `started.timestamp + delayMs`, so stopping and resuming continues counting from the original entry fact and fires immediately when overdue. Descendant transitions and loops leave `projection.compoundTimers[state]` intact; exiting the compound by any route (`onDone`, a compound or ancestor transition, or expiry) clears it and invalidates late timer callbacks via the entry `seqId`. Compounds without `after` write no `state_timer` facts, preserving backward compatibility for existing charts and logs. Disposable checkpoints use projector version 9.

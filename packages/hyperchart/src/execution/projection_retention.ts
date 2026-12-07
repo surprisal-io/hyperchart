@@ -50,7 +50,7 @@ export function compileProjectionRetention(ast: ChartAst): ProjectionRetentionPl
 		if ("target" in node && typeof node.target === "string") {
 			reenterableStates.add(siblingPath(readerPath, node.target));
 		}
-		if (node.kind === "state" && node.after !== undefined) {
+		if ((node.kind === "state" || node.kind === "compound") && node.after !== undefined) {
 			reenterableStates.add(siblingPath(readerPath, node.after.target));
 		}
 		if (node.kind === "parallel") {

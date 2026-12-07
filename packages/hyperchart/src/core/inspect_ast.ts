@@ -1025,7 +1025,7 @@ function transitionEntries(state: Exclude<StateAst, { kind: "final" }>): Hyperch
 	if (state.kind === "compound" || state.kind === "parallel" || state.kind === "map") {
 		entries.push({ event: "onDone", target: siblingStatePath(state.parent, state.onDone) });
 	}
-	if (state.kind === "state" && state.after !== undefined) {
+	if ((state.kind === "state" || state.kind === "compound") && state.after !== undefined) {
 		entries.push({
 			event: `after:${state.after.delayMs}ms`,
 			target: siblingStatePath(state.parent, state.after.target),

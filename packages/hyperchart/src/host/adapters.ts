@@ -1988,9 +1988,10 @@ function closeExitedVisits(
 			continue;
 		}
 		const timedOut =
-			record.type === "state_action" &&
-			record.kind === "timer_fired" &&
-			actionUidKey(record.actionUid) === actionUidKey(pending.actionUid);
+			(record.type === "state_action" &&
+				record.kind === "timer_fired" &&
+				actionUidKey(record.actionUid) === actionUidKey(pending.actionUid)) ||
+			(record.type === "state_timer" && record.kind === "fired" && underScope(pending.actionUid.state, record.state));
 		visit.status = "cancelled";
 		visit.endedAt = record.timestamp;
 		visit.endedReason = timedOut ? "timed_out" : "scope_exit";

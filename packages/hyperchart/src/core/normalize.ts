@@ -783,6 +783,7 @@ function toActorDeclarationAst(
 		}
 		const parent = isPool ? `${placement.path}.$worker` : placement.path;
 		if (raw.kind === "receive") {
+			rejectUnsupportedAfter(raw, "receive", `${parent}.${id}`, pointer, diagnostics, source);
 			if (!isRecord(raw.on) || Object.keys(raw.on).length === 0) {
 				diagnostics.push(
 					diagnostic("INVALID_RECEIVE", "receive() requires a non-empty on map.", `${pointer}/on`, source),
@@ -808,6 +809,7 @@ function toActorDeclarationAst(
 			continue;
 		}
 		if (raw.kind === "send" || raw.kind === "sendBatch" || raw.kind === "call" || raw.kind === "callBatch") {
+			rejectUnsupportedAfter(raw, raw.kind, `${parent}.${id}`, pointer, diagnostics, source);
 			const authoredSelf = isRecord(raw.to) && raw.to.kind === "actorSelf";
 			if (authoredSelf && (raw.kind === "call" || raw.kind === "callBatch")) {
 				diagnostics.push(
@@ -904,6 +906,7 @@ function toActorDeclarationAst(
 			continue;
 		}
 		if (raw.kind === "reply") {
+			rejectUnsupportedAfter(raw, "reply", `${parent}.${id}`, pointer, diagnostics, source);
 			states[id] = {
 				kind: "reply",
 				id,
@@ -2076,6 +2079,7 @@ function collectState(
 				diagnostic("INVALID_FINAL_STATE", "Final state must not define an action.", `${pointer}/action`, source),
 			);
 		}
+		rejectUnsupportedAfter(input, "final", path, pointer, diagnostics, source);
 		const outcome = input.outcome === "failed" ? "failed" : "complete";
 		if (input.outcome !== undefined && input.outcome !== "complete" && input.outcome !== "failed") {
 			diagnostics.push(
@@ -2109,6 +2113,7 @@ function collectState(
 		}
 		const transitions = toTransitionMap(input.transitions, `${pointer}/transitions`, diagnostics, source);
 		const onDone = toOnDone(input.onDone, `${pointer}/onDone`, diagnostics, source);
+		rejectUnsupportedAfter(input, "parallel", path, pointer, diagnostics, source);
 		if (onDone === undefined) {
 			diagnostics.push(diagnostic("MISSING_ON_DONE", `Parallel '${path}' must declare onDone.`, pointer, source));
 		}
@@ -2178,6 +2183,7 @@ function collectState(
 		const onReenter = toOnReenter(input.onReenter, `${pointer}/onReenter`, diagnostics, source, true);
 		const transitions = toTransitionMap(input.transitions, `${pointer}/transitions`, diagnostics, source);
 		const onDone = toOnDone(input.onDone, `${pointer}/onDone`, diagnostics, source);
+		rejectUnsupportedAfter(input, "map", path, pointer, diagnostics, source);
 		if (onDone === undefined) {
 			diagnostics.push(diagnostic("MISSING_ON_DONE", `Map '${path}' must declare onDone.`, pointer, source));
 		}
@@ -2272,6 +2278,7 @@ function collectState(
 					),
 				);
 			}
+			rejectUnsupportedAfter(input, "parallel region", path, pointer, diagnostics, source);
 			states[path] = deepFreeze({
 				kind: "region",
 				id: localId,
@@ -2284,6 +2291,7 @@ function collectState(
 		if (onDone === undefined) {
 			diagnostics.push(diagnostic("MISSING_ON_DONE", `Compound '${path}' must declare onDone.`, pointer, source));
 		}
+		const after = toAfter(input.after, `${pointer}/after`, diagnostics, source);
 		states[path] = deepFreeze({
 			kind: "compound",
 			id: localId,
@@ -2291,6 +2299,7 @@ function collectState(
 			initial: typeof initial === "string" ? initial : "",
 			transitions: transitions ?? {},
 			onDone: onDone ?? "",
+			...(after === undefined ? {} : { after }),
 		} satisfies CompoundStateAst);
 		return;
 	}
@@ -2300,6 +2309,7 @@ function collectState(
 			diagnostics.push(diagnostic("INVALID_REGION", `Region '${path}' must be a compound state.`, pointer, source));
 			return;
 		}
+		rejectUnsupportedAfter(input, input.kind, path, pointer, diagnostics, source);
 		const authoredSelf = isRecord(input.to) && input.to.kind === "actorSelf";
 		const resolvedTarget: ResolvedActorTarget = authoredSelf
 			? { forward: false }
@@ -2819,8 +2829,8 @@ function validateTargets(
 				);
 			}
 		}
-		if (node.kind === "state") {
-			if (node.after !== undefined && !(sibling(node.after.target) in states)) {
+		if ((node.kind === "state" || node.kind === "compound") && node.after !== undefined) {
+			if (!(sibling(node.after.target) in states)) {
 				diagnostics.push(
 					diagnostic(
 						"UNKNOWN_AFTER_TARGET",
@@ -2830,6 +2840,8 @@ function validateTargets(
 					),
 				);
 			}
+		}
+		if (node.kind === "state") {
 			// An artifactOf reference must resolve to exactly one declared artifact.
 			if (node.action.kind !== "user") {
 				const guard = node.action.kind === "agent" ? node.action.validation?.guard : undefined;
@@ -3297,7 +3309,7 @@ function validateInputs(
 				edges.push({ target, pointer: `${pointer}/target` });
 			}
 		}
-		if (node.kind === "state" && node.after !== undefined) {
+		if ((node.kind === "state" || node.kind === "compound") && node.after !== undefined) {
 			const target = sibling(node.after.target);
 			if (target in states) {
 				edges.push({ target, pointer: `${pointer}/after` });
@@ -3628,7 +3640,7 @@ function buildDominanceGraph(
 		) {
 			addEdge(path, siblingTarget(node, node.target));
 		}
-		if (node.kind === "state" && node.after !== undefined) {
+		if ((node.kind === "state" || node.kind === "compound") && node.after !== undefined) {
 			addEdge(path, siblingTarget(node, node.after.target));
 		}
 		if (node.kind === "compound" || node.kind === "region") {
@@ -5301,6 +5313,26 @@ function toTransitionInputs(
 	return bindings;
 }
 
+function rejectUnsupportedAfter(
+	input: Record<string, unknown>,
+	kindLabel: string,
+	statePath: string,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): void {
+	if (input.after !== undefined) {
+		diagnostics.push(
+			diagnostic(
+				"UNSUPPORTED_AFTER",
+				`after is not supported on ${kindLabel} state '${statePath}'; declare after only on action or compound states.`,
+				`${pointer}/after`,
+				source,
+			),
+		);
+	}
+}
+
 function toAfter(
 	input: unknown,
 	path: string,
@@ -5314,9 +5346,9 @@ function toAfter(
 		diagnostics.push(diagnostic("INVALID_AFTER", "after must be an object with delayMs and target.", path, source));
 		return undefined;
 	}
-	if (typeof input.delayMs !== "number" || !Number.isFinite(input.delayMs) || input.delayMs <= 0) {
+	if (typeof input.delayMs !== "number" || !Number.isSafeInteger(input.delayMs) || input.delayMs <= 0) {
 		diagnostics.push(
-			diagnostic("INVALID_AFTER", "after.delayMs must be a positive number.", `${path}/delayMs`, source),
+			diagnostic("INVALID_AFTER", "after.delayMs must be a positive integer.", `${path}/delayMs`, source),
 		);
 		return undefined;
 	}

@@ -292,7 +292,7 @@ Public AST exports:
 | `ChartArgumentAst` | optional serializable `description` and JSON `default` used by launch UIs |
 | `ActionStateAst` | `id`, `parent?`, `action`, `emit?`, `input?`, `transitions`, `after?`, `validate?`, `onReject?`, `onReenter?`, `retries?` |
 | `FinalStateAst` | `id`, `parent?`, `kind: "final"` |
-| `CompoundStateAst` | `id`, `parent?`, `initial`, `transitions`, `onDone` |
+| `CompoundStateAst` | `id`, `parent?`, `initial`, `transitions`, `onDone`, `after?` |
 | `RegionStateAst` | `id`, `parent?`, `initial`, `transitions` |
 | `ParallelStateAst` | `id`, `parent?`, `regions`, `transitions`, `onDone` |
 | `MapStateAst` | `id`, `parent?`, `input?`, `over`, `concurrency?`, `onReenter?`, `initial`, `transitions`, `onDone` |
@@ -385,6 +385,7 @@ type BranchProjection = {
   activeLeaves: StatePath[];
   seqId: number;
   pendingActions: PendingAction[];
+  compoundTimers: Record<StatePath, ActiveCompoundTimer>;
   args?: Readonly<Record<string, unknown>>;
   spawns: Record<StatePath, Readonly<Record<string, unknown>>>;
   inputs: Record<StatePath, Record<string, unknown>>;
@@ -531,6 +532,8 @@ type DurableLogRecord =
   | StateActionCompleteLog
   | StateActionValidatedLog
   | StateActionTimerFiredLog
+  | StateTimerStartedLog
+  | StateTimerFiredLog
   | UserInteractionOpenedLog
   | UserInteractionResolvedLog
   | GateOpenedLog
@@ -565,7 +568,9 @@ Every record carries:
 | `state_action/invoke` | Invocation, action definition, validation policy (guard or explicit `null`), and optional resolved state input. |
 | `state_action/complete` | Claimed completion event and optional resolved state input. |
 | `state_action/validated` | Guard, event, accepted/rejected verdict, and optional resolved state input. |
-| `state_action/timer_fired` | Deadline won the race. |
+| `state_action/timer_fired` | Action deadline won the race. |
+| `state_timer/started` | Compound-state deadline armed on scope entry; timestamp anchors `firesAt`. |
+| `state_timer/fired` | Compound-state deadline expired before the compound exited. |
 | `user_interaction/opened` | Fully rendered durable human interaction, including the resolved state input object when the state declares input. The optional input is informational and excluded from replay identity. |
 | `user_interaction/resolved` | Validated external event that answers one exact opened user interaction. |
 | `gate/opened` | Fully rendered host interaction contract: request event, payload, optional reply schema, action identity, phase, and informational state input. |
@@ -732,10 +737,10 @@ ScriptMachineEvent, ImportedActionEffect, ImportedActionMachineEvent, TimerEffec
 ValidatedMachineEvent, EffectId, MachineEvent, MachineStartEvent, MachineOutput,
 MachineOutputEffect, MachineOutputError, MachineOutputFinal,
 MachineState, RenderedArtifact, UserEffect, GateEffect,
-UserMachineEvent, DurableLogRecord, StateActionInvokeLog,
+UserMachineEvent, DurableLogRecord, StateActionInvokeLog, StateTimerLog, StateTimerStartedLog, StateTimerFiredLog,
 EmitLog, GateLog, GateOpenedLog, GateResolvedLog, OpenedGateLog, ResolvedGateLog,
 ReplayBrokenRecord, ReplayExplanation, ReplaySkippedRecord,
-ReplayStaleRecord, BranchProjection, PendingAction,
+ReplayStaleRecord, ActiveCompoundTimer, BranchProjection, PendingAction,
 ProjectionSkippedRecord, AsyncQueue, MaybeAsyncIterable
 ```
 
