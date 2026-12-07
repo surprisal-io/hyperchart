@@ -4,7 +4,9 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { agent, chart, final, script } from "../packages/hyperchart/src/core/dsl.js";
+import { agent, artifact, artifactOf, chart, final, gate, script } from "../packages/hyperchart/src/core/dsl.js";
+import { inspectChartAst, normalizeChartConfig } from "../packages/hyperchart/src/index.js";
+import { hyperchartRunFromInspectResult } from "../packages/hyperchart/src/host/adapters.js";
 import { storyScenario } from "../packages/hyperchart/src/react/fixtures/story-scenario.js";
 import { RunOverview } from "../packages/hyperchart/src/react/components/inspector/details/RunOverview.js";
 import { StateDetails } from "../packages/hyperchart/src/react/components/inspector/details/StateDetails.js";
@@ -173,6 +175,61 @@ describe("StateDetails", () => {
 		expect(onHighlightRef).toHaveBeenCalledWith('arg("releaseId")');
 		expect(screen.queryByText("Validation guard")).toBeNull();
 		expect(screen.queryByText("Agent")).toBeNull();
+	});
+
+	it("renders artifactOf() gate payload leaves with the selected artifact content type", () => {
+		const normalized = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "gate-artifact-details",
+				initial: "generate",
+				states: {
+					generate: {
+						kind: "state",
+						action: script("node", ["generate.js"], {
+							artifacts: {
+								batch: artifact(
+									"batch.json",
+									z.object({ candidates: z.array(z.object({ id: z.string() })), note: z.string() }),
+								),
+							},
+						}),
+						transitions: { GENERATED: "admit" },
+					},
+					admit: {
+						kind: "state",
+						action: gate({
+							event: "dedup.requested",
+							payload: { candidates: artifactOf("generate", { artifact: "batch", select: "candidates" }) },
+						}),
+						transitions: { ADMITTED: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		if (!normalized.ok) {
+			throw new Error(JSON.stringify(normalized.diagnostics));
+		}
+		const run = hyperchartRunFromInspectResult(inspectChartAst(normalized.ast));
+		const state = run.states.find((candidate) => candidate.id === "admit");
+		if (state === undefined) {
+			throw new Error("gate state missing");
+		}
+		expect(state.gatePayload).toMatchObject({
+			candidates: { kind: "artifactOf", state: "generate", path: "batch.candidates" },
+		});
+		const onHighlightRef = vi.fn();
+		render(createElement(StateDetails, { state, allStates: run.states, onHighlightRef }));
+		const preview = 'artifactOf("generate", { artifact: "batch", select: "candidates" })';
+		const chip = screen.getAllByRole("button", { name: preview }).at(0);
+		if (chip === undefined) {
+			throw new Error("artifactOf chip missing");
+		}
+		fireEvent.pointerEnter(chip);
+		expect(screen.getByRole("tooltip").textContent).toContain("Array");
+		fireEvent.click(chip);
+		expect(onHighlightRef).toHaveBeenCalledWith(preview);
 	});
 
 	it("renders declared emit payload sources and schemas as contracts", () => {

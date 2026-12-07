@@ -200,6 +200,16 @@ export type UserInteractionResolvedLog = {
 
 export type UserInteractionLog = UserInteractionOpenedLog | UserInteractionResolvedLog;
 
+/** Accepted snapshot that one artifactOf() leaf of a gate payload was read from. */
+export type GatePayloadArtifactProvenance = Readonly<{
+	/** Concrete producer occurrence path. */
+	state: StatePath;
+	artifact: string;
+	select?: string;
+	hash: string;
+	size: number;
+}>;
+
 /** Durable, fully rendered host boundary for a chart-level machine gate. */
 export type GateOpenedLog = {
 	type: "gate";
@@ -207,7 +217,14 @@ export type GateOpenedLog = {
 	actionUid: ActionUID;
 	phaseSeqId: number;
 	event: string;
+	// artifactOf() leaves are already replaced by their read content; replay takes them from here
+	// and never reads the artifact store again.
 	payload: JsonValue;
+	/**
+	 * Present only when the payload has artifactOf() leaves: RFC 6901 pointer into `payload` →
+	 * the accepted pin the leaf was read from. Part of replay identity.
+	 */
+	payloadArtifacts?: Readonly<Record<string, GatePayloadArtifactProvenance>>;
 	reply?: SchemaAst;
 	/** Informational durable provenance excluded from replay identity. */
 	input?: ResolvedStateInput;

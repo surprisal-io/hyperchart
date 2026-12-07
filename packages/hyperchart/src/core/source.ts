@@ -1,5 +1,5 @@
-import type { ArtifactVersionAst } from "./types.js";
-import { isInputRef } from "./types.js";
+import type { ArtifactVersionAst, GatePayloadAst } from "./types.js";
+import { isArtifactOfAst, isInputRef } from "./types.js";
 import type {
 	ActionStateAst,
 	ActorDefinitionAst,
@@ -164,7 +164,7 @@ function chartDsl(ast: ChartAst, actorBindings: ReadonlyMap<StatePath, string>):
 	]);
 }
 
-export function hyperchartValueSource(value: import("./types.js").ValueAst): string {
+export function hyperchartValueSource(value: import("./types.js").ValueAst | GatePayloadAst): string {
 	if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
 		return JSON.stringify(value);
 	}
@@ -173,6 +173,9 @@ export function hyperchartValueSource(value: import("./types.js").ValueAst): str
 	}
 	if (isInputRef(value)) {
 		return inputRefDsl(value);
+	}
+	if (isArtifactOfAst(value)) {
+		return artifactOfDsl(value);
 	}
 	return objectDsl(Object.entries(value).map(([key, child]) => [key, hyperchartValueSource(child)]));
 }

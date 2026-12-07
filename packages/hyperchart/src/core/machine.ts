@@ -36,8 +36,9 @@ import type {
 	Templatable,
 	UserActionAst,
 	ValueAst,
+	GatePayloadAst,
 } from "./types.js";
-import { isInputRef } from "./types.js";
+import { gatePayloadArtifactLeaves, isArtifactOfAst, isInputRef, jsonPointerSegment } from "./types.js";
 import type {
 	ActorMessageEnvelope,
 	ActorMessageSource,
@@ -47,6 +48,7 @@ import type {
 	ArtifactPin,
 	DurableLogRecord,
 	DurableRecordDraft,
+	GatePayloadArtifactProvenance,
 } from "./durable_events.js";
 import {
 	actorContextForState,
@@ -198,9 +200,31 @@ export type GateEffect = Readonly<{
 	actionUid: ActionUID;
 	action: GateActionAst;
 	event: string;
-	payload: JsonValue;
+	/** The opened payload; absent while artifactOf() leaves have not been read yet. */
+	payload?: JsonValue;
 	events: readonly string[];
 	reply?: SchemaAst;
+}>;
+
+/** One artifactOf() leaf of a gate payload, bound to the accepted snapshot it must be read from. */
+export type GatePayloadArtifactRead = Omit<RenderedArtifact, "snapshot"> &
+	Readonly<{
+		/** RFC 6901 pointer of the leaf inside the payload. */
+		pointer: string;
+		snapshot: ArtifactPin;
+		name: string;
+		sourceState: StatePath;
+		shape: SchemaAst;
+	}>;
+
+// Before a gate whose payload has artifactOf() leaves can open, the runtime reads each pinned
+// snapshot, validates it against the declared shape, applies `select`, and answers with a
+// `gate_payload` event. The machine then appends gate/opened with the content substituted.
+export type GatePayloadEffect = Readonly<{
+	kind: "gate_payload";
+	id: EffectId;
+	actionUid: ActionUID;
+	artifacts: readonly GatePayloadArtifactRead[];
 }>;
 
 // A command to execute: same completion contract as an agent (events + reply for the parsed
@@ -386,6 +410,7 @@ export type RestoreEffect = Readonly<{
 
 export type Effect =
 	| ActionEffect
+	| GatePayloadEffect
 	| DurableRecordsEffect
 	| ActorEffect
 	| ValidateEffect
@@ -466,6 +491,15 @@ export type ActorEffectMachineEvent = Readonly<{
 	error?: string;
 }>;
 
+// The runtime's answer to a gate_payload effect: per leaf pointer, the pin it read and the value.
+export type GatePayloadMachineEvent = Readonly<{
+	kind: "gate_payload";
+	effectId: EffectId;
+	outcome:
+		| Readonly<{ kind: "resolved"; values: Readonly<Record<string, Readonly<{ hash: string; value: JsonValue }>>> }>
+		| Readonly<{ kind: "failed"; error: string }>;
+}>;
+
 export type MachineStartEvent = Readonly<{
 	kind: "start";
 }>;
@@ -479,7 +513,8 @@ export type MachineEvent =
 	| ValidatedMachineEvent
 	| TimerMachineEvent
 	| ActorEffectMachineEvent
-	| CompletionEffectMachineEvent;
+	| CompletionEffectMachineEvent
+	| GatePayloadMachineEvent;
 
 export type MachineOutput = MachineOutputEffect | MachineOutputFinal | MachineOutputError;
 
@@ -608,16 +643,20 @@ function actionEffectId(actionUid: ActionUID, visitId: number, seqId: number): E
 	return `${actionUidKey(actionUid)}:${visitId}:${seqId}`;
 }
 
-function dueUserInteractionOpens(state: MachineState): RecordAppend[] {
-	return state.projection.pendingActions.flatMap((pending): RecordAppend[] => {
+function dueUserInteractionOpens(state: MachineState): (RecordAppend | GatePayloadEffect)[] {
+	return state.projection.pendingActions.flatMap((pending): (RecordAppend | GatePayloadEffect)[] => {
 		if (pending.phase === "validating" || pending.gateSeqId !== undefined) {
 			return [];
+		}
+		const payloadRead = gatePayloadEffect(state, pending);
+		if (payloadRead !== undefined) {
+			return [payloadRead];
 		}
 		const draft = openedGateDraft(state, pending);
 		if (draft === undefined) {
 			return [];
 		}
-		return [{ kind: "append", id: `gate:open:${pendingEffectId(pending)}`, records: [draft] }];
+		return [{ kind: "append", id: gateOpenEffectId(pending), records: [draft] }];
 	});
 }
 
@@ -653,10 +692,61 @@ export function userInteractionOpenedDraft(
 	};
 }
 
-/** Exact durable rendering for a chart-level host gate. */
+function gateOpenEffectId(pending: PendingAction): EffectId {
+	return `gate:open:${pendingEffectId(pending)}`;
+}
+
+function gatePayloadEffectId(pending: PendingAction): EffectId {
+	return `gate:payload:${pendingEffectId(pending)}`;
+}
+
+function gatePayloadEffect(
+	state: Pick<MachineState, "ast" | "projection">,
+	pending: PendingAction,
+): GatePayloadEffect | undefined {
+	const node = actionStateAtMachine(state.ast, pending.actionUid.state);
+	if (node?.action.kind !== "gate") {
+		return undefined;
+	}
+	const artifacts = gatePayloadArtifactReads(state, node.action.payload, pending.actionUid.state);
+	if (artifacts.length === 0) {
+		return undefined;
+	}
+	return { kind: "gate_payload", id: gatePayloadEffectId(pending), actionUid: pending.actionUid, artifacts };
+}
+
+/**
+ * Bind every artifactOf() leaf of a gate payload to its producer's accepted snapshot. Like other
+ * artifactOf reads this looks up the last accepted occurrence pin, never the workspace file; a
+ * producer without an accepted pinned completion fails closed.
+ */
+function gatePayloadArtifactReads(
+	state: Pick<MachineState, "ast" | "projection">,
+	payload: GatePayloadAst,
+	stateId: StatePath,
+): GatePayloadArtifactRead[] {
+	return gatePayloadArtifactLeaves(payload).map(({ pointer, ref }) => {
+		const read = renderRead(state as MachineState, ref, stateId);
+		const { snapshot, name, sourceState, shape } = read;
+		if (snapshot === undefined || snapshot === "empty" || name === undefined || sourceState === undefined) {
+			throw new Error(`Gate payload in state ${stateId}: artifactOf('${ref.state}') has no accepted snapshot to read`);
+		}
+		if (shape === undefined) {
+			throw new Error(`Gate payload in state ${stateId}: artifact '${name}' of ${sourceState} declares no shape`);
+		}
+		return { ...read, pointer, snapshot, name, sourceState, shape };
+	});
+}
+
+/**
+ * Exact durable rendering for a chart-level host gate. artifactOf() leaves take their content from
+ * `artifactValues` (keyed by payload pointer): the runtime's read on first open, or the recorded
+ * payload when replay checks an existing gate/opened fact.
+ */
 export function gateOpenedDraft(
 	state: Pick<MachineState, "ast" | "projection">,
 	pending: PendingAction,
+	artifactValues: Readonly<Record<string, JsonValue>> = {},
 ): Extract<DurableRecordDraft, { type: "gate"; kind: "opened" }> | undefined {
 	if (pending.phase === "validating") {
 		return undefined;
@@ -665,6 +755,8 @@ export function gateOpenedDraft(
 	if (node?.action.kind !== "gate") {
 		return undefined;
 	}
+	const stateId = pending.actionUid.state;
+	const reads = gatePayloadArtifactReads(state, node.action.payload, stateId);
 	return {
 		type: "gate",
 		kind: "opened",
@@ -673,11 +765,53 @@ export function gateOpenedDraft(
 		...resolvedStateInput(state, pending.actionUid),
 		event: node.action.event,
 		payload: asJsonValue(
-			resolveValueAst(state as MachineState, node.action.payload, pending.actionUid.state),
-			`Gate payload in state ${pending.actionUid.state}`,
+			resolveGatePayload(state as MachineState, node.action.payload, stateId, artifactValues, ""),
+			`Gate payload in state ${stateId}`,
 		),
+		...(reads.length === 0
+			? {}
+			: {
+					payloadArtifacts: Object.fromEntries(
+						reads.map((read): [string, GatePayloadArtifactProvenance] => [
+							read.pointer,
+							{
+								state: read.sourceState,
+								artifact: read.name,
+								...(read.select === undefined ? {} : { select: read.select }),
+								hash: read.snapshot.hash,
+								size: read.snapshot.size,
+							},
+						]),
+					),
+				}),
 		...(node.action.reply === undefined ? {} : { reply: node.action.reply }),
 	};
+}
+
+function resolveGatePayload(
+	state: MachineState,
+	value: GatePayloadAst,
+	stateId: StatePath,
+	artifactValues: Readonly<Record<string, JsonValue>>,
+	pointer: string,
+): unknown {
+	if (isArtifactOfAst(value)) {
+		if (!Object.hasOwn(artifactValues, pointer)) {
+			throw new Error(
+				`Gate payload in state ${stateId}: artifactOf('${value.state}') at '${pointer}' was not read from its accepted snapshot`,
+			);
+		}
+		return artifactValues[pointer];
+	}
+	if (value === null || typeof value !== "object" || isInputRef(value)) {
+		return resolveValueAst(state, value, stateId);
+	}
+	const child = (key: string, entry: GatePayloadAst) =>
+		resolveGatePayload(state, entry, stateId, artifactValues, `${pointer}/${jsonPointerSegment(key)}`);
+	if (Array.isArray(value)) {
+		return value.map((entry: GatePayloadAst, index) => child(String(index), entry));
+	}
+	return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, child(key, entry)]));
 }
 
 // All effects a pending action currently wants: its phase effect, plus — while running under a
@@ -1009,12 +1143,35 @@ function gateInvocationForAction(
 		actionUid,
 		action,
 		event: action.event,
-		payload: asJsonValue(
-			resolveValueAst(state, action.payload, actionUid.state),
-			`Gate payload in state ${actionUid.state}`,
-		),
+		...gateInvocationPayload(state, actionUid, action),
 		events: allowedEventsForAction(state.ast, actionUid.state).filter((event) => event !== "FAILED"),
 		...(action.reply === undefined ? {} : { reply: action.reply }),
+	};
+}
+
+// Once the gate is open its payload is the recorded fact; before that, a payload with artifactOf()
+// leaves has no value yet because only the runtime reads artifact snapshots.
+function gateInvocationPayload(
+	state: MachineState,
+	actionUid: ActionUID,
+	action: GateActionAst,
+): { payload?: JsonValue } {
+	const pending = state.projection.pendingActions.find(
+		(entry) => entry.phase === "running" && entry.actionUid.state === actionUid.state,
+	);
+	const opened =
+		pending?.gateSeqId === undefined ? undefined : state.projection.openUserInteractions[pending.gateSeqId]?.opened;
+	if (opened?.type === "gate") {
+		return { payload: opened.payload };
+	}
+	if (gatePayloadArtifactLeaves(action.payload).length > 0) {
+		return {};
+	}
+	return {
+		payload: asJsonValue(
+			resolveGatePayload(state, action.payload, actionUid.state, {}, ""),
+			`Gate payload in state ${actionUid.state}`,
+		),
 	};
 }
 
@@ -1332,6 +1489,42 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 						];
 			const restores = event.outcome === true ? restoreEffects(validating, event.effectId) : [];
 			return createMachineOutput(state, [...restores, { kind: "append", id: event.effectId, records }]);
+		}
+		case "gate_payload": {
+			const pending = state.projection.pendingActions.find(
+				(entry) =>
+					entry.phase === "running" && entry.gateSeqId === undefined && gatePayloadEffectId(entry) === event.effectId,
+			);
+			// The phase moved on (cancelled, superseded, or already opened): a stale read is ignored.
+			if (pending === undefined) {
+				break;
+			}
+			if (event.outcome.kind === "failed") {
+				return createMachineOutput(state, [
+					{
+						kind: "append",
+						id: `failure:${event.effectId}`,
+						records: [{ type: "failure_intent", origin: pending.actionUid.state, error: event.outcome.error }],
+					},
+				]);
+			}
+			const current = gatePayloadEffect(state, pending);
+			const values = event.outcome.values;
+			if (
+				current === undefined ||
+				current.artifacts.some((read) => values[read.pointer]?.hash !== read.snapshot.hash)
+			) {
+				// The accepted pins moved while the runtime was reading: read the current ones again.
+				state.dispatched.delete(event.effectId);
+				break;
+			}
+			const draft = gateOpenedDraft(
+				state,
+				pending,
+				Object.fromEntries(current.artifacts.map((read) => [read.pointer, values[read.pointer]?.value ?? null])),
+			);
+			assert(draft !== undefined, `Gate payload read for non-gate state ${pending.actionUid.state}`);
+			return createMachineOutput(state, [{ kind: "append", id: gateOpenEffectId(pending), records: [draft] }]);
 		}
 		case "completion_effect": {
 			const pending = state.projection.pendingActions.find(

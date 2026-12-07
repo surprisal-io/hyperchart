@@ -506,10 +506,25 @@ function isOpenedInteraction(value: unknown): value is Record<string, unknown> {
 		isExactRecord(
 			value,
 			["type", "kind", "actionUid", "phaseSeqId", "event", "payload", "seqId", "parentId", "branchId", "timestamp"],
-			["input", "reply"],
+			["input", "reply", "payloadArtifacts"],
 		) &&
 		isNonEmptyString(value.event) &&
-		isJsonValue(value.payload)
+		isJsonValue(value.payload) &&
+		(value.payloadArtifacts === undefined || isGatePayloadArtifacts(value.payloadArtifacts))
+	);
+}
+function isGatePayloadArtifacts(value: unknown): boolean {
+	return (
+		isRecord(value) &&
+		Object.values(value).every(
+			(entry) =>
+				isExactRecord(entry, ["state", "artifact", "hash", "size"], ["select"]) &&
+				isNonEmptyString(entry.state) &&
+				isNonEmptyString(entry.artifact) &&
+				(entry.select === undefined || isNonEmptyString(entry.select)) &&
+				/^[a-f0-9]{64}$/.test(String(entry.hash)) &&
+				isNonNegativeInteger(entry.size),
+		)
 	);
 }
 function isArtifactPins(value: unknown): boolean {
