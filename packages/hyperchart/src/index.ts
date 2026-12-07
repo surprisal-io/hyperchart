@@ -260,8 +260,6 @@ export type {
 	StateActionInvokeLog,
 	StateActionRetryLog,
 	StateTimerFiredLog,
-	StateTimerLog,
-	StateTimerStartedLog,
 	AgentFailureKind,
 	AgentRecoveryMode,
 	AgentRecoveryScope,

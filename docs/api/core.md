@@ -532,7 +532,6 @@ type DurableLogRecord =
   | StateActionCompleteLog
   | StateActionValidatedLog
   | StateActionTimerFiredLog
-  | StateTimerStartedLog
   | StateTimerFiredLog
   | UserInteractionOpenedLog
   | UserInteractionResolvedLog
@@ -569,8 +568,7 @@ Every record carries:
 | `state_action/complete` | Claimed completion event and optional resolved state input. |
 | `state_action/validated` | Guard, event, accepted/rejected verdict, and optional resolved state input. |
 | `state_action/timer_fired` | Action deadline won the race. |
-| `state_timer/started` | Compound-state deadline armed on scope entry; timestamp anchors `firesAt`. |
-| `state_timer/fired` | Compound-state deadline expired before the compound exited. |
+| `state_timer/fired` | Compound-state deadline expired before the compound exited; `anchorSeqId` names the fact the deadline counted from. |
 | `user_interaction/opened` | Fully rendered durable human interaction, including the resolved state input object when the state declares input. The optional input is informational and excluded from replay identity. |
 | `user_interaction/resolved` | Validated external event that answers one exact opened user interaction. |
 | `gate/opened` | Fully rendered host interaction contract: request event, payload, optional reply schema, action identity, phase, and informational state input. |
@@ -737,7 +735,7 @@ ScriptMachineEvent, ImportedActionEffect, ImportedActionMachineEvent, TimerEffec
 ValidatedMachineEvent, EffectId, MachineEvent, MachineStartEvent, MachineOutput,
 MachineOutputEffect, MachineOutputError, MachineOutputFinal,
 MachineState, RenderedArtifact, UserEffect, GateEffect,
-UserMachineEvent, DurableLogRecord, StateActionInvokeLog, StateTimerLog, StateTimerStartedLog, StateTimerFiredLog,
+UserMachineEvent, DurableLogRecord, StateActionInvokeLog, StateTimerFiredLog,
 EmitLog, GateLog, GateOpenedLog, GateResolvedLog, OpenedGateLog, ResolvedGateLog,
 ReplayBrokenRecord, ReplayExplanation, ReplaySkippedRecord,
 ReplayStaleRecord, ActiveCompoundTimer, BranchProjection, PendingAction,

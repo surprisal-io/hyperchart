@@ -423,7 +423,7 @@ function recordText(record: DurableLogRecord): string {
 				? `completion ${record.endpoint}.${record.event} notified`
 				: `completion ${record.endpoint} consumed by ${record.actionUid.state}`;
 		case "state_timer":
-			return record.kind === "started" ? `timer start ${record.state}` : `timer ${record.state}`;
+			return `timer ${record.state}`;
 		case "state_action":
 			switch (record.kind) {
 				case "invoke":

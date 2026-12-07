@@ -795,6 +795,7 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 			return (
 				timer.state === state &&
 				node?.kind === "compound" &&
+				node.after !== undefined &&
 				timer.seqId <= projection.seqId &&
 				projection.activeLeaves.some((leaf) => underScope(leaf, state))
 			);

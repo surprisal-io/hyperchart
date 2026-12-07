@@ -498,11 +498,15 @@ describe("compound.after execution semantics", () => {
 		expect(finalState.projection.activeLeaves).toEqual(["timedOut"]);
 		expect(finalState.projection.compoundTimers).toEqual({});
 		expect(reviewCount).toBe(2);
-		// Exactly ONE state_timer/started and ONE TimerEffect anchored to original entry (1000 + 500).
-		const startedRecords = recorded.filter((r) => r.type === "state_timer" && r.kind === "started");
-		expect(startedRecords).toHaveLength(1);
+		// Exactly ONE TimerEffect, anchored on the first invoke inside the compound (1000 + 500);
+		// the firing names that invoke.
+		const firstInvoke = recorded.find((r) => r.type === "state_action" && r.kind === "invoke");
+		expect(firstInvoke?.timestamp).toBe(1000);
 		expect(timers).toHaveLength(1);
 		expect(timers[0]?.firesAt).toBe(1500);
+		const firedRecords = recorded.filter((r) => r.type === "state_timer");
+		expect(firedRecords).toHaveLength(1);
+		expect(firedRecords[0]?.anchorSeqId).toBe(firstInvoke?.seqId);
 		expect(cancels.map((c) => c.actionUid.state)).toEqual(["pipeline.review"]);
 		expectCleanReplay(ast, recorded);
 	});
@@ -663,8 +667,7 @@ describe("compound.after execution semantics", () => {
 		expect(secondTimer).toBeDefined();
 		expect(firstTimer?.id).not.toBe(secondTimer?.id);
 		expect(secondTimer?.firesAt).toBeGreaterThan(firstTimer?.firesAt ?? Number.POSITIVE_INFINITY);
-		expect(recorded.filter((r) => r.type === "state_timer" && r.kind === "started")).toHaveLength(2);
-		expect(recorded.filter((r) => r.type === "state_timer" && r.kind === "fired")).toHaveLength(0);
+		expect(recorded.filter((r) => r.type === "state_timer")).toHaveLength(0);
 		expectCleanReplay(ast, recorded);
 	});
 
@@ -737,7 +740,6 @@ describe("compound.after execution semantics", () => {
 		expect(executor.cancels.map((uid) => uid.state)).toContain("pipeline.fanout.agentBranch.work");
 
 		const log = await collectHistoryRecords(store, "main");
-		expect(log.some((r) => r.type === "state_timer" && r.kind === "started" && r.state === "pipeline")).toBe(true);
 		expect(log.some((r) => r.type === "state_timer" && r.kind === "fired" && r.state === "pipeline")).toBe(true);
 		expectCleanReplay(ast, log);
 	});
@@ -861,6 +863,7 @@ describe("compound.after execution semantics", () => {
 			const recorded: DurableLogRecord[] = [];
 			let compoundTimerId: string | undefined;
 			let openedCount = 0;
+			let fired = false;
 
 			const runtime = new MockRuntime({
 				ast: interactiveChart,
@@ -874,14 +877,16 @@ describe("compound.after execution semantics", () => {
 							for (const rec of stamped.records) {
 								if ((rec.type === "user_interaction" || rec.type === "gate") && rec.kind === "opened") {
 									openedCount++;
-									if (openedCount === 2 && compoundTimerId !== undefined) {
-										events.push({ kind: "timer", effectId: compoundTimerId });
-									}
 								}
 							}
 						} else if (effect.kind === "timer") {
 							compoundTimerId = effect.id;
 						}
+					}
+					// Both waits are open and the deadline is armed: expire it.
+					if (!fired && openedCount === 2 && compoundTimerId !== undefined) {
+						fired = true;
+						events.push({ kind: "timer", effectId: compoundTimerId });
 					}
 				},
 			});
@@ -965,6 +970,97 @@ describe("compound.after execution semantics", () => {
 		}
 	});
 
+	it("skips a firing that belongs to an earlier visit of a re-entered compound", () => {
+		const ast = make(
+			chart({
+				kind: "chart",
+				id: "compound-stale-firing",
+				initial: "pipeline",
+				states: {
+					pipeline: compound({
+						initial: "work",
+						states: {
+							work: { kind: "state", action: agent("worker"), transitions: { DONE: "finished" } },
+							finished: final(),
+						},
+						transitions: { ABORT: "recover" },
+						onDone: "done",
+						after: { delayMs: 500, target: "timedOut" },
+					}),
+					recover: { kind: "state", action: agent("helper"), transitions: { RETRY: "pipeline" } },
+					timedOut: final(),
+					done: final(),
+				},
+			}),
+		);
+		const workNode = ast.states["pipeline.work"];
+		const recoverNode = ast.states.recover;
+		if (workNode?.kind !== "state" || recoverNode?.kind !== "state") {
+			throw new Error("expected action states");
+		}
+		const base = (seqId: number, timestamp: number) => ({
+			seqId,
+			parentId: seqId === 1 ? null : seqId - 1,
+			branchId: "main",
+			timestamp,
+		});
+		const invokeWork = (seqId: number, timestamp: number): DurableLogRecord => ({
+			type: "state_action",
+			kind: "invoke",
+			actionUid: workNode.action.uid,
+			sessionId: `sess-${seqId}`,
+			definition: workNode.action,
+			...base(seqId, timestamp),
+		});
+		const reentered: DurableLogRecord[] = [
+			invokeWork(1, 1000),
+			{
+				type: "state_action",
+				kind: "complete",
+				actionUid: workNode.action.uid,
+				event: { type: "ABORT" },
+				...base(2, 1100),
+			},
+			{
+				type: "state_action",
+				kind: "invoke",
+				actionUid: recoverNode.action.uid,
+				sessionId: "sess-3",
+				definition: recoverNode.action,
+				...base(3, 1110),
+			},
+			{
+				type: "state_action",
+				kind: "complete",
+				actionUid: recoverNode.action.uid,
+				event: { type: "RETRY" },
+				...base(4, 1200),
+			},
+			invokeWork(5, 1210),
+		];
+
+		// The second visit is anchored on its own invoke, not on the first one.
+		const second = projectBranch(createBranchProjection(ast), ast, reentered);
+		expect(second.compoundTimers).toEqual({ pipeline: { state: "pipeline", seqId: 5, startedAt: 1210 } });
+
+		// A firing of the first visit's deadline lands after re-entry: it must not end the second visit.
+		const staleLog: DurableLogRecord[] = [
+			...reentered,
+			{ type: "state_timer", kind: "fired", state: "pipeline", anchorSeqId: 1, ...base(6, 1500) },
+		];
+		expect(projectBranch(createBranchProjection(ast), ast, staleLog).activeLeaves).toEqual(["pipeline.work"]);
+		const staleReplay = explainReplay(ast, staleLog);
+		expect(staleReplay.broken).toBeUndefined();
+		expect(staleReplay.skipped.map((entry) => entry.seqId)).toEqual([6]);
+
+		// The second visit's own firing does.
+		const liveLog: DurableLogRecord[] = [
+			...reentered,
+			{ type: "state_timer", kind: "fired", state: "pipeline", anchorSeqId: 5, ...base(6, 1710) },
+		];
+		expect(projectBranch(createBranchProjection(ast), ast, liveLog).activeLeaves).toEqual(["timedOut"]);
+	});
+
 	it("resolves races in both directions by journal order (timer wins vs completion wins)", () => {
 		const ast = make(
 			chart({
@@ -996,58 +1092,50 @@ describe("compound.after execution semantics", () => {
 			branchId: "main",
 			timestamp,
 		});
-		const startedRec: DurableLogRecord = {
-			type: "state_timer",
-			kind: "started",
-			state: "pipeline",
-			...base(1, null, 1000),
-		};
 		const invokeRec: DurableLogRecord = {
 			type: "state_action",
 			kind: "invoke",
 			actionUid: workNode.action.uid,
 			sessionId: "sess-1",
 			definition: workNode.action,
-			...base(2, 1, 1010),
+			...base(1, null, 1010),
 		};
 
 		// Direction 1: Timer wins, late completion is skipped and does not resume pipeline.
 		const timerWinsLog: DurableLogRecord[] = [
-			startedRec,
 			invokeRec,
-			{ type: "state_timer", kind: "fired", state: "pipeline", ...base(3, 2, 1500) },
+			{ type: "state_timer", kind: "fired", state: "pipeline", anchorSeqId: 1, ...base(2, 1, 1510) },
 			{
 				type: "state_action",
 				kind: "complete",
 				actionUid: workNode.action.uid,
 				event: { type: "DONE" },
-				...base(4, 3, 1505),
+				...base(3, 2, 1515),
 			},
 		];
 		const proj1 = projectBranch(createBranchProjection(ast), ast, timerWinsLog);
 		expect(proj1.activeLeaves).toEqual(["timedOut"]);
 		const replay1 = explainReplay(ast, timerWinsLog);
 		expect(replay1.broken).toBeUndefined();
-		expect(replay1.skipped.map((s) => s.seqId)).toEqual([4]);
+		expect(replay1.skipped.map((s) => s.seqId)).toEqual([3]);
 
 		// Direction 2: Completion wins, late timer firing is skipped and does not move to timedOut.
 		const completeWinsLog: DurableLogRecord[] = [
-			startedRec,
 			invokeRec,
 			{
 				type: "state_action",
 				kind: "complete",
 				actionUid: workNode.action.uid,
 				event: { type: "DONE" },
-				...base(3, 2, 1495),
+				...base(2, 1, 1495),
 			},
-			{ type: "state_timer", kind: "fired", state: "pipeline", ...base(4, 3, 1500) },
+			{ type: "state_timer", kind: "fired", state: "pipeline", anchorSeqId: 1, ...base(3, 2, 1510) },
 		];
 		const proj2 = projectBranch(createBranchProjection(ast), ast, completeWinsLog);
 		expect(proj2.activeLeaves).toEqual(["done"]);
 		const replay2 = explainReplay(ast, completeWinsLog);
 		expect(replay2.broken).toBeUndefined();
-		expect(replay2.skipped.map((s) => s.seqId)).toEqual([4]);
+		expect(replay2.skipped.map((s) => s.seqId)).toEqual([3]);
 	});
 });
 
@@ -1102,11 +1190,13 @@ describe("compound.after durability, resume, replay, checkpoints, and rewind", (
 		await run1Promise;
 
 		const logAfterStop = await collectHistoryRecords(store, "main");
-		const startedFact = logAfterStop.find((r) => r.type === "state_timer" && r.kind === "started");
+		// The deadline is anchored on the first invoke inside the compound; no timer fact is written.
+		const startedFact = logAfterStop.find((r) => r.type === "state_action" && r.kind === "invoke");
 		expect(startedFact?.timestamp).toBe(10_000);
 		if (startedFact === undefined) {
-			throw new Error("expected state_timer/started record");
+			throw new Error("expected an invoke record");
 		}
+		expect(logAfterStop.some((r) => r.type === "state_timer")).toBe(false);
 
 		// Verify checkpoint save & restore retains compoundTimers faithfully.
 		const restoredWithCheckpoint = await BranchExecution.restore({
@@ -1152,7 +1242,7 @@ describe("compound.after durability, resume, replay, checkpoints, and rewind", (
 		// Remaining time was 50ms (10_500 - 10_450), not a restarted 500ms!
 		expect(elapsedBefore).toBeLessThan(300);
 		const logBefore = await collectHistoryRecords(store, beforeBranch);
-		expect(logBefore.filter((r) => r.type === "state_timer" && r.kind === "started")).toHaveLength(1);
+		expect(logBefore.filter((r) => r.type === "state_timer")).toHaveLength(1);
 		expectCleanReplay(ast, logBefore);
 
 		// Case B: Resume AFTER expiry (at t = 15_000 -> already overdue by 4500ms -> fires immediately).
@@ -1176,7 +1266,7 @@ describe("compound.after durability, resume, replay, checkpoints, and rewind", (
 		}
 		expect(performance.now() - realStartAfter).toBeLessThan(200);
 		const logAfter = await collectHistoryRecords(store, "resume-after");
-		expect(logAfter.filter((r) => r.type === "state_timer" && r.kind === "started")).toHaveLength(1);
+		expect(logAfter.filter((r) => r.type === "state_timer")).toHaveLength(1);
 		expectCleanReplay(ast, logAfter);
 	});
 
@@ -1221,11 +1311,17 @@ describe("compound.after durability, resume, replay, checkpoints, and rewind", (
 			}),
 		);
 
+		const workNode = withAfter.states["pipeline.work"];
+		if (workNode?.kind !== "state") {
+			throw new Error("expected action state");
+		}
 		const log: DurableLogRecord[] = [
 			{
-				type: "state_timer",
-				kind: "started",
-				state: "pipeline",
+				type: "state_action",
+				kind: "invoke",
+				actionUid: workNode.action.uid,
+				sessionId: "sess-1",
+				definition: workNode.action,
 				seqId: 1,
 				parentId: null,
 				branchId: "main",
@@ -1235,6 +1331,7 @@ describe("compound.after durability, resume, replay, checkpoints, and rewind", (
 				type: "state_timer",
 				kind: "fired",
 				state: "pipeline",
+				anchorSeqId: 1,
 				seqId: 2,
 				parentId: 1,
 				branchId: "main",
@@ -1243,9 +1340,10 @@ describe("compound.after durability, resume, replay, checkpoints, and rewind", (
 		];
 
 		expectCleanReplay(withAfter, log);
+		expect(projectBranch(createBranchProjection(withAfter), withAfter, log).activeLeaves).toEqual(["timedOut"]);
 		const brokenReplay = explainReplay(withoutAfter, log);
 		expect(brokenReplay.broken).toMatchObject({ seqId: 2, state: "pipeline" });
-		expect(brokenReplay.broken?.error).toContain("No after transition in compound state pipeline");
+		expect(brokenReplay.broken?.error).toContain("without a compound deadline");
 	});
 
 	it("supports rewind before and after entering a timed compound", async () => {
@@ -1589,13 +1687,9 @@ describe("compound.after nesting", () => {
 					if (effect.kind === "durable_records") {
 						const stamped = stamper.stamp(effect.records, effect.id);
 						recorded.push(...stamped.records);
-						for (const rec of stamped.records) {
-							if (rec.type === "state_timer" && rec.kind === "started") {
-								startedOrder.push(rec.state);
-							}
-						}
 						events.push(stamped.event);
 					} else if (effect.kind === "timer" && "state" in effect) {
+						startedOrder.push(effect.state);
 						timersByState.set(effect.state, effect.id);
 					} else if (effect.kind === "agent") {
 						if (effect.actionUid.state === "items#0.group.work") {
@@ -1810,22 +1904,13 @@ describe("compound.after agent events, inspector, source, graph, typed refs, and
 		}
 		const log: DurableLogRecord[] = [
 			{
-				type: "state_timer",
-				kind: "started",
-				state: "pipeline",
-				seqId: 1,
-				parentId: null,
-				branchId: "main",
-				timestamp: 1000,
-			},
-			{
 				type: "state_action",
 				kind: "invoke",
 				actionUid: workNode.action.uid,
 				sessionId: "sess-1",
 				definition: workNode.action,
-				seqId: 2,
-				parentId: 1,
+				seqId: 1,
+				parentId: null,
 				branchId: "main",
 				timestamp: 1010,
 			},
@@ -1833,10 +1918,11 @@ describe("compound.after agent events, inspector, source, graph, typed refs, and
 				type: "state_timer",
 				kind: "fired",
 				state: "pipeline",
-				seqId: 3,
-				parentId: 2,
+				anchorSeqId: 1,
+				seqId: 2,
+				parentId: 1,
 				branchId: "main",
-				timestamp: 1500,
+				timestamp: 1510,
 			},
 		];
 		const runtimeRun = hyperchartRunFromRuntime(inspected, ast, log, {
@@ -1848,16 +1934,12 @@ describe("compound.after agent events, inspector, source, graph, typed refs, and
 		expect(workInfo?.visitHistory?.[0]).toMatchObject({
 			status: "cancelled",
 			endedReason: "timed_out",
-			endedAt: 1500,
+			endedAt: 1510,
 		});
 
 		// TUI run view formats state_timer records cleanly
 		const tuiView = buildRunView(ast, log, 2000);
-		expect(tuiView.tail.map((entry) => entry.text)).toEqual([
-			"timer start pipeline",
-			"invoke pipeline.work",
-			"timer pipeline",
-		]);
+		expect(tuiView.tail.map((entry) => entry.text)).toEqual(["invoke pipeline.work", "timer pipeline"]);
 	});
 
 	it("preserves backward compatibility: compounds without after emit no state_timer facts", async () => {

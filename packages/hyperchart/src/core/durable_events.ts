@@ -159,21 +159,16 @@ type StateAction =
 	| StateActionRetryLog
 	| StateActionTimerFiredLog;
 
-/** Compound-state deadline armed on scope entry; its timestamp anchors firesAt across restarts. */
-export type StateTimerStartedLog = {
-	type: "state_timer";
-	kind: "started";
-	state: StatePath;
-} & SessionParams;
-
-/** Compound-state deadline expired before the compound exited; target is recomputed from the AST. */
+// A compound's deadline expired before the compound exited. No fact marks the deadline's start:
+// it is anchored on the first work-starting fact (invoke, spawned, or enqueue) accepted inside
+// the compound after entry, and `anchorSeqId` names that fact — and with it the visit this firing
+// belongs to. Like transitions, the target is recomputed from the compound's `after`.
 export type StateTimerFiredLog = {
 	type: "state_timer";
 	kind: "fired";
 	state: StatePath;
+	anchorSeqId: number;
 } & SessionParams;
-
-export type StateTimerLog = StateTimerStartedLog | StateTimerFiredLog;
 
 /** Durable, fully-rendered host boundary for one exact user-action phase. */
 export type UserInteractionOpenedLog = {
@@ -381,7 +376,7 @@ export type DurableLogRecord =
 	| ArgsLog
 	| SpawnedLog
 	| StateAction
-	| StateTimerLog
+	| StateTimerFiredLog
 	| UserInteractionLog
 	| GateLog
 	| EmitLog

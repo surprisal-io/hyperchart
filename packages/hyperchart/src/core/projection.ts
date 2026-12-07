@@ -194,6 +194,9 @@ export type ProjectedCompletion = {
 	consumed?: Readonly<{ actionUid: ActionUID; visitId: number; seqId: number }>;
 };
 
+// A compound deadline counts from the first work-starting fact accepted inside the compound after
+// it was entered (see workStartedIn) — the same anchor an action deadline has in its invoke fact.
+// `seqId` names that fact and therefore this visit of the compound.
 export type ActiveCompoundTimer = Readonly<{
 	state: StatePath;
 	seqId: number;
@@ -206,7 +209,7 @@ export type BranchProjection = {
 	activeLeaves: StatePath[];
 	seqId: number;
 	pendingActions: PendingAction[];
-	/** Active compound-state deadlines keyed by concrete compound state path. */
+	/** Running compound deadlines by concrete compound path; an entry exists only while its visit is active. */
 	compoundTimers: Record<StatePath, ActiveCompoundTimer>;
 	/** Open journal-native user gates keyed by their opened-record seqId. */
 	openUserInteractions: Record<number, OpenProjectedUserInteraction>;
@@ -288,6 +291,7 @@ export function projectBranch(
 	skipped: ProjectionSkippedRecord[] = [],
 ): BranchProjection {
 	for (const record of log) {
+		anchorCompoundDeadlines(projection, ast, record);
 		switch (record.type) {
 			case "session_ref":
 				// No control-state change, just a reference to a persisted runtime session.
@@ -302,7 +306,6 @@ export function projectBranch(
 				assertFailureIntent(projection);
 				projection.failure = { origin: record.origin, error: record.error, seqId: record.seqId };
 				projection.openUserInteractions = {};
-				projection.compoundTimers = {};
 				break;
 			case "actor_created": {
 				const { liveDefinition, logicalOccurrence } = assertActorCreated(projection, ast, record);
@@ -564,14 +567,13 @@ export function projectBranch(
 				projection.spawns[record.path] = record.instances;
 				const keys = canonicalMapKeys(record.instances);
 				const entered = keys.length === 0 ? siblingPath(record.path, node.onDone) : undefined;
-				const exitedScopes = new Set<StatePath>();
-				projection.activeLeaves = [
-					...projection.activeLeaves.filter((leaf) => leaf !== record.path),
+				replaceActiveLeaves(
+					projection,
+					ast,
+					(leaf) => leaf !== record.path,
 					// An empty fan-out completes the map immediately, like a compound reaching final.
-					...(entered === undefined
-						? keys.flatMap((key) => enterState(ast, `${record.path}#${key}`, exitedScopes))
-						: enterState(ast, entered, exitedScopes)),
-				];
+					entered === undefined ? keys.map((key) => `${record.path}#${key}`) : [entered],
+				);
 				if (entered === undefined) {
 					for (const key of keys) {
 						// Finite maps share the occurrence input substrate with explicit actors. The
@@ -582,8 +584,7 @@ export function projectBranch(
 				} else {
 					applyInputsForEntry(projection, ast, entered);
 				}
-				completeParallels(projection, ast, exitedScopes);
-				pruneCompoundTimers(projection, exitedScopes);
+				completeParallels(projection, ast);
 				break;
 			}
 			case "user_interaction":
@@ -747,32 +748,15 @@ export function projectBranch(
 				break;
 			case "state_timer": {
 				const node = nodeAt(ast, record.state);
-				if (record.kind === "started") {
-					if (node?.kind !== "compound") {
-						throw new Error(`Timer start record for non-compound state ${record.state}`);
-					}
-					if (!isScopeActive(projection, record.state)) {
-						recordSkipped(skipped, projection, record, record.state);
-						break;
-					}
-					if (projection.compoundTimers[record.state] !== undefined) {
-						throw new Error(`Duplicate active timer start for compound state ${record.state}`);
-					}
-					projection.compoundTimers[record.state] = {
-						state: record.state,
-						seqId: record.seqId,
-						startedAt: record.timestamp,
-					};
-					break;
+				if (node?.kind !== "compound" || node.after === undefined) {
+					throw new Error(`Timer fired record for state ${record.state} without a compound deadline`);
 				}
-				// Race-loser guard: if the compound already exited (e.g. via onDone or an outer
-				// transition), a late timer firing is a no-op and recorded as skipped.
-				if (!isScopeActive(projection, record.state)) {
+				// Race-loser guard: the firing names one visit of the compound by its anchor. If that
+				// visit already ended — the compound exited, or exited and was entered again — the
+				// firing is a no-op and recorded as skipped.
+				if (projection.compoundTimers[record.state]?.seqId !== record.anchorSeqId) {
 					recordSkipped(skipped, projection, record, record.state);
 					break;
-				}
-				if (projection.compoundTimers[record.state] === undefined) {
-					throw new Error(`No active timer for compound state ${record.state}`);
 				}
 				applyCompoundAfterTransition(projection, ast, record.state, abandoned);
 				break;
@@ -1153,10 +1137,64 @@ function isScopeActive(projection: BranchProjection, scope: StatePath): boolean 
 	return projection.activeLeaves.some((leaf) => underScope(leaf, scope));
 }
 
-function pruneCompoundTimers(projection: BranchProjection, exitedScopes: ReadonlySet<StatePath>): void {
-	for (const timerPath of Object.keys(projection.compoundTimers)) {
-		if (!isScopeActive(projection, timerPath) || [...exitedScopes].some((scope) => underScope(timerPath, scope))) {
-			delete projection.compoundTimers[timerPath];
+// The state whose work this fact starts: an action invoke, a map fan-out, or a mailbox enqueue.
+// These are the facts a leaf produces once it is admitted — a leaf held back by a map's
+// concurrency gate produces none, so its compound's deadline does not run while it waits.
+function workStartedIn(record: DurableLogRecord): StatePath | undefined {
+	switch (record.type) {
+		case "state_action":
+			return record.kind === "invoke" ? record.actionUid.state : undefined;
+		case "spawned":
+			return record.path;
+		case "actor_messages_enqueued":
+			return record.source.producerState;
+		default:
+			return undefined;
+	}
+}
+
+// Arms every enclosing compound deadline that is not running yet. Called once per record, before
+// the record is applied; replaceActiveLeaves is the only place a running deadline is dropped.
+function anchorCompoundDeadlines(projection: BranchProjection, ast: ChartAst, record: DurableLogRecord): void {
+	const started = workStartedIn(record);
+	if (started === undefined) {
+		return;
+	}
+	const unarmed: StatePath[] = [];
+	for (let scope = parentPath(started); scope !== undefined; scope = parentPath(scope)) {
+		const node = nodeAt(ast, scope);
+		if (node?.kind === "compound" && node.after !== undefined && projection.compoundTimers[scope] === undefined) {
+			unarmed.push(scope);
+		}
+	}
+	// A fact for a state that is no longer active is a race loser and starts nothing.
+	if (unarmed.length === 0 || !isScopeActive(projection, started)) {
+		return;
+	}
+	// Outermost first — the order the compounds were entered in.
+	for (const scope of unarmed.reverse()) {
+		projection.compoundTimers[scope] = { state: scope, seqId: record.seqId, startedAt: record.timestamp };
+	}
+}
+
+// The only writer of the active configuration after creation. Compound deadlines live and die
+// with it: a compound entered here begins a new visit and a compound no longer active has none,
+// so in both cases its running deadline is dropped. The next work-starting fact inside a
+// re-entered compound arms a fresh one.
+function replaceActiveLeaves(
+	projection: BranchProjection,
+	ast: ChartAst,
+	keep: (leaf: StatePath) => boolean,
+	targets: readonly StatePath[],
+): void {
+	const entered = new Set<StatePath>();
+	projection.activeLeaves = [
+		...projection.activeLeaves.filter(keep),
+		...targets.flatMap((target) => enterState(ast, target, entered)),
+	];
+	for (const scope of Object.keys(projection.compoundTimers)) {
+		if (entered.has(scope) || !isScopeActive(projection, scope)) {
+			delete projection.compoundTimers[scope];
 		}
 	}
 }
@@ -1291,11 +1329,7 @@ function exitAndEnter(
 	targetPath: StatePath,
 	abandoned: PendingAction[],
 ): void {
-	const exitedScopes = new Set<StatePath>([exitPath]);
-	projection.activeLeaves = [
-		...projection.activeLeaves.filter((leaf) => !underScope(leaf, exitPath)),
-		...enterState(ast, targetPath, exitedScopes),
-	];
+	replaceActiveLeaves(projection, ast, (leaf) => !underScope(leaf, exitPath), [targetPath]);
 	const kept: PendingAction[] = [];
 	for (const pending of projection.pendingActions) {
 		// Main-chart transitions must not abandon an independently active actor-local action.
@@ -1310,8 +1344,7 @@ function exitAndEnter(
 		}
 	}
 	projection.pendingActions = kept;
-	completeParallels(projection, ast, exitedScopes);
-	pruneCompoundTimers(projection, exitedScopes);
+	completeParallels(projection, ast);
 }
 
 // Innermost-first: the leaf that emitted the event handles it, or the closest ancestor declaring
@@ -1381,21 +1414,25 @@ export function allowedEventsForAction(ast: ChartAst, statePath: StatePath): str
 // container through onDone unless that compound owns actors. Actor-owning compounds hold the
 // final leaf until their projected occurrences stop. A final in a region stays as-is: it marks
 // the region complete for the join.
-function enterState(ast: ChartAst, path: StatePath, exitedScopes?: Set<StatePath>): StatePath[] {
+// `entered` collects every compound drilled into — each one begins a new visit.
+function enterState(ast: ChartAst, path: StatePath, entered?: Set<StatePath>): StatePath[] {
 	const node = nodeAt(ast, path);
 	if (node === undefined) {
 		throw new Error(`Unknown state ${path}`);
 	}
 	if (node.kind === "compound" || node.kind === "region") {
-		return enterState(ast, childPath(path, node.initial), exitedScopes);
+		if (node.kind === "compound") {
+			entered?.add(path);
+		}
+		return enterState(ast, childPath(path, node.initial), entered);
 	}
 	if (node.kind === "map") {
 		// The bare map path rests as a placeholder until its spawned fact pins the instances; an
 		// instance path ("#key") drills down like a compound.
-		return lastSegmentKey(path) === undefined ? [path] : enterState(ast, childPath(path, node.initial), exitedScopes);
+		return lastSegmentKey(path) === undefined ? [path] : enterState(ast, childPath(path, node.initial), entered);
 	}
 	if (node.kind === "parallel") {
-		return node.regions.flatMap((region) => enterState(ast, childPath(path, region), exitedScopes));
+		return node.regions.flatMap((region) => enterState(ast, childPath(path, region), entered));
 	}
 	const parent = parentPath(path);
 	if (node.kind === "final" && parent !== undefined) {
@@ -1406,8 +1443,7 @@ function enterState(ast: ChartAst, path: StatePath, exitedScopes?: Set<StatePath
 		if (container.kind === "compound") {
 			const ownsActors = Object.values(ast.actors).some((actor) => actor.owner === templatePath(parent));
 			if (!ownsActors) {
-				exitedScopes?.add(parent);
-				return enterState(ast, siblingPath(parent, container.onDone), exitedScopes);
+				return enterState(ast, siblingPath(parent, container.onDone), entered);
 			}
 		}
 	}
@@ -1418,11 +1454,7 @@ function enterState(ast: ChartAst, path: StatePath, exitedScopes?: Set<StatePath
 // an actor-owning compound completes when its direct final child is held and its created actor
 // occurrences have stopped. Innermost first, repeated together until stable — completing one may
 // complete an outer.
-function completeParallels(
-	projection: BranchProjection,
-	ast: ChartAst,
-	exitedScopes: Set<StatePath> = new Set(),
-): void {
+function completeParallels(projection: BranchProjection, ast: ChartAst): void {
 	for (;;) {
 		const parallel = findCompletedParallel(projection, ast);
 		const compound = findCompletedCompound(projection, ast);
@@ -1433,14 +1465,9 @@ function completeParallels(
 					? parallel
 					: compound;
 		if (done === undefined) {
-			pruneCompoundTimers(projection, exitedScopes);
 			return;
 		}
-		exitedScopes.add(done.path);
-		projection.activeLeaves = [
-			...projection.activeLeaves.filter((leaf) => !underScope(leaf, done.path)),
-			...enterState(ast, done.target, exitedScopes),
-		];
+		replaceActiveLeaves(projection, ast, (leaf) => !underScope(leaf, done.path), [done.target]);
 		applyInputsForEntry(projection, ast, done.target);
 	}
 }

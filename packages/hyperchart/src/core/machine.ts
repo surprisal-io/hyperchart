@@ -338,9 +338,10 @@ export type ValidateEffect = Readonly<{
 }>;
 
 // A deadline racing a running action or active compound: fires at `firesAt` (absolute — the
-// invoke or state_timer/started fact's timestamp plus after.delayMs, so a restarted machine waits
-// only the remaining time). The runtime answers with a `timer` event; whether the firing still
-// matters is the machine's call.
+// anchoring fact's timestamp plus after.delayMs, so a restarted machine waits only the remaining
+// time). An action is anchored on its invoke; a compound on the first work-starting fact inside
+// it. The runtime answers with a `timer` event; whether the firing still matters is the machine's
+// call.
 export type TimerEffect =
 	| Readonly<{
 			kind: "timer";
@@ -535,20 +536,18 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 	// pending action — run it (with a deadline timer, if the state has one), validate its
 	// completion, or deliver the rejection.
 	const completionFailures = dueCompletionLifecycleFailures(state);
-	const unstartedCompounds = unstartedTimedCompounds(state.ast, state.projection);
 	const desired: (Effect | RecordAppend)[] =
 		completionFailures.length > 0
 			? completionFailures
 			: [
 					...dueCompletionNotifications(state),
 					...dueCompletionConsumptions(state),
-					...dueCompoundTimerStarts(unstartedCompounds),
-					...dueSpawns(state, unstartedCompounds),
-					...dueActorCreates(state, unstartedCompounds),
+					...dueSpawns(state),
+					...dueActorCreates(state),
 					...dueActorAdmissionFailures(state),
-					...dueActorEnqueues(state, unstartedCompounds),
+					...dueActorEnqueues(state),
 					...dueActorAccepts(state),
-					...dueInvokes(state, unstartedCompounds).map((actionUid) => invokeAppend(state, actionUid)),
+					...dueInvokes(state).map((actionUid) => invokeAppend(state, actionUid)),
 					...dueUserInteractionOpens(state),
 					...dueActorReplies(state),
 					...dueActorBatchResolutions(state),
@@ -716,37 +715,6 @@ function timerEffectId(pending: PendingAction): EffectId {
 
 function compoundTimerEffectId(timer: ActiveCompoundTimer): EffectId {
 	return `state_timer:${timer.state}:${timer.seqId}`;
-}
-
-function unstartedTimedCompounds(ast: ChartAst, projection: BranchProjection): StatePath[] {
-	const blocked = concurrencyBlockedActionLeaves(ast, projection);
-	const unstarted = new Set<StatePath>();
-	for (const leaf of projection.activeLeaves) {
-		if (blocked.has(leaf)) {
-			continue;
-		}
-		let ancestor = parentPath(leaf);
-		while (ancestor !== undefined) {
-			const node = nodeAt(ast, ancestor);
-			if (node?.kind === "compound" && node.after !== undefined && projection.compoundTimers[ancestor] === undefined) {
-				unstarted.add(ancestor);
-			}
-			ancestor = parentPath(ancestor);
-		}
-	}
-	return [...unstarted].sort((left, right) => left.length - right.length || (left < right ? -1 : left > right ? 1 : 0));
-}
-
-function isBlockedByUnstartedCompoundTimer(path: StatePath, unstarted: readonly StatePath[]): boolean {
-	return unstarted.some((scope) => underScope(path, scope));
-}
-
-function dueCompoundTimerStarts(unstarted: readonly StatePath[]): RecordAppend[] {
-	return unstarted.map((scope) => ({
-		kind: "append",
-		id: `state_timer:start:${scope}`,
-		records: [{ type: "state_timer", kind: "started", state: scope }],
-	}));
 }
 
 function dueCompoundTimers(state: MachineState): TimerEffect[] {
@@ -1539,7 +1507,9 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 					{
 						kind: "append",
 						id: event.effectId,
-						records: [{ type: "state_timer", kind: "fired", state: compoundTimer.state }],
+						records: [
+							{ type: "state_timer", kind: "fired", state: compoundTimer.state, anchorSeqId: compoundTimer.seqId },
+						],
 					},
 				]);
 			}
@@ -1792,12 +1762,12 @@ function findPendingAction(machine: MachineState, effectId: EffectId): PendingAc
 // all parallel regions — the runtime never initiates anything on its own. The id carries no
 // seqId, but between two entries into the same state the action is always pending, so the
 // dispatch marker is dropped in between.
-function dueInvokes(state: MachineState, unstartedCompounds: readonly StatePath[] = []): ActionUID[] {
+function dueInvokes(state: MachineState): ActionUID[] {
 	const blocked = concurrencyBlockedActionLeaves(state.ast, state.projection);
 	const due: ActionUID[] = [];
 	for (const leaf of state.projection.activeLeaves) {
 		const node = nodeAt(state.ast, leaf);
-		if (node?.kind !== "state" || blocked.has(leaf) || isBlockedByUnstartedCompoundTimer(leaf, unstartedCompounds)) {
+		if (node?.kind !== "state" || blocked.has(leaf)) {
 			continue;
 		}
 		// The uid of the invoke carries the INSTANCE path — that is the action's identity in the
@@ -1871,15 +1841,11 @@ export function concurrencyBlockedActionLeaves(ast: ChartAst, projection: Branch
 // A bare map leaf is a placeholder awaiting its fan-out: resolve `over` from the same facts
 // templates render from and pin the keys and items as a spawned fact. Replay reads the fact and
 // never re-resolves — the instances are frozen at birth.
-function dueSpawns(state: MachineState, unstartedCompounds: readonly StatePath[] = []): RecordAppend[] {
+function dueSpawns(state: MachineState): RecordAppend[] {
 	const appends: RecordAppend[] = [];
 	for (const leaf of state.projection.activeLeaves) {
 		const node = nodeAt(state.ast, leaf);
-		if (
-			node?.kind !== "map" ||
-			lastSegmentKey(leaf) !== undefined ||
-			isBlockedByUnstartedCompoundTimer(leaf, unstartedCompounds)
-		) {
+		if (node?.kind !== "map" || lastSegmentKey(leaf) !== undefined) {
 			continue;
 		}
 		const over = resolveRef(state, node.over, leaf);
@@ -1934,13 +1900,10 @@ function ownerOccurrencesForActor(
 	return [...occurrences];
 }
 
-function dueActorCreates(state: MachineState, unstartedCompounds: readonly StatePath[] = []): ActorCreateEffect[] {
+function dueActorCreates(state: MachineState): ActorCreateEffect[] {
 	const effects: ActorCreateEffect[] = [];
 	for (const declaration of Object.values(state.ast.actors)) {
 		for (const owner of ownerOccurrencesForActor(state, declaration)) {
-			if (owner !== undefined && isBlockedByUnstartedCompoundTimer(owner, unstartedCompounds)) {
-				continue;
-			}
 			const logicalOccurrence = actorOccurrencePath(declaration, owner);
 			const generations = projectedActorEndpoints(state.projection)
 				.filter((actor) => actor.logicalOccurrence === logicalOccurrence)
@@ -2052,12 +2015,9 @@ function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
 	return [];
 }
 
-function dueActorEnqueues(state: MachineState, unstartedCompounds: readonly StatePath[] = []): ActorEnqueueEffect[] {
+function dueActorEnqueues(state: MachineState): ActorEnqueueEffect[] {
 	const effects: ActorEnqueueEffect[] = [];
 	for (const { path, node } of messagingStates(state)) {
-		if (isBlockedByUnstartedCompoundTimer(path, unstartedCompounds)) {
-			continue;
-		}
 		if (
 			(node.kind === "call" || node.kind === "callBatch") &&
 			Object.values(state.projection.pendingActorCalls).some((call) => call.callerState === path)
