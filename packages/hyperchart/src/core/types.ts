@@ -536,13 +536,17 @@ export type ArtifactFromCst = Readonly<{
 // selector narrows the read to a field of the file's content — the machine only carries it (it
 // never touches disk); the runtime reads the file, validates it against the declared shape and
 // hands the agent just the selected part.
-export type ArtifactOfCst = {
+//
+// V is a phantom like InputRef's: the TS type of the (selected) artifact content, carried by the
+// typed layer (refs().artifactOf) for gate() payload leaves. Never present at runtime.
+export type ArtifactOfCst<V = unknown> = {
 	kind: "artifactOf";
 	// Absolute path of the producing action state; it must declare artifacts.
 	state: StatePath;
 	artifact?: string;
 	select?: string;
 	ifMissing?: "empty";
+	__value?(value: V): void;
 };
 
 // A fan-in read: the artifact of EVERY instance of a map, addressed by the producer's template
@@ -621,7 +625,7 @@ export type UserActionCst = {
 export type GateActionCst = {
 	kind: "gate";
 	event: string;
-	payload: ValueExpr;
+	payload: GatePayloadExpr;
 	reply?: SchemaCst;
 };
 
@@ -834,6 +838,36 @@ export function isInputRef(value: unknown): value is InputRef {
 	);
 }
 
+/** An artifactOf() leaf inside gate() payload data. */
+export function isArtifactOfAst(value: unknown): value is ArtifactOfAst {
+	return typeof value === "object" && value !== null && "kind" in value && value.kind === "artifactOf";
+}
+
+/**
+ * Every artifactOf() leaf of a gate payload, addressed by its RFC 6901 JSON pointer from the
+ * payload root ("" when the whole payload is one artifact).
+ */
+export function gatePayloadArtifactLeaves(
+	payload: GatePayloadAst,
+	pointer = "",
+): Array<Readonly<{ pointer: string; ref: ArtifactOfAst }>> {
+	if (payload === null || typeof payload !== "object" || isInputRef(payload)) {
+		return [];
+	}
+	if (isArtifactOfAst(payload)) {
+		return [{ pointer, ref: payload }];
+	}
+	const entries: [string, GatePayloadAst][] = Array.isArray(payload)
+		? payload.map((child, index) => [String(index), child])
+		: Object.entries(payload);
+	return entries.flatMap(([key, child]) => gatePayloadArtifactLeaves(child, `${pointer}/${jsonPointerSegment(key)}`));
+}
+
+/** RFC 6901 escaping of one JSON pointer reference token. */
+export function jsonPointerSegment(key: string): string {
+	return key.replaceAll("~", "~0").replaceAll("/", "~1");
+}
+
 // A string with interpolated refs, authored as a tagged template:
 //   t`Report on ${arg("topic")} using ${result("plan", "steps")}`
 // Plain data (strings.length === refs.length + 1), no placeholder grammar to parse; the machine
@@ -859,6 +893,25 @@ export type ValueExpr<T = unknown> =
 	| readonly ValueExpr[];
 
 export type ValueAst = JsonPrimitive | InputRef | Readonly<{ readonly [key: string]: ValueAst }> | readonly ValueAst[];
+
+/**
+ * gate() payload data: a ValueExpr whose leaves may also be artifactOf() refs. When the gate
+ * opens, the runtime replaces each artifactOf leaf with the producer's accepted, shape-validated
+ * JSON content (or its `select` dot-path) read from the pinned snapshot; the resolved payload and
+ * the pins it came from are recorded on the gate/opened fact.
+ */
+export type GatePayloadExpr =
+	| ValueExpr
+	| ArtifactOfCst
+	| { readonly [key: string]: GatePayloadExpr }
+	| readonly GatePayloadExpr[];
+
+export type GatePayloadAst =
+	| JsonPrimitive
+	| InputRef
+	| ArtifactOfAst
+	| Readonly<{ readonly [key: string]: GatePayloadAst }>
+	| readonly GatePayloadAst[];
 
 export type TemplateAst = Readonly<{
 	kind: "template";
@@ -1119,7 +1172,7 @@ export type GateActionAst = Readonly<{
 	kind: "gate";
 	uid: ActionUID;
 	event: string;
-	payload: ValueAst;
+	payload: GatePayloadAst;
 	reply?: SchemaAst;
 }>;
 export type WaitForActionAst = Readonly<{

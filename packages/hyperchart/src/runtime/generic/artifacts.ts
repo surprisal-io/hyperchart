@@ -102,6 +102,11 @@ function artifactPath(artifact: RenderedArtifact, workDir: string): string {
 	return filePath;
 }
 
+/** Parsed JSON content of one artifact revision, narrowed by the read's `select` dot-path. */
+export function selectedArtifactContent(artifact: RenderedArtifact, content: string): unknown {
+	return selectArtifactPath(parseJsonArtifact(content, artifact.path), artifact.select, artifact.path);
+}
+
 function parseJsonArtifact(content: string, artifactPath: string): unknown {
 	try {
 		return JSON.parse(content);

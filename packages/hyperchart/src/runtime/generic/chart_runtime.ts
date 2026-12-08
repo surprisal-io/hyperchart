@@ -4,7 +4,7 @@ import { promises as fsp } from "node:fs";
 import { dirname, join } from "node:path";
 import { actionUidKey } from "../../core/action_uid.js";
 import type { Runtime } from "../runtime.js";
-import type { ChartAst, ChartEvent, GuardOutcome } from "../../core/types.js";
+import type { ChartAst, ChartEvent, GuardOutcome, JsonValue } from "../../core/types.js";
 import type { SchemaRegistryLike } from "../../core/schema_registry.js";
 import type { ArtifactPin, BranchId, DurableLogRecord } from "../../core/durable_events.js";
 import {
@@ -13,13 +13,14 @@ import {
 	type AgentOutcome,
 	type BorrowEffect,
 	type Effect,
+	type GatePayloadEffect,
 	type MachineEvent,
 	type RenderedArtifact,
 	type RenderedEnvValue,
 } from "../../core/machine.js";
 import { ArtifactStore } from "./artifact_store.js";
 import { agentRetryDelayMs, isTransientProviderFailure } from "./agent_retry_backoff.js";
-import { renderedArtifactPath } from "./artifacts.js";
+import { renderedArtifactPath, selectedArtifactContent } from "./artifacts.js";
 import { materializeWorkspaceFromPins } from "./artifact_workspace.js";
 import type { SchemaCheck } from "./schema.js";
 import { createAsyncQueue, type AsyncQueue } from "../../utils/async_queue.js";
@@ -232,6 +233,20 @@ export class ChartRuntime implements Runtime {
 						break;
 					case "waitFor":
 						// Render-only internal action description; never dispatched by the machine.
+						break;
+					case "gate_payload":
+						this.track(
+							this.readGatePayloadArtifacts(effect).then(
+								(values) =>
+									this.send({ kind: "gate_payload", effectId: effect.id, outcome: { kind: "resolved", values } }),
+								(error: unknown) =>
+									this.send({
+										kind: "gate_payload",
+										effectId: effect.id,
+										outcome: { kind: "failed", error: errorMessage(error) },
+									}),
+							),
+						);
 						break;
 					case "agent":
 						this.track(
@@ -720,6 +735,41 @@ export class ChartRuntime implements Runtime {
 		} finally {
 			await fsp.rm(dir, { recursive: true, force: true });
 		}
+	}
+
+	/**
+	 * Read each artifactOf() gate payload leaf from its accepted pin — never the workspace file —
+	 * and validate the stored bytes against the producer's declared shape before selecting.
+	 */
+	private async readGatePayloadArtifacts(
+		effect: GatePayloadEffect,
+	): Promise<Record<string, { hash: string; value: JsonValue }>> {
+		const store = this.artifactStore;
+		if (store === undefined) {
+			throw new Error("Gate payload artifacts require a run artifact store");
+		}
+		const validate = this.options.validateArtifactSnapshot;
+		if (validate === undefined) {
+			throw new Error("Execution did not provide artifact snapshot validation");
+		}
+		const values: Record<string, { hash: string; value: JsonValue }> = {};
+		for (const artifact of effect.artifacts) {
+			const label = `Gate payload artifact '${artifact.name}' of ${artifact.sourceState}`;
+			const bytes = await fsp.readFile(await store.get(artifact.snapshot.hash));
+			if (bytes.byteLength !== artifact.snapshot.size) {
+				throw new Error(`${label}: stored revision has an invalid size`);
+			}
+			const content = bytes.toString("utf8");
+			const check = await validate(artifact, content);
+			if (!check.ok) {
+				throw new Error(`${label}: accepted revision does not match its shape: ${check.errors.join("; ")}`);
+			}
+			values[artifact.pointer] = {
+				hash: artifact.snapshot.hash,
+				value: selectedArtifactContent(artifact, content) as JsonValue,
+			};
+		}
+		return values;
 	}
 
 	/**

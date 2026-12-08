@@ -469,7 +469,13 @@ async function stateVisitWithProjection(
 	if (pending === undefined) {
 		return base;
 	}
-	const invocation = actionEffectInfo(renderPendingActionInvocation(ast, projection, pending));
+	const rendered = actionEffectInfo(renderPendingActionInvocation(ast, projection, pending));
+	// A gate's payload of record is its opened fact (artifactOf() content is only known from it).
+	const openedGate = [...item.records].reverse().find((record) => record.type === "gate" && record.kind === "opened");
+	const invocation =
+		rendered.kind === "gate" && openedGate?.type === "gate" && openedGate.kind === "opened"
+			? { ...rendered, payload: openedGate.payload }
+			: rendered;
 	const inputs = item.invoke.input ?? projection.inputs[item.state];
 	const hasRecordedInput = item.invoke.input !== undefined;
 	const instance = nearestInstance(item.state);
@@ -546,7 +552,11 @@ function actionEffectInfo(effect: ActionEffect): HyperchartVisitInfo["invocation
 		case "user":
 			return { kind: "user", prompt: effect.prompt };
 		case "gate":
-			return { kind: "gate", event: effect.event, payload: effect.payload };
+			return {
+				kind: "gate",
+				event: effect.event,
+				...(effect.payload === undefined ? {} : { payload: effect.payload }),
+			};
 		case "waitFor":
 			return { kind: "waitFor", endpoint: effect.action.from, event: effect.action.event };
 		case "completion_notify":

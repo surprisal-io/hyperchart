@@ -4,7 +4,7 @@ import { z } from "zod";
 import { deepFreeze } from "./dsl.js";
 import { runtimeContractMetadata } from "./schema_contract.js";
 import { getActorRefMetadata, getChartActorRefBinding, getCompletionRefMetadata } from "./typed.js";
-import { isInputRef } from "./types.js";
+import { gatePayloadArtifactLeaves, isArtifactOfAst, isInputRef } from "./types.js";
 import { SchemaRegistry } from "./schema_registry.js";
 import type {
 	ActionStateAst,
@@ -60,6 +60,7 @@ import type {
 	TransitionInputAst,
 	UserActionAst,
 	ValueAst,
+	GatePayloadAst,
 } from "./types.js";
 
 const RESERVED_SYSTEM_EVENTS = new Set(["FAILED"]);
@@ -1330,13 +1331,14 @@ function inferAndValidateActorReplies(
 	return result;
 }
 
-function valueRefs(value: ValueAst | undefined): InputRef[] {
+function valueRefs(value: GatePayloadAst | undefined): InputRef[] {
 	if (
 		value === undefined ||
 		value === null ||
 		typeof value === "string" ||
 		typeof value === "number" ||
-		typeof value === "boolean"
+		typeof value === "boolean" ||
+		isArtifactOfAst(value)
 	) {
 		return [];
 	}
@@ -1396,6 +1398,19 @@ function validateActorIsolation(
 			}
 			for (const [index, emitted] of (node.emit ?? []).entries()) {
 				refs.push(...valueRefs(emitted.payload).map((ref) => ({ ref, pointer: `${pointer}/emit/${index}/payload` })));
+			}
+			if (node.action.kind === "gate") {
+				validateGatePayloadArtifactRefs(
+					(producerPath) => {
+						const producer = states[producerPath];
+						return producer?.kind === "state" ? declaredArtifactsForState(producer) : undefined;
+					},
+					stateId,
+					node.action.payload,
+					`${pointer}/action/payload`,
+					diagnostics,
+					source,
+				);
 			}
 			for (const read of artifactReads(node.action, pointer)) {
 				if (states[read.state]?.kind !== "state") {
@@ -1947,8 +1962,28 @@ function toValueAst(
 	pointer: string,
 	diagnostics: AuthoringDiagnostic[],
 	source: ChartSource,
-	ancestors = new WeakSet<object>(),
 ): ValueAst | undefined {
+	// Without artifact leaves the data AST is exactly a ValueAst.
+	return toDataAst(input, pointer, diagnostics, source, false) as ValueAst | undefined;
+}
+
+function toGatePayloadAst(
+	input: unknown,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): GatePayloadAst | undefined {
+	return toDataAst(input, pointer, diagnostics, source, true);
+}
+
+function toDataAst(
+	input: unknown,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+	allowArtifactOf: boolean,
+	ancestors = new WeakSet<object>(),
+): GatePayloadAst | undefined {
 	if (input === null || typeof input === "string" || typeof input === "boolean") {
 		return input;
 	}
@@ -2001,6 +2036,31 @@ function toValueAst(
 	if (isInputRef(input)) {
 		return toInputRef(input, pointer, diagnostics, source);
 	}
+	if (isRecord(input) && input.kind === "artifactOf" && allowArtifactOf) {
+		if (input.ifMissing !== undefined) {
+			diagnostics.push(
+				diagnostic(
+					"INVALID_GATE_PAYLOAD",
+					"artifactOf() in a gate payload cannot use ifMissing; the gate requires an accepted JSON artifact.",
+					pointer,
+					source,
+				),
+			);
+			return undefined;
+		}
+		return toArtifactOf(input, pointer, diagnostics, source);
+	}
+	if (isRecord(input) && (input.kind === "artifactOf" || input.kind === "joinArtifactOf")) {
+		diagnostics.push(
+			diagnostic(
+				"ARTIFACT_REF_IN_DATA",
+				`${input.kind}() cannot be embedded in runtime data; only gate() payloads accept artifactOf() leaves.`,
+				pointer,
+				source,
+			),
+		);
+		return undefined;
+	}
 	if (ancestors.has(input)) {
 		diagnostics.push(diagnostic("INVALID_ACTOR_VALUE", "Actor values cannot be circular.", pointer, source));
 		return undefined;
@@ -2008,7 +2068,8 @@ function toValueAst(
 	ancestors.add(input);
 	if (Array.isArray(input)) {
 		const values = input.map(
-			(value, index) => toValueAst(value, `${pointer}/${index}`, diagnostics, source, ancestors) ?? null,
+			(value, index) =>
+				toDataAst(value, `${pointer}/${index}`, diagnostics, source, allowArtifactOf, ancestors) ?? null,
 		);
 		ancestors.delete(input);
 		return values;
@@ -2023,9 +2084,10 @@ function toValueAst(
 		ancestors.delete(input);
 		return undefined;
 	}
-	const value: Record<string, ValueAst> = {};
+	const value: Record<string, GatePayloadAst> = {};
 	for (const [name, child] of Object.entries(input)) {
-		value[name] = toValueAst(child, `${pointer}/${escapePointer(name)}`, diagnostics, source, ancestors) ?? null;
+		value[name] =
+			toDataAst(child, `${pointer}/${escapePointer(name)}`, diagnostics, source, allowArtifactOf, ancestors) ?? null;
 	}
 	ancestors.delete(input);
 	return value;
@@ -2677,6 +2739,79 @@ function externallyReadableActorActionState(
 	return undefined;
 }
 
+// A gate payload leaf carries parsed artifact content, not a path: the producer must declare
+// exactly one matching artifact with a JSON shape, and `select` must be a path of that shape.
+function validateGatePayloadArtifactRefs(
+	producerArtifacts: (state: StatePath) => Readonly<Record<string, ArtifactAst>> | undefined,
+	consumer: StatePath,
+	payload: GatePayloadAst,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): void {
+	for (const { pointer: leafPointer, ref } of gatePayloadArtifactLeaves(payload)) {
+		const at = `${pointer}${leafPointer}`;
+		const artifacts = producerArtifacts(ref.state);
+		const names = Object.keys(artifacts ?? {});
+		if (artifacts === undefined || names.length === 0) {
+			diagnostics.push(
+				diagnostic(
+					"UNKNOWN_FILE_SOURCE",
+					`artifactOf in gate payload of '${consumer}' references '${ref.state}', which declares no artifacts.`,
+					at,
+					source,
+				),
+			);
+			continue;
+		}
+		if (ref.artifact === undefined && names.length > 1) {
+			diagnostics.push(
+				diagnostic(
+					"AMBIGUOUS_ARTIFACT",
+					`artifactOf in gate payload of '${consumer}': '${ref.state}' declares several artifacts — name one.`,
+					at,
+					source,
+				),
+			);
+			continue;
+		}
+		const name = ref.artifact ?? names[0];
+		const declared = name === undefined || !Object.hasOwn(artifacts, name) ? undefined : artifacts[name];
+		if (declared === undefined) {
+			diagnostics.push(
+				diagnostic(
+					"UNKNOWN_ARTIFACT",
+					`artifactOf in gate payload of '${consumer}': '${ref.state}' declares no artifact '${ref.artifact}'.`,
+					at,
+					source,
+				),
+			);
+			continue;
+		}
+		if (declared.shape === undefined) {
+			diagnostics.push(
+				diagnostic(
+					"GATE_ARTIFACT_WITHOUT_SHAPE",
+					`artifactOf in gate payload of '${consumer}': artifact '${name}' of '${ref.state}' declares no shape; gate payloads carry parsed JSON content and require artifact(path, shape).`,
+					at,
+					source,
+				),
+			);
+			continue;
+		}
+		if (!schemaHasPath(declared.shape, ref.select)) {
+			diagnostics.push(
+				diagnostic(
+					"UNKNOWN_ARTIFACT_SELECTOR",
+					`artifactOf in gate payload of '${consumer}': select '${ref.select}' does not exist on artifact '${name}' of '${ref.state}'.`,
+					at,
+					source,
+				),
+			);
+		}
+	}
+}
+
 function validateTerminalArtifactRef(
 	states: Record<StatePath, StateAst>,
 	actors: Readonly<Record<StatePath, ActorEndpointDeclarationAst>>,
@@ -2994,6 +3129,21 @@ function validateTargets(
 					states,
 					path,
 					valueRefs(node.action.payload),
+					`${pointer}/action/payload`,
+					diagnostics,
+					source,
+				);
+			}
+			if (node.action.kind === "gate") {
+				validateGatePayloadArtifactRefs(
+					(producerPath) => {
+						const producer = states[producerPath];
+						const actionProducer =
+							producer?.kind === "state" ? producer : externallyReadableActorActionState(actors, producerPath);
+						return actionProducer === undefined ? undefined : declaredArtifactsForState(actionProducer);
+					},
+					path,
+					node.action.payload,
 					`${pointer}/action/payload`,
 					diagnostics,
 					source,
@@ -3606,6 +3756,11 @@ function artifactReads(
 					initialEmpty: declared.source.ifMissing === "empty",
 				});
 			}
+		}
+	}
+	if (action.kind === "gate") {
+		for (const leaf of gatePayloadArtifactLeaves(action.payload)) {
+			reads.push({ state: leaf.ref.state, pointer: `${basePointer}/action/payload${leaf.pointer}` });
 		}
 	}
 	return reads;
@@ -4983,7 +5138,7 @@ function toStateActionAst(
 					diagnostic("INVALID_GATE_OPTION", "gate() does not accept options.", `${path}/options`, source),
 				);
 			}
-			const payload = toValueAst(input.payload, `${path}/payload`, diagnostics, source);
+			const payload = toGatePayloadAst(input.payload, `${path}/payload`, diagnostics, source);
 			const reply = toSchemaAst(input.reply, `${path}/reply`, diagnostics, source, schemaRegistry);
 			const uid: ActionUID = { chart: chartId, state: statePath, action: "gate" };
 			return deepFreeze({

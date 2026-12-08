@@ -321,7 +321,9 @@ Reads a producer's declared artifact. Omit `artifact` only when the producer dec
 reads: [artifactOf("write", { artifact: "report" })]
 ```
 
-For an agent action, the runtime provides the selected file/read. For a script environment variable, an unselected artifact resolves to its path; a selected artifact resolves to the serialized selected value.
+For an agent action, the runtime provides the selected file/read. For a script environment variable, an unselected artifact resolves to its path; a selected artifact resolves to the serialized selected value. As a leaf of a [`gate()` payload](#gateoptions), `artifactOf()` resolves to the parsed JSON content itself (or the `select`ed value), never to a path; there the producer artifact must declare a shape and `ifMissing` is not allowed. With `refs()`, the returned ref carries the artifact's content type (or the selected sub-type) as its value type.
+
+`artifactOf()` and `joinArtifactOf()` are not runtime data elsewhere: inside `emit()`/`notify()` payloads, actor inputs, or messages they are rejected with `ARTIFACT_REF_IN_DATA` instead of being embedded as literal objects.
 
 #### `joinArtifactOf(state, options?)`
 
@@ -641,7 +643,7 @@ The detached runner remains alive while waiting, and only the branch containing 
 ```ts
 function gate(options: {
   event: string;
-  payload: ValueExpr;
+  payload: GatePayloadExpr; // ValueExpr whose leaves may also be artifactOf()
   reply?: z.ZodType;
 }): GateActionCst;
 ```
@@ -661,6 +663,25 @@ select: {
 ```
 
 The machine renders `event`, `payload`, `reply`, action identity, phase identity, and state input into `gate/opened`, then waits without dispatching an executor. Allowed response events remain chart transitions and are derived from the selected AST during admission and replay. A host resolves the opened record through the same runner-controller and offline interaction APIs used for `user()`; an accepted answer writes `gate/resolved` and completes the action. `prompt` and `options` are intentionally invalid on `gate()` because a gate is an application contract, not a human presentation model.
+
+A payload leaf may be `artifactOf(state, { artifact?, select? })`. The gate then carries the producer's accepted artifact content straight to the host, without an adapter action that reads the file:
+
+```ts
+admit: {
+  kind: "state",
+  action: gate({
+    event: "dedup.requested",
+    payload: {
+      batch: artifactOf("generate", { artifact: "batch" }),        // whole parsed JSON content
+      candidates: artifactOf("generate", { artifact: "batch", select: "candidates" }),
+      parentHypothesisId: input("parentHypothesisId"),
+    },
+  }),
+  transitions: { ADMITTED: "route", REJECTED: "done" },
+},
+```
+
+The leaf is read from the producer's accepted snapshot pin (only `validated(true)` completions of guarded actions are accepted), never from the live workspace file. Because the machine performs no filesystem I/O, a gate with artifact leaves opens in two steps: the machine resolves each leaf to its pin, the runtime reads the pinned bytes from the run's artifact store, validates them against the declared shape, applies `select`, and the machine then appends `gate/opened` with the content substituted and a `payloadArtifacts` map recording which pin each leaf came from. Authoring requires the same producer checks as other artifact reads (declared, unambiguous, dominating, actor-local inside actors) plus a declared shape and a `select` path that exists in it. A producer without an accepted pin (for example a runtime without an artifact store), missing or corrupt bytes, or content that no longer matches the shape fail closed: the gate is not opened and the run fails.
 
 Gate coordinates are `(runId, branchId, seqId)`, where `seqId` is the opened record. Allowed event, reply-schema, stale-head, idempotency, conflict, rewind, and sole-writer rules are identical to user interactions. Human interaction scanners and request/receipt files include only `user()` records; hosts discover and resolve `gate()` records through projection, targeted lookup, or controller APIs.
 
@@ -1069,6 +1090,10 @@ Normalization converts Zod to plain JSON Schema in the AST. Runtime validation u
 | `UNKNOWN_FILE_SOURCE` | `artifactOf()` names a state with no artifacts. |
 | `UNKNOWN_ARTIFACT` | The requested artifact name does not exist. |
 | `AMBIGUOUS_ARTIFACT` | Artifact name was omitted for a multi-artifact producer. |
+| `GATE_ARTIFACT_WITHOUT_SHAPE` | A `gate()` payload `artifactOf()` leaf names an artifact without a declared shape. |
+| `UNKNOWN_ARTIFACT_SELECTOR` | A `gate()` payload `artifactOf()` leaf selects a path that is not in the artifact shape. |
+| `INVALID_GATE_PAYLOAD` | A `gate()` payload is missing, or an `artifactOf()` leaf uses `ifMissing`. |
+| `ARTIFACT_REF_IN_DATA` | `artifactOf()`/`joinArtifactOf()` was embedded in runtime data other than a `gate()` payload. |
 | `INVALID_MAP_REF` | A map-only ref is used outside a valid map scope. |
 | `INVALID_VISIT_REF` | `visit()` does not name an action state. |
 | `RESERVED_FAILED_TRANSITION` | An authored transition attempts to route global fail-fast `FAILED`. |

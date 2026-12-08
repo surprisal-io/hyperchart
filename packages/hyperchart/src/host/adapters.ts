@@ -1876,6 +1876,11 @@ function runtimeVisitHistories(
 			if (visit !== undefined && record.input !== undefined) {
 				visit.inputs = { ...record.input };
 			}
+			// The opened fact is the payload of record, including artifactOf() content the invoke-time
+			// rendering could not know.
+			if (visit !== undefined && record.type === "gate" && visit.invocation.kind === "gate") {
+				visit.invocation = { ...visit.invocation, payload: record.payload };
+			}
 			continue;
 		}
 		if ((record.type === "user_interaction" || record.type === "gate") && record.kind === "resolved") {
@@ -2055,7 +2060,11 @@ function visitInvocationInfo(effect: ActionEffect): HyperchartVisitInvocationInf
 		case "user":
 			return { kind: "user", prompt: effect.prompt };
 		case "gate":
-			return { kind: "gate", event: effect.event, payload: effect.payload };
+			return {
+				kind: "gate",
+				event: effect.event,
+				...(effect.payload === undefined ? {} : { payload: effect.payload }),
+			};
 		case "waitFor":
 			return { kind: "waitFor", endpoint: effect.action.from, event: effect.action.event };
 		case "completion_notify":

@@ -299,17 +299,23 @@ type Refs<Args, Results, Files, Maps, Inputs, Actors, Completions> = {
 			path: P,
 		): InputRef<ValueAt<Results[S], P>>;
 	};
+	// The phantom value type is the artifact's declared content (or the selected sub-value); gate()
+	// payloads receive exactly that value.
 	artifactOf: {
-		<S extends keyof Files & string>(state: S): ArtifactOfCst;
+		<S extends keyof Files & string>(state: S): ArtifactOfCst<Files[S][keyof Files[S]]>;
 		<S extends keyof Files & string, A extends keyof Files[S] & string>(
 			state: S,
-			opts: { artifact: A; select?: Paths<Files[S][A]> & string; ifMissing?: "empty" },
-		): ArtifactOfCst;
-		// single-artifact convenience: select checked against the (union of) content types
-		<S extends keyof Files & string>(
+			opts: { artifact: A; ifMissing?: "empty" },
+		): ArtifactOfCst<Files[S][A]>;
+		<S extends keyof Files & string, A extends keyof Files[S] & string, P extends Paths<Files[S][A]> & string>(
 			state: S,
-			opts: { select: Paths<Files[S][keyof Files[S]]> & string; ifMissing?: "empty" },
-		): ArtifactOfCst;
+			opts: { artifact: A; select: P; ifMissing?: "empty" },
+		): ArtifactOfCst<ValueAt<Files[S][A], P>>;
+		// single-artifact convenience: select checked against the (union of) content types
+		<S extends keyof Files & string, P extends Paths<Files[S][keyof Files[S]]> & string>(
+			state: S,
+			opts: { select: P; ifMissing?: "empty" },
+		): ArtifactOfCst<ValueAt<Files[S][keyof Files[S]], P>>;
 	};
 	joinArtifactOf: {
 		<S extends keyof Files & string>(state: S): JoinArtifactOfCst;

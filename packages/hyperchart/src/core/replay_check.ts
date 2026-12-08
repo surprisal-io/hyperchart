@@ -1,5 +1,5 @@
 import { actionUidKey } from "./action_uid.js";
-import type { DurableLogRecord, DurableRecordDraft } from "./durable_events.js";
+import type { DurableLogRecord, DurableRecordDraft, GateOpenedLog } from "./durable_events.js";
 import {
 	actorContextForState,
 	actorGenerationPath,
@@ -15,7 +15,7 @@ import {
 	projectedActorEndpoint,
 	type ProjectionSkippedRecord,
 } from "./projection.js";
-import type { ActionUID, ChartAst, StatePath } from "./types.js";
+import type { ActionUID, ChartAst, JsonValue, StatePath } from "./types.js";
 import { gateOpenedDraft, userInteractionOpenedDraft } from "./machine.js";
 
 export type ReplayBrokenRecord = Readonly<{
@@ -182,7 +182,7 @@ function staleRecordsFor(
 		}
 		const expected =
 			record.type === "gate"
-				? gateOpenedDraft({ ast, projection }, pending)
+				? expectedGateOpened(ast, projection, pending, record)
 				: userInteractionOpenedDraft({ ast, projection }, pending);
 		// Resolved gate input is durable informational provenance for consumers, not replay identity.
 		// Omitting it preserves old opened records, while all pre-existing rendered-contract checks remain exact.
@@ -479,6 +479,48 @@ function sameActionUid(left: ActionUID, right: ActionUID): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// artifactOf() payload leaves are facts read once from the artifact store: replay takes their
+// values from the record, while the leaf positions and the pins they name must still match the
+// current chart and the accepted snapshots in this ancestry.
+function expectedGateOpened(
+	ast: ChartAst,
+	projection: BranchProjection,
+	pending: BranchProjection["pendingActions"][number],
+	record: GateOpenedLog,
+): Extract<DurableRecordDraft, { type: "gate"; kind: "opened" }> | undefined {
+	const recordedValues: Record<string, JsonValue> = {};
+	for (const pointer of Object.keys(record.payloadArtifacts ?? {})) {
+		const value = jsonValueAtPointer(record.payload, pointer);
+		if (value !== undefined) {
+			recordedValues[pointer] = value;
+		}
+	}
+	try {
+		return gateOpenedDraft({ ast, projection }, pending, recordedValues);
+	} catch {
+		// The current chart no longer renders this gate (for example its artifact source changed).
+		return undefined;
+	}
+}
+
+function jsonValueAtPointer(value: JsonValue, pointer: string): JsonValue | undefined {
+	if (pointer === "") {
+		return value;
+	}
+	let current: JsonValue | undefined = value;
+	for (const token of pointer.slice(1).split("/")) {
+		const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
+		if (Array.isArray(current)) {
+			current = current[Number(key)];
+		} else if (current !== null && typeof current === "object" && Object.hasOwn(current, key)) {
+			current = (current as { readonly [key: string]: JsonValue })[key];
+		} else {
+			return undefined;
+		}
+	}
+	return current;
 }
 
 function openedComparable(record: Extract<DurableLogRecord | DurableRecordDraft, { kind: "opened" }>) {

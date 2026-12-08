@@ -23,8 +23,9 @@ import type {
 	TemplateAst,
 	TransitionInputAst,
 	ValueAst,
+	GatePayloadAst,
 } from "./types.js";
-import { isInputRef } from "./types.js";
+import { isArtifactOfAst, isInputRef } from "./types.js";
 
 export type HyperchartInspectAgentDefaults = {
 	description?: string;
@@ -1077,12 +1078,15 @@ function actionRefs(action: StateActionAst): HyperchartInspectRef[] {
 	return uniqueRefs(refs);
 }
 
-function inspectValue(value: ValueAst): HyperchartInspectValue {
+function inspectValue(value: ValueAst | GatePayloadAst): HyperchartInspectValue {
 	if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
 		return value;
 	}
 	if (isInputRef(value)) {
 		return inputRefInfo(value);
+	}
+	if (isArtifactOfAst(value)) {
+		return artifactReadRefInfo(value);
 	}
 	if (Array.isArray(value)) {
 		return value.map(inspectValue);
@@ -1090,7 +1094,7 @@ function inspectValue(value: ValueAst): HyperchartInspectValue {
 	return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, inspectValue(child)]));
 }
 
-function appendValueRefs(refs: HyperchartInspectRef[], value: ValueAst): void {
+function appendValueRefs(refs: HyperchartInspectRef[], value: ValueAst | GatePayloadAst): void {
 	if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
 		return;
 	}
@@ -1098,9 +1102,23 @@ function appendValueRefs(refs: HyperchartInspectRef[], value: ValueAst): void {
 		refs.push(inputRefInfo(value));
 		return;
 	}
+	if (isArtifactOfAst(value)) {
+		refs.push(artifactReadRefInfo(value));
+		return;
+	}
 	for (const child of Array.isArray(value) ? value : Object.values(value)) {
 		appendValueRefs(refs, child);
 	}
+}
+
+function artifactReadRefInfo(value: ArtifactOfAst | JoinArtifactOfAst): HyperchartInspectRef {
+	const path = [value.artifact, value.kind === "artifactOf" ? value.select : undefined].filter(Boolean).join(".");
+	return {
+		kind: value.kind,
+		preview: artifactRefPreview(value),
+		state: value.state,
+		...(path === "" ? {} : { path }),
+	};
 }
 
 function appendReadRefs(
@@ -1122,13 +1140,7 @@ function appendReadRefs(
 		return;
 	}
 	if (value.kind === "artifactOf" || value.kind === "joinArtifactOf") {
-		const path = [value.artifact, value.kind === "artifactOf" ? value.select : undefined].filter(Boolean).join(".");
-		refs.push({
-			kind: value.kind,
-			preview: artifactRefPreview(value),
-			state: value.state,
-			...(path === "" ? {} : { path }),
-		});
+		refs.push(artifactReadRefInfo(value));
 		return;
 	}
 	appendTemplateRefs(refs, value);

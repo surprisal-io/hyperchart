@@ -173,7 +173,7 @@ The Pi package adds files that are useful but not semantic history:
 | journal `state_action/{invoke,complete,validated}` | executor action phase fact plus the resolved state input object when declared; the optional copy is informational and replay-compatible with old records |
 | journal `user_interaction/opened` | fully rendered durable human interaction plus informational state input; its record seqId is the external interaction identity |
 | journal `user_interaction/resolved` | validated external input that directly completes the user action |
-| journal `gate/opened` | fully rendered host request event/payload/reply contract plus informational state input; its record seqId is the external interaction identity |
+| journal `gate/opened` | fully rendered host request event/payload/reply contract plus informational state input; `artifactOf()` payload leaves carry content read once from their accepted pins, recorded in `payloadArtifacts`; its record seqId is the external interaction identity |
 | journal `gate/resolved` | validated external input that directly completes the host gate |
 | journal `emit` | inert ordered domain event and resolved JSON payload appended with accepted completion |
 | `user-interactions/<branchId>/<seqId>/receipts/*.json` | non-semantic per-host/session presentation claims and confirmations |
@@ -286,6 +286,16 @@ Replay validates the FIFO head, that the durably selected worker was idle and re
 Completion facts snapshot declared action artifacts before validation, but guarded snapshots remain provisional. Only `validated(true)` promotes that completion's pins into accepted ancestry. A rejection preserves provisional bytes for retry/recovery of the same invocation on its originating branch; forks inherit accepted pins only. Unguarded completions retain immediate acceptance. A guard's `artifactOf` read of its own action resolves the working output, never a stale accepted revision. Guard-produced auxiliary files retain their existing validation-only behavior; this does not introduce a second artifact publication channel.
 
 Projection checkpoints use projector version 4; earlier caches are discarded and existing completion/verdict facts rebuild this distinction without journal changes. Old guarded completions are interpreted according to their recorded verdicts, not revalidated. Workspace overlays are recovery state, not accepted history. Artifact bytes/pins are outside the control-flow TLA state space; the acceptance transition corresponds to its existing successful-validation transition, exercised by runtime replay/fork tests.
+
+### Artifact content in gate payloads
+
+A `gate()` payload may contain `artifactOf()` leaves. Synchronous machine code still performs no filesystem I/O, so such a gate opens through one extra runtime round-trip:
+
+1. While the gate phase is running and unopened, the machine binds every leaf to the producer's accepted occurrence pin from `artifactVersions` (the same lookup as other `artifactOf` reads; a provisional guarded completion is never visible) and emits a `gate_payload` effect listing `{ pointer, path, name, sourceState, shape, select, snapshot }` per leaf. A producer without an accepted pinned completion fails closed.
+2. The runtime reads each pinned object from the run artifact store (verifying hash and size), validates the stored bytes against the declared shape, applies `select`, and answers with a `gate_payload` machine event carrying `{ hash, value }` per pointer, or a failure. A failure appends `failure_intent` for the gate state.
+3. The machine checks that every returned hash still equals the current accepted pin (otherwise it re-reads), then appends `gate/opened` with the values substituted into `payload` and `payloadArtifacts: { "<RFC 6901 pointer>": { state, artifact, select?, hash, size } }`.
+
+Gates without artifact leaves keep the previous single-step append and record shape. The leaf values are durable facts of `gate/opened`: projection, `explainReplay()`, the inspector, and host adapters take them from the record and never read the artifact store. `explainReplay()` re-renders every non-artifact part of the payload exactly as before and compares `payloadArtifacts` against the leaf positions of the current chart and the pins accepted in the replayed ancestry; a different producer, artifact, selector, or pin reports `gate_contract_changed`. Projection checkpoints accept the optional field without a projector version change because existing records are unaffected.
 
 A fork at a pending or rejected guarded completion must produce a fresh branch-local completion before it can accept the result. Foreign provisional validation is rejected before invoking the guard; inherited rejection feedback requests local artifacts. The declared `onReject` resume/restart policy and retry budget apply normally, including fail-closed exhaustion at `retries: 0`. Projection rejects a foreign positive verdict rather than pairing its result with older accepted bytes. No retry budget or invocation identity is reset implicitly.
 
