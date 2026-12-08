@@ -446,7 +446,18 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 		["states", statesDsl(ast, path, actorBindings)],
 		["transitions", transitionsDsl(state.transitions)],
 		...(state.kind === "compound"
-			? ([["onDone", stringDsl(state.onDone)]] as Array<[string, string | undefined]>)
+			? ([
+					["onDone", stringDsl(state.onDone)],
+					[
+						"after",
+						state.after === undefined
+							? undefined
+							: objectDsl([
+									["delayMs", String(state.after.delayMs)],
+									["target", stringDsl(state.after.target)],
+								]),
+					],
+				] as Array<[string, string | undefined]>)
 			: []),
 	])})`;
 }

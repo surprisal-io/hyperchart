@@ -259,6 +259,7 @@ export type {
 	SelectedBranchHandle,
 	StateActionInvokeLog,
 	StateActionRetryLog,
+	StateTimerFiredLog,
 	AgentFailureKind,
 	AgentRecoveryMode,
 	AgentRecoveryScope,
@@ -284,6 +285,7 @@ export type {
 } from "./core/replay_check.js";
 export { createBranchProjection, isFinalState, projectBranch } from "./core/projection.js";
 export type {
+	ActiveCompoundTimer,
 	BranchProjection,
 	PendingAction,
 	PendingActorCall,

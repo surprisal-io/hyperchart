@@ -236,7 +236,7 @@ Accepted facts are not revalidated during replay. Changing validator code can th
 
 ## Deadlines
 
-Add a deadline to an action state:
+Add a deadline to an action state or a `compound` state:
 
 ```ts
 after: {
@@ -245,9 +245,13 @@ after: {
 }
 ```
 
-The timer begins when the action invoke fact is accepted. If the action is still running when the deadline fires, the chart transitions to the target and asks the runtime to cancel the action.
+`delayMs` must be a positive integer, and `target` must name a sibling state at the declaration level. `after` is an internal machine transition — it is not added to an action's allowed completion events, so agents cannot choose it.
 
-The timer covers action execution, not validation after a completion claim has arrived.
+On an **action state**, the timer begins when the action invoke fact is accepted. If the action is still running when the deadline fires, the chart transitions to `target` and asks the runtime to cancel the action. The action timer covers action execution, not validation after a completion claim has arrived.
+
+On a **`compound` state**, the timer begins with the first work started inside the compound after it is entered (anchored to that durable record: an action `invoke`, a map `spawned`, or a mailbox enqueue; a leaf still held by a map concurrency gate has not started) and stays active across descendant transitions, including loops and repeated visits to child states. Exiting the compound by any route (`onDone`, a transition on the compound or an ancestor, or the deadline itself) cancels the timer. If the deadline fires before the compound exits, Hyperchart appends `state_timer/fired`, transitions to `target`, and cancels all active descendant work (including nested `parallel`, `map`, waiting `user()`/`gate()` interactions, and in-flight validation) the same way a compound-level transition does. Because the deadline is anchored to a journal timestamp, stopping and resuming a run continues counting from the original anchor and fires immediately on resume if the deadline already passed.
+
+`after` is supported only on action states and `compound` states; declaring `after` on `parallel`, `map`, parallel regions, `final`, or actor messaging states produces an explicit `UNSUPPORTED_AFTER` diagnostic.
 
 Cancellation is best effort at the external boundary. A process or agent may already have caused effects that Hyperchart cannot undo.
 

@@ -59,6 +59,7 @@ import { actionUidKey } from "./action_uid.js";
 import { batchInvocationAppends } from "./invocation_batch.js";
 import { declaredArtifactsForState } from "./normalize.js";
 import {
+	type ActiveCompoundTimer,
 	allowedEventsForAction,
 	type BranchProjection,
 	hasTransition,
@@ -336,15 +337,24 @@ export type ValidateEffect = Readonly<{
 	reply?: SchemaAst;
 }>;
 
-// A deadline racing a running action: fires at `firesAt` (absolute — the invoke fact's timestamp
-// plus the state's after.delayMs, so a restarted machine waits only the remaining time). The
-// runtime answers with a `timer` event; whether the firing still matters is the machine's call.
-export type TimerEffect = Readonly<{
-	kind: "timer";
-	id: EffectId;
-	actionUid: ActionUID;
-	firesAt: number;
-}>;
+// A deadline racing a running action or active compound: fires at `firesAt` (absolute — the
+// anchoring fact's timestamp plus after.delayMs, so a restarted machine waits only the remaining
+// time). An action is anchored on its invoke; a compound on the first work-starting fact inside
+// it. The runtime answers with a `timer` event; whether the firing still matters is the machine's
+// call.
+export type TimerEffect =
+	| Readonly<{
+			kind: "timer";
+			id: EffectId;
+			actionUid: ActionUID;
+			firesAt: number;
+	  }>
+	| Readonly<{
+			kind: "timer";
+			id: EffectId;
+			state: StatePath;
+			firesAt: number;
+	  }>;
 
 // The action lost to its deadline: the runtime must stop the agent. Purely a kill signal — the
 // chart has already moved on via the timer_fired fact.
@@ -542,6 +552,7 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 					...dueActorReplies(state),
 					...dueActorBatchResolutions(state),
 					...dueActorScopeFacts(state),
+					...dueCompoundTimers(state),
 					...state.projection.pendingActions.flatMap((pending) => pendingEffects(state, pending)),
 				];
 
@@ -700,6 +711,27 @@ function pendingEffects(state: MachineState, pending: PendingAction): Effect[] {
 
 function timerEffectId(pending: PendingAction): EffectId {
 	return actionEffectId(pending.actionUid, pending.visitId, pending.seqId);
+}
+
+function compoundTimerEffectId(timer: ActiveCompoundTimer): EffectId {
+	return `state_timer:${timer.state}:${timer.seqId}`;
+}
+
+function dueCompoundTimers(state: MachineState): TimerEffect[] {
+	const timers: TimerEffect[] = [];
+	for (const timer of Object.values(state.projection.compoundTimers)) {
+		const node = nodeAt(state.ast, timer.state);
+		if (node?.kind !== "compound" || node.after === undefined) {
+			continue;
+		}
+		timers.push({
+			kind: "timer",
+			id: compoundTimerEffectId(timer),
+			state: timer.state,
+			firesAt: timer.startedAt + node.after.delayMs,
+		});
+	}
+	return timers;
 }
 
 function pendingEffect(state: MachineState, pending: PendingAction): Effect {
@@ -1453,20 +1485,36 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			const running = state.projection.pendingActions.find(
 				(pending) => pending.phase === "running" && timerEffectId(pending) === event.effectId,
 			);
-			if (!running) {
-				// The action completed (or moved into validation) before its deadline: stale, ignored.
-				break;
+			if (running !== undefined) {
+				// The expiry is a fact; the transition target is the projection's job. The cancel signal
+				// rides along — the runtime must stop the now-abandoned agent.
+				return createMachineOutput(state, [
+					{
+						kind: "append",
+						id: event.effectId,
+						records: [{ type: "state_action", kind: "timer_fired", actionUid: running.actionUid }],
+					},
+					cancelEffect(running, event.effectId),
+				]);
 			}
-			// The expiry is a fact; the transition target is the projection's job. The cancel signal
-			// rides along — the runtime must stop the now-abandoned agent.
-			return createMachineOutput(state, [
-				{
-					kind: "append",
-					id: event.effectId,
-					records: [{ type: "state_action", kind: "timer_fired", actionUid: running.actionUid }],
-				},
-				cancelEffect(running, event.effectId),
-			]);
+			const compoundTimer = Object.values(state.projection.compoundTimers).find(
+				(timer) => compoundTimerEffectId(timer) === event.effectId,
+			);
+			if (compoundTimer !== undefined) {
+				// Exiting the compound during durable_records_added collects every active descendant
+				// into `abandoned` and emits cancel effects for all abandoned work.
+				return createMachineOutput(state, [
+					{
+						kind: "append",
+						id: event.effectId,
+						records: [
+							{ type: "state_timer", kind: "fired", state: compoundTimer.state, anchorSeqId: compoundTimer.seqId },
+						],
+					},
+				]);
+			}
+			// The action or compound exited before its deadline: stale, ignored.
+			break;
 		}
 		case "start":
 			// Nothing to apply: the derivation in createMachineOutput starts whatever is due.

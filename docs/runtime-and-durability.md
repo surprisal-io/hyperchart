@@ -299,3 +299,7 @@ A historical `artifactVersion()` read resolves directly to the verified object
 already in the artifact store; it neither creates a workspace copy nor rolls back
 the live filename. There are no new journal record kinds or
 control transitions. See [saved artifact revisions](api/dsl.md#saved-artifact-revisions).
+
+## Compound-state deadlines
+
+A `compound` state with `after: { delayMs, target }` persists one durable fact: `state_timer/fired`, written if the deadline expires before the compound exits. Nothing is written when the deadline starts. It is anchored on the first work-starting fact accepted inside the compound after it is entered — an action `invoke`, a map's `spawned`, or a mailbox enqueue — the same way an action deadline is anchored on its invoke. `TimerEffect.firesAt` is that fact's timestamp plus `delayMs`, so stopping and resuming continues counting from the original anchor and fires immediately when overdue. `state_timer/fired` carries `anchorSeqId`, the anchor's sequence id, which names one visit of the compound: a firing whose visit already ended (the compound exited, or exited and was entered again) is skipped on replay. `projection.compoundTimers[state]` holds the running deadline and is dropped wherever the active configuration changes so that the compound is left or entered anew; descendant transitions and loops leave it intact. Compounds without `after` write no `state_timer` facts, preserving backward compatibility for existing charts and logs. Disposable checkpoints use projector version 9.

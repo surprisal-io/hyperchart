@@ -428,6 +428,9 @@ function brokenRecordFor(
 		if (record.type === "spawned") {
 			return { ...base, state: record.path };
 		}
+		if (record.type === "state_timer") {
+			return { ...base, state: record.state };
+		}
 		if (record.type === "actor_created") {
 			return { ...base, state: record.occurrence };
 		}

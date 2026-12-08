@@ -17,7 +17,7 @@ import {
 	actorPoolWorkerOccurrencePath,
 	actorStatePath,
 } from "../core/actors.js";
-import { lastSegmentKey, matchesDeclaredUid, nodeAt, templatePath } from "../core/paths.js";
+import { lastSegmentKey, matchesDeclaredUid, nodeAt, templatePath, underScope } from "../core/paths.js";
 import { replayRecordDiagnostics, type ReplayStaleRecord, type ReplayUnpinnedRecord } from "../core/replay_check.js";
 import { compactProjection, compileProjectionRetention } from "./projection_retention.js";
 import type { ChartAst } from "../core/types.js";
@@ -31,7 +31,7 @@ import {
 } from "../runtime/generic/log_store.js";
 
 /** Serialized projection shape/version. Increment whenever BranchProjection replay semantics change. */
-export const PROJECTOR_VERSION = 8;
+export const PROJECTOR_VERSION = 9;
 export const PROJECTION_CHECKPOINT_SCHEMA_VERSION = 1;
 export const PROJECTION_CHECKPOINT_INTERVAL = 512;
 export const EXECUTION_REPLAY_BATCH_RECORDS = 500;
@@ -272,6 +272,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 				"activeLeaves",
 				"seqId",
 				"pendingActions",
+				"compoundTimers",
 				"openUserInteractions",
 				"completions",
 				"spawns",
@@ -296,6 +297,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 		!isStringArray(value.activeLeaves) ||
 		!isNonNegativeInteger(value.seqId) ||
 		!isPendingActions(value.pendingActions) ||
+		!isCompoundTimers(value.compoundTimers) ||
 		!isOpenInteractions(value.openUserInteractions) ||
 		!isCompletions(value.completions) ||
 		!(value.args === undefined || isJsonRecord(value.args)) ||
@@ -352,6 +354,20 @@ function isCompletions(value: unknown): boolean {
 
 function isPendingActions(value: unknown): boolean {
 	return Array.isArray(value) && value.every(isPendingAction);
+}
+
+function isCompoundTimers(value: unknown): boolean {
+	return (
+		isRecord(value) &&
+		Object.entries(value).every(
+			([state, timer]) =>
+				isNonEmptyString(state) &&
+				isExactRecord(timer, ["state", "seqId", "startedAt"], []) &&
+				timer.state === state &&
+				isPositiveInteger(timer.seqId) &&
+				isNonNegativeFinite(timer.startedAt),
+		)
+	);
 }
 function isPendingAction(value: unknown): boolean {
 	if (
@@ -768,6 +784,20 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 				pending.seqId <= projection.seqId &&
 				(pending.gateSeqId === undefined || pending.gateSeqId <= projection.seqId) &&
 				projection.stateVisits[actionUidKey(pending.actionUid)] === pending.visitId
+			);
+		})
+	) {
+		return false;
+	}
+	if (
+		!Object.entries(projection.compoundTimers).every(([state, timer]) => {
+			const node = nodeAt(ast, state);
+			return (
+				timer.state === state &&
+				node?.kind === "compound" &&
+				node.after !== undefined &&
+				timer.seqId <= projection.seqId &&
+				projection.activeLeaves.some((leaf) => underScope(leaf, state))
 			);
 		})
 	) {

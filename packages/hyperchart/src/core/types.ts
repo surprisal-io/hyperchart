@@ -190,29 +190,29 @@ export type CompletionDeclarationCst<S extends SchemaCst = SchemaCst, Event exte
 	readonly __payload?: InferSchema<S>;
 }>;
 
+type TransitionTargets<T> =
+	T extends Record<string, infer V>
+		? V extends string
+			? V
+			: V extends { target: infer Target extends string }
+				? Target
+				: never
+		: never;
+
 type StateSuccessors<Node> = Node extends { kind: "state"; transitions: infer T; after?: infer A }
-	?
-			| (T extends Record<string, infer V>
-					? V extends string
-						? V
-						: V extends { target: infer Target extends string }
-							? Target
-							: never
-					: never)
-			| (A extends { target: infer Target extends string } ? Target : never)
-	: Node extends { kind: "send" | "sendBatch"; target: infer Target extends string }
-		? Target
-		: Node extends { kind: "call" | "callBatch"; target: infer Target extends string }
+	? TransitionTargets<T> | (A extends { target: infer Target extends string } ? Target : never)
+	: Node extends { kind: "compound" }
+		?
+				| (Node extends { transitions: infer T } ? TransitionTargets<T> : never)
+				| (Node extends { onDone: infer OnDone extends string } ? OnDone : never)
+				| (Node extends { after: { target: infer Target extends string } } ? Target : never)
+		: Node extends { kind: "send" | "sendBatch"; target: infer Target extends string }
 			? Target
-			: Node extends { kind: "call"; transitions: infer T }
-				? T extends Record<string, infer V>
-					? V extends string
-						? V
-						: V extends { target: infer Target extends string }
-							? Target
-							: never
-					: never
-				: never;
+			: Node extends { kind: "call" | "callBatch"; target: infer Target extends string }
+				? Target
+				: Node extends { kind: "call"; transitions: infer T }
+					? TransitionTargets<T>
+					: never;
 
 type Reaches<S, Current extends string, Goal extends string, Seen extends string = never> = Current extends Goal
 	? true
@@ -744,9 +744,11 @@ export type TransitionAst = Readonly<{
 	input?: Readonly<Record<string, TransitionInputAst>>;
 }>;
 
-// Deadline for an action state: if the action is still running delayMs after its invoke fact,
-// the chart transitions to target and the runtime is told to cancel the action. The timer covers
-// only the running phase — validation of a completion is not raced against the clock.
+// Deadline for an action or compound state. On an action state, if the action is still running
+// delayMs after its invoke fact, the chart transitions to target and cancels the action (validation
+// of a completion is not raced against the clock). On a compound state, the timer starts when the
+// compound is entered and runs across descendant transitions until the compound exits; if it fires
+// first, the compound transitions to target and cancels all active descendant work.
 export type AfterCst = {
 	delayMs: number;
 	target: StateId;
@@ -913,6 +915,7 @@ export type CompoundStateCst = ActorOwnerCst & {
 	states: Record<StateId, StateCst>;
 	transitions?: TransitionMapCst;
 	onDone?: StateId;
+	after?: AfterCst;
 };
 
 // All children (regions) run concurrently; entering the parallel enters every region. A final
@@ -1211,6 +1214,7 @@ export type CompoundStateAst = Readonly<{
 	initial: StateId;
 	transitions: Readonly<Record<EventType, TransitionAst>>;
 	onDone: StateId;
+	after?: Readonly<AfterCst>;
 }>;
 
 // A compound written inside a parallel. Its final child marks the region complete for the join

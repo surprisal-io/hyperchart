@@ -82,6 +82,9 @@ export function semanticStatesForRecord(
 	if (record.type === "spawned") {
 		return [record.path];
 	}
+	if (record.type === "state_timer") {
+		return [record.state];
+	}
 	if (record.type === "state_action") {
 		return [record.actionUid.state];
 	}
