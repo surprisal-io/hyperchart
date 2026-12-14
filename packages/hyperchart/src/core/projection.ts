@@ -235,7 +235,13 @@ export type BranchProjection = {
 	/** Last accepted binding/output of each concrete action occurrence, not current pins by path. */
 	artifactVersions: Record<StatePath, Record<string, ArtifactBinding>>;
 	/** Durable global fail-fast intent. Presence blocks every new invoke/message effect. */
-	failure?: { origin: StatePath; error: unknown; seqId: number };
+	failure?: {
+		origin: StatePath;
+		error: unknown;
+		seqId: number;
+		failureKind?: "validation" | "protocol" | "runtime";
+		code?: string;
+	};
 	actors: Record<StatePath, ProjectedActorOccurrence>;
 	actorPools: Record<StatePath, ProjectedActorPoolOccurrence>;
 	/** Canonical mutable state for every queued, executing, or unresolved-call message. */
@@ -304,7 +310,13 @@ export function projectBranch(
 				break;
 			case "failure_intent":
 				assertFailureIntent(projection);
-				projection.failure = { origin: record.origin, error: record.error, seqId: record.seqId };
+				projection.failure = {
+					origin: record.origin,
+					error: record.error,
+					seqId: record.seqId,
+					...(record.failureKind === undefined ? {} : { failureKind: record.failureKind }),
+					...(record.code === undefined ? {} : { code: record.code }),
+				};
 				projection.openUserInteractions = {};
 				break;
 			case "actor_created": {

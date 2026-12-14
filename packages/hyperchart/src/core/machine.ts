@@ -2,6 +2,7 @@ import { ArtifactVersionSchema } from "./artifact_version.js";
 import type { ArtifactVersionAst, ArtifactVersionCst } from "./types.js";
 import { artifactBindingOf, resolveTemplate, type ArtifactBinding } from "./projection.js";
 import { randomUUID } from "../utils/random_uuid.js";
+import { extractErrorCode } from "../utils/errors.js";
 import assert from "./assert.js";
 import type {
 	ChartEvent,
@@ -427,6 +428,11 @@ export type RecordAppend = Readonly<{
 	records: readonly DurableRecordDraft[];
 }>;
 
+export type ActionFailureMetadata = Readonly<{
+	kind: "validation" | "protocol" | "runtime";
+	code?: string;
+}>;
+
 export type AgentMachineEvent = Readonly<{
 	kind: "agent";
 	effectId: EffectId;
@@ -436,6 +442,7 @@ export type AgentMachineEvent = Readonly<{
 				event: ChartEvent;
 				/** Revisions of declared deliverables snapshotted at admission. */
 				artifacts?: Readonly<Record<string, ArtifactPin>>;
+				failure?: ActionFailureMetadata;
 		  }>
 		| Readonly<{ kind: "failed"; failure: AgentFailure }>;
 }>;
@@ -447,6 +454,7 @@ export type ScriptMachineEvent = Readonly<{
 	effectId: EffectId;
 	event: ChartEvent;
 	artifacts?: Readonly<Record<string, ArtifactPin>>;
+	failure?: ActionFailureMetadata;
 }>;
 
 export type ImportedActionMachineEvent = Readonly<{
@@ -454,6 +462,7 @@ export type ImportedActionMachineEvent = Readonly<{
 	effectId: EffectId;
 	event: ChartEvent;
 	artifacts?: Readonly<Record<string, ArtifactPin>>;
+	failure?: ActionFailureMetadata;
 }>;
 
 export type DurableRecordsAddedMachineEvent = Readonly<{
@@ -497,7 +506,7 @@ export type GatePayloadMachineEvent = Readonly<{
 	effectId: EffectId;
 	outcome:
 		| Readonly<{ kind: "resolved"; values: Readonly<Record<string, Readonly<{ hash: string; value: JsonValue }>>> }>
-		| Readonly<{ kind: "failed"; error: string }>;
+		| Readonly<{ kind: "failed"; error: string; failureKind?: "validation" | "protocol" | "runtime"; code?: string }>;
 }>;
 
 export type MachineStartEvent = Readonly<{
@@ -1266,13 +1275,34 @@ function sameActionUid(left: ActionUID, right: ActionUID): boolean {
 	return left.chart === right.chart && left.state === right.state && left.action === right.action;
 }
 
+function failureKindForAgentFailure(kind: AgentFailureKind): "validation" | "protocol" | "runtime" {
+	switch (kind) {
+		case "validation":
+		case "artifacts":
+			return "validation";
+		case "incomplete":
+			return "protocol";
+		case "provider":
+		case "runtime":
+		case "explicit":
+			return "runtime";
+	}
+}
+
 function recoveryDecisionRecords(
 	pending: PendingAction,
 	failure: AgentFailure,
 	scope: AgentRecoveryScope,
 ): DurableRecordDraft[] {
+	const failureIntent = (): DurableRecordDraft => ({
+		type: "failure_intent",
+		origin: pending.actionUid.state,
+		error: failure.message,
+		failureKind: failureKindForAgentFailure(failure.kind),
+		...(failure.code === undefined ? {} : { code: failure.code }),
+	});
 	if (!failure.retryable || pending.definition.kind !== "agent") {
-		return [{ type: "failure_intent", origin: pending.actionUid.state, error: failure.message }];
+		return [failureIntent()];
 	}
 	const policy: RecoveryPolicyAst =
 		scope === "validation"
@@ -1286,7 +1316,7 @@ function recoveryDecisionRecords(
 		mode = "restart";
 	}
 	if (mode === undefined) {
-		return [{ type: "failure_intent", origin: pending.actionUid.state, error: failure.message }];
+		return [failureIntent()];
 	}
 	const sessionId = mode === "restart" ? randomUUID() : pending.sessionId;
 	return [
@@ -1354,6 +1384,8 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			}
 			const completion = event.outcome;
 			if (completion.event.type === "FAILED") {
+				const error = "error" in completion.event ? completion.event.error : "Agent emitted FAILED";
+				const code = completion.failure?.code ?? extractErrorCode(error);
 				return createMachineOutput(state, [
 					{
 						kind: "append",
@@ -1362,7 +1394,9 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 							{
 								type: "failure_intent",
 								origin: pending.actionUid.state,
-								error: "error" in completion.event ? completion.event.error : "Agent emitted FAILED",
+								error,
+								failureKind: completion.failure?.kind ?? "runtime",
+								...(code === undefined ? {} : { code }),
 							},
 						],
 					},
@@ -1407,6 +1441,8 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 				return { kind: "error", state, error: pending };
 			}
 			if (event.event.type === "FAILED") {
+				const error = "error" in event.event ? event.event.error : "Action emitted FAILED";
+				const code = event.failure?.code ?? extractErrorCode(error);
 				return createMachineOutput(state, [
 					{
 						kind: "append",
@@ -1415,7 +1451,9 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 							{
 								type: "failure_intent",
 								origin: pending.actionUid.state,
-								error: "error" in event.event ? event.event.error : "Action emitted FAILED",
+								error,
+								failureKind: event.failure?.kind ?? "runtime",
+								...(code === undefined ? {} : { code }),
 							},
 						],
 					},
@@ -1504,7 +1542,15 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 					{
 						kind: "append",
 						id: `failure:${event.effectId}`,
-						records: [{ type: "failure_intent", origin: pending.actionUid.state, error: event.outcome.error }],
+						records: [
+							{
+								type: "failure_intent",
+								origin: pending.actionUid.state,
+								error: event.outcome.error,
+								failureKind: event.outcome.failureKind ?? "runtime",
+								...(event.outcome.code === undefined ? {} : { code: event.outcome.code }),
+							},
+						],
 					},
 				]);
 			}
@@ -1546,6 +1592,7 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 								type: "failure_intent",
 								origin: pending.actionUid.state,
 								error: event.error ?? "Completion payload validation failed",
+								failureKind: "validation",
 							},
 						],
 					},
@@ -1604,7 +1651,12 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 						kind: "append",
 						id: `failure:${effect.id}`,
 						records: [
-							{ type: "failure_intent", origin, error: event.error ?? `Actor ${event.operation} validation failed` },
+							{
+								type: "failure_intent",
+								origin,
+								error: event.error ?? `Actor ${event.operation} validation failed`,
+								failureKind: "validation",
+							},
 						],
 					},
 				]);
@@ -1780,6 +1832,7 @@ function dueCompletionLifecycleFailures(state: MachineState): RecordAppend[] {
 							type: "failure_intent",
 							origin: pending.actionUid.state,
 							error: `Completion '${pending.definition.to}' was notified more than once`,
+							failureKind: "protocol",
 						},
 					],
 				},
@@ -1797,6 +1850,7 @@ function dueCompletionLifecycleFailures(state: MachineState): RecordAppend[] {
 								type: "failure_intent",
 								origin: pending.actionUid.state,
 								error: `Completion '${pending.definition.from}' cannot be consumed by another wait visit`,
+								failureKind: "protocol",
 							},
 						],
 					},
@@ -2199,6 +2253,7 @@ function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
 							type: "failure_intent",
 							origin: path,
 							error: `External ${node.kind} cannot target closing actor ${target.logicalOccurrence}`,
+							failureKind: "protocol",
 						},
 					],
 				},
@@ -2414,7 +2469,14 @@ function dueActorAccepts(state: MachineState): RecordAppend[] {
 			{
 				kind: "append",
 				id: `failure:unsupported-head:${admission.failure.occurrence}:${admission.failure.messageId}`,
-				records: [{ type: "failure_intent", origin: admission.failure.origin, error: admission.failure.error }],
+				records: [
+					{
+						type: "failure_intent",
+						origin: admission.failure.origin,
+						error: admission.failure.error,
+						failureKind: "protocol",
+					},
+				],
 			},
 		];
 	}

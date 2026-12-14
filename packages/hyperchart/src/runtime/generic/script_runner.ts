@@ -4,7 +4,12 @@ import type { ActionUID, ChartEvent, GuardOutcome, GuardRefAst, SchemaAst } from
 import type { RenderedArtifact, ScriptEffect } from "../../core/machine.js";
 import { resolveArtifactValue, serializeEnvValue } from "./artifacts.js";
 import type { SchemaRegistryLike } from "../../core/schema_registry.js";
-import { replyValidationError, validateActionCompletion, validateArtifacts } from "./completion_validation.js";
+import {
+	replyValidationError,
+	tagActionFailureKind,
+	validateActionCompletion,
+	validateArtifacts,
+} from "./completion_validation.js";
 
 import type { GuardContext } from "./guards.js";
 
@@ -288,10 +293,13 @@ function eventFromStdout(stdout: string, events: readonly string[]): ChartEvent 
 	if (nonFailedEvents.length === 1) {
 		return { type: nonFailedEvents[0] as string };
 	}
-	return {
-		type: "FAILED",
-		error: `ambiguous completion: print JSON {"type": ...} as the last stdout line; allowed: ${events.join(", ")}`,
-	};
+	return tagActionFailureKind(
+		{
+			type: "FAILED",
+			error: `ambiguous completion: print JSON {"type": ...} as the last stdout line; allowed: ${events.join(", ")}`,
+		},
+		"validation",
+	);
 }
 
 function waitForExit(

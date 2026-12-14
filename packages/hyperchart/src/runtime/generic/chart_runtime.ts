@@ -24,12 +24,13 @@ import { renderedArtifactPath, selectedArtifactContent } from "./artifacts.js";
 import { materializeWorkspaceFromPins } from "./artifact_workspace.js";
 import type { SchemaCheck } from "./schema.js";
 import { createAsyncQueue, type AsyncQueue } from "../../utils/async_queue.js";
-import { errorMessage } from "../../utils/errors.js";
+import { errorMessage, extractErrorCode } from "../../utils/errors.js";
 import type { AgentExecutor } from "./agent_executor.js";
 import type { CheckpointRepository, LogStore, PrepareStampedCommit } from "./log_store.js";
 import { runGuard, type RenderedGuardInvocation } from "./guards.js";
 import { ScriptRunner, type RenderedScriptEnv } from "./script_runner.js";
 import { FunctionRunner } from "./function_runner.js";
+import { actionFailureKind } from "./completion_validation.js";
 import { checkSchemaAsync } from "./schema.js";
 
 export type ChartRuntimeOptions = {
@@ -239,12 +240,19 @@ export class ChartRuntime implements Runtime {
 							this.readGatePayloadArtifacts(effect).then(
 								(values) =>
 									this.send({ kind: "gate_payload", effectId: effect.id, outcome: { kind: "resolved", values } }),
-								(error: unknown) =>
+								(error: unknown) => {
+									const code = extractErrorCode(error);
 									this.send({
 										kind: "gate_payload",
 										effectId: effect.id,
-										outcome: { kind: "failed", error: errorMessage(error) },
-									}),
+										outcome: {
+											kind: "failed",
+											error: errorMessage(error),
+											failureKind: error instanceof GatePayloadValidationError ? "validation" : "runtime",
+											...(code === undefined ? {} : { code }),
+										},
+									});
+								},
 							),
 						);
 						break;
@@ -262,12 +270,18 @@ export class ChartRuntime implements Runtime {
 									this.options.agentExecutor.start(prepared, (outcome) => this.dispatchAgentOutcome(effect, outcome));
 								})
 								.catch((error: unknown) => {
+									const code = extractErrorCode(error);
 									this.send({
 										kind: "agent",
 										effectId: effect.id,
 										outcome: {
 											kind: "failed",
-											failure: { kind: "runtime", retryable: false, message: errorMessage(error) },
+											failure: {
+												kind: "runtime",
+												retryable: false,
+												message: errorMessage(error),
+												...(code === undefined ? {} : { code }),
+											},
 										},
 									});
 								}),
@@ -286,7 +300,13 @@ export class ChartRuntime implements Runtime {
 									}
 								})
 								.catch((error: unknown) => {
-									this.send({ kind: "script", effectId: effect.id, event: toFailedEvent(error) });
+									const code = extractErrorCode(error);
+									this.send({
+										kind: "script",
+										effectId: effect.id,
+										event: toFailedEvent(error),
+										failure: { kind: "runtime", ...(code === undefined ? {} : { code }) },
+									});
 								}),
 						);
 						break;
@@ -306,7 +326,13 @@ export class ChartRuntime implements Runtime {
 									}
 								})
 								.catch((error: unknown) => {
-									this.send({ kind: "tsImport", effectId: effect.id, event: toFailedEvent(error) });
+									const code = extractErrorCode(error);
+									this.send({
+										kind: "tsImport",
+										effectId: effect.id,
+										event: toFailedEvent(error),
+										failure: { kind: "runtime", ...(code === undefined ? {} : { code }) },
+									});
 								}),
 						);
 						break;
@@ -762,7 +788,9 @@ export class ChartRuntime implements Runtime {
 			const content = bytes.toString("utf8");
 			const check = await validate(artifact, content);
 			if (!check.ok) {
-				throw new Error(`${label}: accepted revision does not match its shape: ${check.errors.join("; ")}`);
+				throw new GatePayloadValidationError(
+					`${label}: accepted revision does not match its shape: ${check.errors.join("; ")}`,
+				);
 			}
 			values[artifact.pointer] = {
 				hash: artifact.snapshot.hash,
@@ -780,9 +808,17 @@ export class ChartRuntime implements Runtime {
 	private async admitCompletion(
 		event: ChartEvent,
 		artifacts: readonly RenderedArtifact[] | undefined,
-	): Promise<{ event: ChartEvent; artifacts?: Readonly<Record<string, ArtifactPin>> }> {
+	): Promise<{
+		event: ChartEvent;
+		artifacts?: Readonly<Record<string, ArtifactPin>>;
+		failure?: Readonly<{ kind: "validation" | "protocol" | "runtime"; code?: string }>;
+	}> {
+		if (event.type === "FAILED") {
+			const kind = actionFailureKind(event);
+			return kind === undefined ? { event } : { event, failure: { kind } };
+		}
 		const store = this.artifactStore;
-		if (event.type === "FAILED" || store === undefined || artifacts === undefined || artifacts.length === 0) {
+		if (store === undefined || artifacts === undefined || artifacts.length === 0) {
 			return { event };
 		}
 		try {
@@ -800,17 +836,29 @@ export class ChartRuntime implements Runtime {
 					}
 					const check = await validate(artifact, content);
 					if (!check.ok) {
-						throw new Error(`Artifact ${artifact.path}: snapshotted content is invalid: ${check.errors.join("; ")}`);
+						return {
+							event: {
+								type: "FAILED",
+								error: `Artifact ${artifact.path}: snapshotted content is invalid: ${check.errors.join("; ")}`,
+							},
+							failure: { kind: "validation" },
+						};
 					}
 				}
 				pins[artifact.path] = pin;
 			}
 			return { event, artifacts: pins };
 		} catch (error) {
-			return { event: toFailedEvent(error) };
+			const code = extractErrorCode(error);
+			return {
+				event: toFailedEvent(error),
+				failure: { kind: "runtime", ...(code === undefined ? {} : { code }) },
+			};
 		}
 	}
 }
+
+class GatePayloadValidationError extends Error {}
 
 function toFailedEvent(error: unknown): { type: "FAILED"; error: string } {
 	return { type: "FAILED", error: errorMessage(error) };

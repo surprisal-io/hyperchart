@@ -64,6 +64,8 @@ export {
 	runHyperchartRunner,
 } from "./runner_main.js";
 export type {
+	BranchFailure,
+	BranchFailureKind,
 	BranchHyperchartRunnerConfig,
 	ExecutorContext,
 	HyperchartRunnerConfig,

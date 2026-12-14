@@ -283,6 +283,8 @@ export type FailureIntentLog = {
 	type: "failure_intent";
 	origin: StatePath;
 	error: unknown;
+	failureKind?: "validation" | "protocol" | "runtime";
+	code?: string;
 } & SessionParams;
 
 export type ActorMessageEnvelope = Readonly<{

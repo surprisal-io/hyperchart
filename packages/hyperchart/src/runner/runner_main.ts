@@ -12,7 +12,12 @@ import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
 import type { ChartAst, ChartEvent } from "../core/types.js";
-import type { BranchHead, BranchId, BranchMetadata, DurableLogRecord } from "../core/durable_events.js";
+import type {
+	BranchHead,
+	BranchId,
+	BranchMetadata,
+	DurableLogRecord,
+} from "../core/durable_events.js";
 import type { SchemaRegistry } from "../core/schema_registry.js";
 import { ChartRuntime } from "../runtime/generic/chart_runtime.js";
 import { ArtifactStore } from "../runtime/generic/artifact_store.js";
@@ -38,7 +43,10 @@ import { watchSessionSteering } from "../runtime/generic/session_steering.js";
 import { watchRunnerControl, type RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
 import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
 import type { AgentExecutor } from "../runtime/generic/agent_executor.js";
-import { errorMessage } from "../utils/errors.js";
+import { errorMessage, extractErrorCode } from "../utils/errors.js";
+
+import type { BranchFailure, BranchFailureKind } from "../execution/run_outcome.js";
+export type { BranchFailure, BranchFailureKind };
 
 export type RunnerCommonConfig = {
 	runId: string;
@@ -89,6 +97,7 @@ export type RunnerBranchOutcome = Readonly<{
 	branchId: BranchId;
 	outcome: "complete" | "failed" | "drained";
 	error?: string;
+	failure?: BranchFailure;
 	/** Original local cleanup failure; not a durable log fact or transport identity. */
 	cause?: unknown;
 	/** Accepted results of a branch that reached a terminal state, by state path, from its projection. */
@@ -231,7 +240,7 @@ type BranchEntry = {
 	drain?: Promise<RunnerBranchOutcome>;
 	disposal?: Promise<void>;
 };
-type ReplayGate = { warnings: string[]; semantic?: BranchExecution; error?: string };
+type ReplayGate = { warnings: string[]; semantic?: BranchExecution; error?: string; code?: string };
 type PreparedUserResponse = {
 	semantic: BranchExecution;
 	input: AppendAtHeadInput;
@@ -1058,11 +1067,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		entry.setupState = "replaying";
 		const gate = await this.replayGate(entry);
 		if (gate.error !== undefined || gate.semantic === undefined) {
+			const error = gate.error ?? "Replay gate did not restore execution state";
 			entry.ready.resolve();
 			await this.settle(entry, {
 				branchId: entry.branchId,
 				outcome: "failed",
-				error: gate.error ?? "Replay gate did not restore execution state",
+				error,
+				failure: replayFailure(error, gate.code),
 			});
 			return;
 		}
@@ -1095,7 +1106,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		} catch (error) {
 			entry.ready.resolve();
 			if (this.isRunnable(entry)) {
-				await this.settle(entry, { branchId: entry.branchId, outcome: "failed", error: errorMessage(error) });
+				const message = errorMessage(error);
+				await this.settle(entry, {
+					branchId: entry.branchId,
+					outcome: "failed",
+					error: message,
+					failure: runtimeFailure(error, message),
+				});
 			}
 			return;
 		}
@@ -1151,7 +1168,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		} catch (error) {
 			entry.ready.resolve();
 			if (this.isRunnable(entry)) {
-				await this.settle(entry, { branchId: entry.branchId, outcome: "failed", error: errorMessage(error) });
+				const message = errorMessage(error);
+				await this.settle(entry, {
+					branchId: entry.branchId,
+					outcome: "failed",
+					error: message,
+					failure: runtimeFailure(error, message),
+				});
 			}
 		}
 	}
@@ -1163,7 +1186,12 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		}
 		if (gate.error !== undefined) {
 			entry.ready.resolve();
-			await this.settle(entry, { branchId: entry.branchId, outcome: "failed", error: gate.error });
+			await this.settle(entry, {
+				branchId: entry.branchId,
+				outcome: "failed",
+				error: gate.error,
+				failure: replayFailure(gate.error, gate.code),
+			});
 			return;
 		}
 		for (const warning of gate.warnings) {
@@ -1188,9 +1216,11 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			}
 			return { warnings, semantic };
 		} catch (error) {
+			const code = extractErrorCode(error);
 			return {
 				warnings: [],
 				error: `[branch ${entry.branchId}] Replay gate failed: ${error instanceof Error ? error.message : String(error)}`,
+				...(code === undefined ? {} : { code }),
 			};
 		}
 	}
@@ -1225,10 +1255,12 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		} catch (error) {
 			entry.ready.resolve();
 			if (this.isRunnable(entry)) {
+				const message = errorMessage(error);
 				await this.settle(entry, {
 					branchId: entry.branchId,
 					outcome: "failed",
-					error: error instanceof Error ? error.message : String(error),
+					error: message,
+					failure: runtimeFailure(error, message),
 				});
 			}
 			return;
@@ -1262,10 +1294,12 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		} catch (error) {
 			entry.ready.resolve();
 			if (this.isRunnable(entry)) {
+				const message = errorMessage(error);
 				await this.settle(entry, {
 					branchId: entry.branchId,
 					outcome: "failed",
-					error: error instanceof Error ? error.message : String(error),
+					error: message,
+					failure: runtimeFailure(error, message),
 				});
 			}
 			return;
@@ -1301,14 +1335,17 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				branchId: entry.branchId,
 				outcome: classified.terminal,
 				...(classified.error === undefined ? {} : { error: classified.error }),
+				...(classified.failure === undefined ? {} : { failure: classified.failure }),
 				results,
 			});
 		} catch (error) {
 			if (this.isRunnable(entry)) {
+				const message = errorMessage(error);
 				await this.settle(entry, {
 					branchId: entry.branchId,
 					outcome: "failed",
-					error: error instanceof Error ? error.message : String(error),
+					error: message,
+					failure: runtimeFailure(error, message),
 				});
 			}
 		}
@@ -1352,10 +1389,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		);
 		const failures = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 		if (failures.length > 0) {
+			const message = `Branch drain failed: ${failures.map(errorMessage).join("; ")}`;
+			const code = failures.map(extractErrorCode).find((value) => value !== undefined);
 			outcome = {
 				branchId: entry.branchId,
 				outcome: "failed",
-				error: `Branch drain failed: ${failures.map(errorMessage).join("; ")}`,
+				error: message,
+				failure: { kind: "runtime", ...(code === undefined ? {} : { code }), message },
 				cause: failures.length === 1 ? failures[0] : new AggregateError(failures, "Branch drain failed"),
 			};
 		}
@@ -1422,26 +1462,42 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		let settledOutcome = outcome;
 		try {
 			const operationResults = await this.awaitAdmittedOperations(entry);
-			const operationErrors = operationResults.flatMap((result) =>
-				result.status === "rejected" ? [errorMessage(result.reason)] : [],
+			const operationFailures = operationResults.flatMap((result) =>
+				result.status === "rejected" ? [result.reason] : [],
 			);
-			if (operationErrors.length > 0) {
+			if (operationFailures.length > 0) {
+				const operationErrors = operationFailures.map(errorMessage);
+				const message = `${outcome.error === undefined ? "Branch operation failed" : outcome.error}: ${operationErrors.join("; ")}`;
+				const code =
+					outcome.failure?.code ?? operationFailures.map(extractErrorCode).find((value) => value !== undefined);
 				settledOutcome = {
 					...outcome,
 					outcome: "failed",
-					error: `${outcome.error === undefined ? "Branch operation failed" : outcome.error}: ${operationErrors.join("; ")}`,
+					error: message,
+					failure:
+						outcome.failure !== undefined
+							? { ...outcome.failure, ...(code === undefined ? {} : { code }), message }
+							: { kind: "runtime", ...(code === undefined ? {} : { code }), message },
 				};
 			}
 			await this.disposeEntry(entry);
 		} catch (error) {
-			const disposalError = error instanceof Error ? error.message : String(error);
+			const disposalError = errorMessage(error);
+			const baseError = settledOutcome.error;
+			const baseFailure = settledOutcome.failure;
+			const message =
+				baseError === undefined
+					? `Executor disposal failed: ${disposalError}`
+					: `${baseError}; executor disposal failed: ${disposalError}`;
+			const code = baseFailure?.code ?? extractErrorCode(error);
 			settledOutcome = {
-				...outcome,
+				...settledOutcome,
 				outcome: "failed",
-				error:
-					outcome.error === undefined
-						? `Executor disposal failed: ${disposalError}`
-						: `${outcome.error}; executor disposal failed: ${disposalError}`,
+				error: message,
+				failure:
+					baseFailure !== undefined
+						? { ...baseFailure, ...(code === undefined ? {} : { code }), message }
+						: { kind: "runtime", ...(code === undefined ? {} : { code }), message },
 			};
 		}
 		if (this.phase !== "accepting" || this.live.get(entry.branchId) !== entry) {
@@ -1632,11 +1688,15 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		// entries still await their own in-flight replay before reporting setup done.
 		this.initialReplayBarrier.resolve();
 		const entries = [...this.live.values()];
-		const stoppedOutcome = (entry: BranchEntry): RunnerBranchOutcome => ({
-			branchId: entry.branchId,
-			outcome: "failed",
-			error: `Runner stopped by ${signal}`,
-		});
+		const stoppedOutcome = (entry: BranchEntry): RunnerBranchOutcome => {
+			const message = `Runner stopped by ${signal}`;
+			return {
+				branchId: entry.branchId,
+				outcome: "failed",
+				error: message,
+				failure: { kind: "shutdown", message },
+			};
+		};
 		for (const entry of entries) {
 			entry.admissionClosed = true;
 			entry.draining = true;
@@ -1928,6 +1988,23 @@ function formatReplayWarnings(explanation: ReplayExplanation): string[] {
 	}
 	return warnings;
 }
+function replayFailure(message: string, code?: string): BranchFailure {
+	return {
+		kind: "replay",
+		...(code === undefined ? {} : { code }),
+		message,
+	};
+}
+
+function runtimeFailure(error: unknown, message = errorMessage(error)): BranchFailure {
+	const code = extractErrorCode(error);
+	return {
+		kind: "runtime",
+		...(code === undefined ? {} : { code }),
+		message,
+	};
+}
+
 function isHeadMovedError(error: unknown): error is BranchHeadMovedError {
 	return error instanceof BranchHeadMovedError;
 }
