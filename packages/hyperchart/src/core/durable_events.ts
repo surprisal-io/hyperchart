@@ -278,15 +278,6 @@ export type CompletionConsumedLog = {
 
 export type CompletionLog = CompletionNotifiedLog | CompletionConsumedLog;
 
-export type BranchFailureKind = "final_state" | "validation" | "protocol" | "runtime" | "replay" | "shutdown";
-
-export type BranchFailure = Readonly<{
-	kind: BranchFailureKind;
-	origin?: StatePath;
-	code?: string;
-	message: string;
-}>;
-
 /** First durable fact of global fail-fast. No successor state may start after this record. */
 export type FailureIntentLog = {
 	type: "failure_intent";

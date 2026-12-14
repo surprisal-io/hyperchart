@@ -1,4 +1,14 @@
-import type { BranchFailure, DurableLogRecord } from "../core/durable_events.js";
+import type { DurableLogRecord } from "../core/durable_events.js";
+import type { StatePath } from "../core/types.js";
+
+export type BranchFailureKind = "final_state" | "validation" | "protocol" | "runtime" | "replay" | "shutdown";
+
+export type BranchFailure = Readonly<{
+	kind: BranchFailureKind;
+	origin?: StatePath;
+	code?: string;
+	message: string;
+}>;
 import type { MachineState } from "../core/machine.js";
 import { nodeAt } from "../core/paths.js";
 import { createBranchProjection, projectBranch } from "../core/projection.js";

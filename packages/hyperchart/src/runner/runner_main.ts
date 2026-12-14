@@ -13,8 +13,6 @@ import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
 import type { ChartAst, ChartEvent } from "../core/types.js";
 import type {
-	BranchFailure,
-	BranchFailureKind,
 	BranchHead,
 	BranchId,
 	BranchMetadata,
@@ -47,6 +45,7 @@ import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
 import type { AgentExecutor } from "../runtime/generic/agent_executor.js";
 import { errorMessage, extractErrorCode } from "../utils/errors.js";
 
+import type { BranchFailure, BranchFailureKind } from "../execution/run_outcome.js";
 export type { BranchFailure, BranchFailureKind };
 
 export type RunnerCommonConfig = {

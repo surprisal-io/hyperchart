@@ -1,7 +1,6 @@
 import type { ChartAst, ChartEvent } from "../core/types.js";
 import type {
 	ArtifactPin,
-	BranchFailure,
 	BranchId,
 	DurableLogRecord,
 	DurableRecordDraft,
@@ -35,7 +34,7 @@ import {
 	prepareUserInteractionResponseFromProjection,
 	type RespondToUserInteractionInput,
 } from "./user_interaction.js";
-import { createFailureProvenanceTracker, terminalStateForFinalMachine, type RunTerminalState } from "./run_outcome.js";
+import { type BranchFailure, createFailureProvenanceTracker, type RunTerminalState, terminalStateForFinalMachine } from "./run_outcome.js";
 import { renderTerminalNotificationPayload } from "./terminal_notification.js";
 import type { TerminalNotificationPayload } from "../runtime/generic/terminal_notifications.js";
 

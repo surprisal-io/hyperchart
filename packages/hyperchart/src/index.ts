@@ -254,8 +254,6 @@ export type {
 	ActorLogRecord,
 	ActorMessageEnvelope,
 	BranchCreateMutation,
-	BranchFailure,
-	BranchFailureKind,
 	BranchHead,
 	BranchId,
 	BranchMetadata,
@@ -313,3 +311,4 @@ export { ArtifactVersionSchema } from "./core/artifact_version.js";
 export type { ArtifactVersion } from "./core/artifact_version.js";
 export type { ArtifactVersionCst, ArtifactVersionAst } from "./core/types.js";
 export { currentVersion, artifactVersion } from "./core/dsl.js";
+export type { BranchFailure, BranchFailureKind } from "./execution/run_outcome.js";
