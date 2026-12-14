@@ -1,6 +1,7 @@
 import type { ChartAst, ChartEvent } from "../core/types.js";
 import type {
 	ArtifactPin,
+	BranchFailure,
 	BranchId,
 	DurableLogRecord,
 	DurableRecordDraft,
@@ -241,7 +242,9 @@ export class BranchExecution {
 			});
 	}
 
-	async finalOutcome(state: MachineState): Promise<{ terminal: RunTerminalState; error?: string }> {
+	async finalOutcome(
+		state: MachineState,
+	): Promise<{ terminal: RunTerminalState; error?: string; failure?: BranchFailure }> {
 		const terminal = terminalStateForFinalMachine(state);
 		if (terminal !== "failed") {
 			return { terminal };
@@ -255,8 +258,13 @@ export class BranchExecution {
 				provenance.push(batch);
 			}
 		}
-		const error = provenance.message();
-		return { terminal, ...(error === undefined ? {} : { error }) };
+		const failure = provenance.failure();
+		const error = failure?.message;
+		return {
+			terminal,
+			...(error === undefined ? {} : { error }),
+			...(failure === undefined ? {} : { failure }),
+		};
 	}
 
 	async prepareUserInteraction(

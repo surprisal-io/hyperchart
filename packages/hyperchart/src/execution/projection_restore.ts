@@ -540,10 +540,12 @@ function isArtifactPins(value: unknown): boolean {
 }
 function isFailure(value: unknown): boolean {
 	return (
-		isExactRecord(value, ["origin", "error", "seqId"], []) &&
+		isExactRecord(value, ["origin", "error", "seqId"], ["failureKind", "code"]) &&
 		isNonEmptyString(value.origin) &&
 		isPositiveInteger(value.seqId) &&
-		isJsonValue(value.error)
+		isJsonValue(value.error) &&
+		(value.failureKind === undefined || isOneOf(value.failureKind, ["validation", "protocol", "runtime"])) &&
+		(value.code === undefined || typeof value.code === "string")
 	);
 }
 function isActors(value: unknown): boolean {

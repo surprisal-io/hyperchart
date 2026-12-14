@@ -16,6 +16,19 @@ export type CompletionValidationOptions = Readonly<{
 	label: string;
 }>;
 
+const eventFailureKinds = new WeakMap<ChartEvent, "validation" | "protocol" | "runtime">();
+
+/** @internal Tag a synthesized FAILED ChartEvent with its structured failure kind without altering its shape. */
+export function tagActionFailureKind<T extends ChartEvent>(event: T, kind: "validation" | "protocol" | "runtime"): T {
+	eventFailureKinds.set(event, kind);
+	return event;
+}
+
+/** @internal Read the failure kind tagged on a synthesized FAILED ChartEvent, if any. */
+export function actionFailureKind(event: ChartEvent): "validation" | "protocol" | "runtime" | undefined {
+	return eventFailureKinds.get(event);
+}
+
 /** Shared action-boundary validation used before script and imported-action completion admission. */
 export async function validateActionCompletion(
 	contract: CompletionContract,
@@ -23,24 +36,33 @@ export async function validateActionCompletion(
 	opts: CompletionValidationOptions,
 ): Promise<ChartEvent> {
 	if (!contract.events.includes(event.type)) {
-		return {
-			type: "FAILED",
-			error: `${opts.label} emitted unsupported event '${event.type}'; allowed: ${contract.events.join(", ")}`,
-		};
+		return tagActionFailureKind(
+			{
+				type: "FAILED",
+				error: `${opts.label} emitted unsupported event '${event.type}'; allowed: ${contract.events.join(", ")}`,
+			},
+			"validation",
+		);
 	}
 	if (event.type === "FAILED") {
 		if (!("error" in event)) {
-			return { type: "FAILED", error: `${opts.label} emitted FAILED without an error` };
+			return tagActionFailureKind(
+				{ type: "FAILED", error: `${opts.label} emitted FAILED without an error` },
+				"validation",
+			);
 		}
 	} else if (contract.reply !== undefined) {
 		const error = await replyValidationError(contract.reply, event, opts.schemaRegistry);
 		if (error !== undefined) {
-			return { type: "FAILED", error: `${opts.label} ${error}` };
+			return tagActionFailureKind({ type: "FAILED", error: `${opts.label} ${error}` }, "validation");
 		}
 	}
 	const artifactErrors = await validateArtifacts(contract.artifacts, opts.workDir, opts.schemaRegistry);
 	if (artifactErrors.length > 0) {
-		return { type: "FAILED", error: `${opts.label} deliverables are invalid: ${artifactErrors.join("; ")}` };
+		return tagActionFailureKind(
+			{ type: "FAILED", error: `${opts.label} deliverables are invalid: ${artifactErrors.join("; ")}` },
+			"validation",
+		);
 	}
 	return event;
 }

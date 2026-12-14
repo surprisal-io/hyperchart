@@ -254,6 +254,8 @@ export type {
 	ActorLogRecord,
 	ActorMessageEnvelope,
 	BranchCreateMutation,
+	BranchFailure,
+	BranchFailureKind,
 	BranchHead,
 	BranchId,
 	BranchMetadata,

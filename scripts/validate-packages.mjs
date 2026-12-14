@@ -251,6 +251,8 @@ import type {
   ArtifactVersionCst,
   ArtifactVersionAst,
   ArtifactOfCst,
+  BranchFailure,
+  BranchFailureKind,
   ChartArgumentAst,
   ChartArgumentCst,
   JoinArtifactOfCst,
@@ -261,6 +263,11 @@ import type {
   ParseChartModuleOptions,
   RenderedArtifact,
 } from "@surprisal/hyperchart";
+import type {
+  BranchFailure as RunnerBranchFailure,
+  BranchFailureKind as RunnerBranchFailureKind,
+  RunnerBranchOutcome,
+} from "@surprisal/hyperchart/runner";
 import type { GuardContext, Runtime, SchemaCheck } from "@surprisal/hyperchart/runtime";
 import type {
   HyperchartHostAdapter,
@@ -308,6 +315,11 @@ export const runStripProps: HyperchartRunStripProps = {
 };
 export type SmokeTypes =
   | Runtime
+  | BranchFailure
+  | BranchFailureKind
+  | RunnerBranchFailure
+  | RunnerBranchFailureKind
+  | RunnerBranchOutcome
   | HyperchartHostAdapter
   | HyperchartLaunchArgumentInfo
   | HyperchartSummaryInfo

@@ -12,7 +12,7 @@ import {
 import { actionUidDirName, actionUidKey, sanitizeSegment } from "@surprisal/hyperchart/internal/core/action_uid";
 import type { ActionUID, ChartEvent } from "@surprisal/hyperchart/internal/core/types";
 import type { AgentEffect, AgentOutcome } from "@surprisal/hyperchart/internal/core/machine";
-import { errorMessage } from "@surprisal/hyperchart/internal/utils/errors";
+import { errorMessage, extractErrorCode } from "@surprisal/hyperchart/internal/utils/errors";
 import type { AgentExecutor, EmitAgentOutcome, SessionPlan } from "@surprisal/hyperchart/runtime";
 import type { HyperchartSessionMessageInfo } from "@surprisal/hyperchart/host";
 import type { SchemaRegistryLike as SchemaRegistry } from "@surprisal/hyperchart/internal/core/schema_registry";
@@ -773,9 +773,15 @@ export class PiAgentExecutor implements AgentExecutor {
 		if (!this.isStopped(key, generation)) {
 			this.markProgressFailed(effect, errorMessage(error));
 		}
+		const code = extractErrorCode(error);
 		this.safeEmit(key, generation, emit, {
 			kind: "failed",
-			failure: { kind: "runtime", retryable: false, message: errorMessage(error) },
+			failure: {
+				kind: "runtime",
+				retryable: false,
+				message: errorMessage(error),
+				...(code === undefined ? {} : { code }),
+			},
 		});
 	}
 
