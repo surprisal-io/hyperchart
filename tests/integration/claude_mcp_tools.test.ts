@@ -12,10 +12,10 @@ import { z } from "zod";
 import { JsonlLogStore } from "../../packages/hyperchart/src/runtime/generic/log_store.js";
 import { loadRunMeta, saveRunMeta } from "../../packages/hyperchart/src/runtime/generic/run_dir.js";
 import {
-	hasTerminalNotificationReceipt,
-	readTerminalNotificationRequest,
-} from "../../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
-import { patchRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
+	hasTerminalPresented,
+	patchRunStatus,
+	readRunStatus,
+} from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import { readUserInteractionResponse } from "../../packages/hyperchart/src/runner/user_interactions.js";
 import { actionUidKey, updateSessionProgress } from "../../packages/hyperchart/src/runtime/generic/session_progress.js";
 import { closeRunInspectorServer } from "../../packages/hyperchart/src/inspect/inspector_server.js";
@@ -264,7 +264,7 @@ describe("hyperchart MCP tools", () => {
 		expect(text(rejected)).toContain("hyperchart_view");
 	});
 
-	it("owns runs by the injected session and leases wait delivery without pre-confirming", async () => {
+	it("owns runs by the injected session and returns terminal status on wait without pre-confirming", async () => {
 		const { storage, tools, runsRoot, cwd } = makeWorld("session-a");
 		const first = await tools.get("hyperchart_run")!.handler({ branchId: "main", chartPath: "simple", wait: true });
 		expect(JSON.parse(text(first))).toMatchObject({ boundary: "terminal", final: true, status: { state: "complete" } });
@@ -272,16 +272,18 @@ describe("hyperchart MCP tools", () => {
 		if (runId === undefined) {
 			throw new Error("expected run");
 		}
-		const runDir = resolveRunPaths(runId, storage).runDir;
 		expect((await withRunStorage(storage, () => loadRunMeta(runId))).originSessionId).toBe("session-a");
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "claude", "session-a"))).toBe(false);
-		const firstRequestId = withRunStorage(storage, () => readTerminalNotificationRequest(runId))!.requestId;
+		const firstStatus = await withRunStorage(storage, () => readRunStatus(runId));
+		expect(hasTerminalPresented(firstStatus, "claude", "session-a")).toBe(false);
+		expect(firstStatus?.terminalNotification?.outcome).toBe("complete");
 
 		const second = JSON.parse(
 			text(await tools.get("hyperchart_run")!.handler({ branchId: "main", runId: runId, wait: true })),
 		);
-		expect(second.deliveryNotice).toContain("terminal boundary");
-		expect(withRunStorage(storage, () => readTerminalNotificationRequest(runId))!.requestId).not.toBe(firstRequestId);
+		expect(second).toMatchObject({ boundary: "terminal", final: true, status: { state: "complete" } });
+		const secondStatus = await withRunStorage(storage, () => readRunStatus(runId));
+		expect(secondStatus?.attemptId).not.toBe(firstStatus?.attemptId);
+		expect(hasTerminalPresented(secondStatus, "claude", "session-a")).toBe(false);
 
 		const foreignTools = new Map(
 			createHyperchartMcpTools({ cwd, runsRoot, storage, sessionId: "session-b" }).map((tool) => [tool.name, tool]),
@@ -289,11 +291,13 @@ describe("hyperchart MCP tools", () => {
 		const foreign = JSON.parse(
 			text(await foreignTools.get("hyperchart_run")!.handler({ branchId: "main", runId: runId, wait: true })),
 		);
-		expect(foreign.limitation).toContain("not owned");
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "claude", "session-b"))).toBe(false);
+		expect(foreign).toMatchObject({ boundary: "terminal", final: true, status: { state: "complete" } });
+		expect(
+			hasTerminalPresented(await withRunStorage(storage, () => readRunStatus(runId)), "claude", "session-b"),
+		).toBe(false);
 	}, 30_000);
 
-	it("publishes the actual FAILED error before matching failed status", async () => {
+	it("publishes the actual FAILED error in terminalNotification with matching failed status", async () => {
 		const { storage, tools, chartsDir } = makeWorld();
 		writeFileSync(
 			join(chartsDir, "failure.chart.ts"),
@@ -308,9 +312,12 @@ export default chart({ kind: "chart", id: "failure", initial: "work", states: {
 			text(await tools.get("hyperchart_run")!.handler({ branchId: "main", chartPath: "failure", wait: true })),
 		);
 		expect(run.status).toMatchObject({ state: "failed", error: expect.stringContaining("specific boom") });
-		const request = withRunStorage(storage, () => readTerminalNotificationRequest(run.runId));
-		expect(request?.payload).toMatchObject({ outcome: "failed", error: expect.stringContaining("specific boom") });
-		expect(request?.payload.prompt).toContain("specific boom");
+		const status = await withRunStorage(storage, () => readRunStatus(run.runId));
+		expect(status?.terminalNotification).toMatchObject({
+			outcome: "failed",
+			error: expect.stringContaining("specific boom"),
+		});
+		expect(status?.terminalNotification?.prompt).toContain("specific boom");
 	}, 30_000);
 
 	it("marks finals entered through a container's onDone as done", async () => {
@@ -424,12 +431,11 @@ export default chart({
 			text(await tools.get("hyperchart_run")!.handler({ branchId: "main", chartPath: "steps", wait: true })),
 		);
 		expect(run.status.state).toBe("complete");
-		const originalRequestId = withRunStorage(storage, () => readTerminalNotificationRequest(run.runId))?.requestId;
-
-		const terminalBefore = readFileSync(
-			join(resolveRunPaths(run.runId, storage).runDir, "terminal-notification", "request.json"),
-			"utf8",
+		const originalAttemptId = (await withRunStorage(storage, () => readRunStatus(run.runId)))?.attemptId;
+		await withRunStorage(storage, () =>
+			patchRunStatus(run.runId, { confirmTerminalPresented: { host: "claude", sessionId: "session-a", at: 1 } }),
 		);
+
 		const rewindResult = await tools
 			.get("hyperchart_rewind")!
 			.handler({ branchId: "main", runId: run.runId, state: "work" });
@@ -438,17 +444,14 @@ export default chart({
 		expect(rewound).toMatchObject({ branchId: "main", preservedRecords: expect.any(Number) });
 		expect(rewound.previousHeadSeqId).toBeGreaterThan(0);
 		expect(rewound.headSeqId).toBeNull();
-		expect(
-			readFileSync(join(resolveRunPaths(run.runId, storage).runDir, "terminal-notification", "request.json"), "utf8"),
-		).toBe(terminalBefore);
 
 		const resumed = JSON.parse(
 			text(await tools.get("hyperchart_run")!.handler({ branchId: "main", runId: run.runId, wait: true })),
 		);
 		expect(resumed.status.state).toBe("complete");
-		expect(withRunStorage(storage, () => readTerminalNotificationRequest(run.runId))?.requestId).not.toBe(
-			originalRequestId,
-		);
+		const resumedStatus = await withRunStorage(storage, () => readRunStatus(run.runId));
+		expect(resumedStatus?.attemptId).not.toBe(originalAttemptId);
+		expect(hasTerminalPresented(resumedStatus, "claude", "session-a")).toBe(false);
 	}, 30_000);
 
 	it("lists charts, runs a chart to completion, and inspects the run", async () => {

@@ -1,10 +1,19 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { withRunStorage, type RunStorage } from "../../packages/hyperchart/src/runtime/generic/run_paths.js";
+import {
+	resolveRunPaths,
+	withRunStorage,
+	type RunStorage,
+} from "../../packages/hyperchart/src/runtime/generic/run_paths.js";
 import { initializeRun, saveRunMeta } from "../../packages/hyperchart/src/runtime/generic/run_dir.js";
 import { openRunLogStore } from "../../packages/hyperchart/src/runtime/generic/log_store_factory.js";
+import {
+	confirmTerminalNotificationPresented,
+	hasTerminalPresented,
+	readRunStatus,
+} from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import {
 	connectRunEvents,
 	type RunEventClient,
@@ -281,6 +290,59 @@ describe("user gate events over the JSONL runner socket", () => {
 			}
 		});
 	});
+
+	it("pushes terminal notification over the socket on completion, redelivers after unconfirmed resume, and clears terminalPresented on resume", async () => {
+		const f = fixture();
+		writeFileSync(
+			f.chartPath,
+			`import { chart, final } from "@surprisal/hyperchart";
+export default chart({ kind: "chart", id: "events", initial: "done", states: { done: final() } });`,
+		);
+		await withRunStorage(f.storage, async () => {
+			await seed(f);
+			const received1: RunnerToHostMessage[] = [];
+			const controller1 = await controllerFor(f, { attemptId: "attempt-1" });
+			const host1 = await connectHost(f, (message) => received1.push(message));
+			host1.send({ kind: "hello", runId: f.runId, host: "pi", sessionId: "s1" });
+			await expect(controller1.start()).resolves.toMatchObject({ state: "complete" });
+			const terminal1 = await waitFor(() => received1.find((message) => message.kind === "terminal"));
+			expect(terminal1.payload).toMatchObject({ runId: f.runId, chartId: "events", outcome: "complete" });
+
+			const runDir = resolveRunPaths(f.runId, f.storage).runDir;
+			expect(existsSync(join(runDir, "terminal-notification"))).toBe(false);
+			expect(existsSync(join(runDir, "terminal-notification-history"))).toBe(false);
+
+			const status1 = await readRunStatus(f.runId);
+			expect(status1?.terminalNotification).toEqual(terminal1.payload);
+			expect(hasTerminalPresented(status1, "pi", "s1")).toBe(false);
+
+			// Resume without confirmation: a connected host receives the terminal notification again.
+			const received2: RunnerToHostMessage[] = [];
+			const controller2 = await controllerFor(f, { attemptId: "attempt-2" });
+			const host2 = await connectHost(f, (message) => received2.push(message));
+			host2.send({ kind: "hello", runId: f.runId, host: "pi", sessionId: "s1" });
+			await expect(controller2.start()).resolves.toMatchObject({ state: "complete" });
+			const terminal2 = await waitFor(() => received2.find((message) => message.kind === "terminal"));
+			expect(terminal2.payload.outcome).toBe("complete");
+
+			// Confirm idempotently by host+sessionId even after the runner exited.
+			await confirmTerminalNotificationPresented(f.runId, "pi", "s1");
+			await confirmTerminalNotificationPresented(f.runId, "pi", "s1");
+			await confirmTerminalNotificationPresented(f.runId, "claude", "s1");
+			const confirmed = await readRunStatus(f.runId);
+			expect(confirmed?.terminalPresented).toHaveLength(2);
+			expect(hasTerminalPresented(confirmed, "pi", "s1")).toBe(true);
+			expect(hasTerminalPresented(confirmed, "claude", "s1")).toBe(true);
+
+			// Starting a new resumed attempt clears terminalPresented in status.
+			const controller3 = await controllerFor(f, { attemptId: "attempt-3" });
+			const starting = await readRunStatus(f.runId);
+			expect(starting?.state).toBe("starting");
+			expect(starting?.terminalNotification).toBeUndefined();
+			expect(starting?.terminalPresented).toBeUndefined();
+			await expect(controller3.start()).resolves.toMatchObject({ state: "complete" });
+		});
+	});
 });
 
 const dsn = process.env.HYPERCHART_PG_DSN;
@@ -306,10 +368,13 @@ describePg("user gate events over PostgreSQL NOTIFY", () => {
 			// A message for another run is filtered on the receiving side.
 			client.send({ kind: "hello", runId: "other", host: "pi", sessionId: "s1" });
 			await waitFor(() => (fromHost.length >= 2 ? true : undefined));
-			expect(fromHost).toEqual([
-				{ kind: "hello", runId, host: "pi", sessionId: "s1" },
-				{ kind: "presented", runId, branchId: "main", gateSeqId: 7, host: "pi", sessionId: "s1" },
-			]);
+			expect(fromHost).toHaveLength(2);
+			expect(fromHost).toEqual(
+				expect.arrayContaining([
+					{ kind: "hello", runId, host: "pi", sessionId: "s1" },
+					{ kind: "presented", runId, branchId: "main", gateSeqId: 7, host: "pi", sessionId: "s1" },
+				]),
+			);
 
 			const small: RunnerToHostMessage = {
 				kind: "user_gate",
@@ -324,9 +389,31 @@ describePg("user gate events over PostgreSQL NOTIFY", () => {
 			};
 			server.broadcast(small);
 			server.broadcast({ ...small, gateSeqId: 8, prompt: "x".repeat(9_000) });
-			await waitFor(() => (toHost.length >= 2 ? true : undefined));
-			expect(toHost[0]).toEqual(small);
-			expect(toHost[1]).toEqual({ kind: "user_gate_ref", runId, branchId: "main", gateSeqId: 8, attempt: 1 });
+			const smallTerminal: RunnerToHostMessage = {
+				kind: "terminal",
+				runId,
+				payload: { runId, branchId: "main", chartId: "events", outcome: "complete", prompt: "Done.", artifacts: [] },
+				attempt: 1,
+			};
+			server.broadcast(smallTerminal);
+			server.broadcast({
+				...smallTerminal,
+				payload: { ...smallTerminal.payload, prompt: "y".repeat(9_000) },
+			});
+			client.send({ kind: "terminal_presented", runId, host: "pi", sessionId: "s1" });
+			await waitFor(() => (toHost.length >= 4 && fromHost.length >= 3 ? true : undefined));
+			expect(toHost).toHaveLength(4);
+			expect(toHost).toEqual(
+				expect.arrayContaining([
+					small,
+					{ kind: "user_gate_ref", runId, branchId: "main", gateSeqId: 8, attempt: 1 },
+					smallTerminal,
+					{ kind: "terminal_ref", runId, attempt: 1 },
+				]),
+			);
+			expect(fromHost).toEqual(
+				expect.arrayContaining([{ kind: "terminal_presented", runId, host: "pi", sessionId: "s1" }]),
+			);
 		} finally {
 			await server.close();
 		}
@@ -358,6 +445,23 @@ describePg("user gate events over PostgreSQL NOTIFY", () => {
 			await expect.poll(async () => (await presentedRecords(pg)).length, { timeout: 5_000 }).toBe(1);
 			await controller.respondToUserInteraction("main", gate.gateSeqId, { type: "APPROVED" });
 			await expect(running).resolves.toMatchObject({ state: "complete" });
+			const terminal = await waitFor(() => received.find((message) => message.kind === "terminal"));
+			expect(terminal.payload).toMatchObject({ runId: pg.runId, chartId: "events", outcome: "complete" });
+
+			// PostgreSQL run must not create any terminal-notification* files on disk.
+			const runDir = resolveRunPaths(pg.runId, storage).runDir;
+			expect(existsSync(join(runDir, "terminal-notification"))).toBe(false);
+			expect(existsSync(join(runDir, "terminal-notification-history"))).toBe(false);
+
+			const status = await readRunStatus(pg.runId);
+			expect(status?.terminalNotification).toEqual(terminal.payload);
+			expect(hasTerminalPresented(status, "pi", "s1")).toBe(false);
+			await confirmTerminalNotificationPresented(pg.runId, "pi", "s1");
+			await confirmTerminalNotificationPresented(pg.runId, "pi", "s1");
+			const confirmed = await readRunStatus(pg.runId);
+			expect(confirmed?.terminalPresented).toHaveLength(1);
+			expect(hasTerminalPresented(confirmed, "pi", "s1")).toBe(true);
+
 			const store = await openRunLogStore(pg.runId, { access: "writer" });
 			try {
 				await store.deleteRunData();

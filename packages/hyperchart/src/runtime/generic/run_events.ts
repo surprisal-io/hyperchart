@@ -24,6 +24,7 @@ export { parseHostMessage, parseRunnerMessage } from "./run_events_model.js";
 export type {
 	HostHello,
 	HostPresented,
+	HostTerminalPresented,
 	HostToRunnerMessage,
 	RunEventClient,
 	RunEventClientHandlers,
@@ -31,6 +32,8 @@ export type {
 	RunEventServer,
 	RunEventServerHandlers,
 	RunnerToHostMessage,
+	TerminalNotificationEvent,
+	TerminalNotificationRef,
 	UserGateEvent,
 	UserGateRef,
 } from "./run_events_model.js";

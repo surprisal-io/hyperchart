@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { initializeRun, saveRunMeta } from "../packages/hyperchart/src/runtime/generic/run_dir.js";
 import { withRunStorage, type RunStorage } from "../packages/hyperchart/src/runtime/generic/run_paths.js";
-import { patchRunStatus } from "../packages/hyperchart/src/runtime/generic/run_status.js";
 import {
-	persistTerminalNotificationRequest,
-	hasTerminalNotificationReceipt,
-} from "../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
+	hasTerminalPresented,
+	patchRunStatus,
+	readRunStatus,
+} from "../packages/hyperchart/src/runtime/generic/run_status.js";
 import * as monitor from "../packages/claude-hyperchart/src/monitor.js";
 import { createHyperchartMcpTools } from "../packages/claude-hyperchart/src/mcp/tools.js";
 
@@ -40,16 +40,19 @@ it("Claude monitor uses explicit runsRoot under conflicting ambient storage and 
 				originSessionId: "session",
 				createdAt: new Date().toISOString(),
 			});
-			await patchRunStatus(runId, { chartId: "chart", branchIds: ["main"], state: "running" });
-			await persistTerminalNotificationRequest(runId, {
-				runId,
-				branchId: "main",
+			await patchRunStatus(runId, {
 				chartId: "chart",
-				outcome: "complete",
-				prompt: storage.rootDir,
-				artifacts: [],
+				branchIds: [],
+				state: "complete",
+				terminalNotification: {
+					runId,
+					branchId: "main",
+					chartId: "chart",
+					outcome: "complete",
+					prompt: storage.rootDir,
+					artifacts: [],
+				},
 			});
-			await patchRunStatus(runId, { state: "complete" });
 		});
 	}
 	const lines: string[] = [];
@@ -67,8 +70,8 @@ it("Claude monitor uses explicit runsRoot under conflicting ambient storage and 
 		expect(await monitor.emitPendingClaudeTerminalNotifications(options)).toBe(1);
 	});
 	expect(lines).toHaveLength(1);
-	expect(withRunStorage(a, () => hasTerminalNotificationReceipt(runId, "claude", "session"))).toBe(true);
-	expect(withRunStorage(b, () => hasTerminalNotificationReceipt(runId, "claude", "session"))).toBe(false);
+	expect(hasTerminalPresented(await withRunStorage(a, () => readRunStatus(runId)), "claude", "session")).toBe(true);
+	expect(hasTerminalPresented(await withRunStorage(b, () => readRunStatus(runId)), "claude", "session")).toBe(false);
 });
 
 it("Claude MCP intentionally supplies its hashed storage to monitor scans", async () => {

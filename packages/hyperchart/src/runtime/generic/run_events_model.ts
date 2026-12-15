@@ -1,9 +1,11 @@
 import type { ActionUID, SchemaAst } from "../../core/types.js";
 import type { BranchId } from "../../core/durable_events.js";
+import { normalizeTerminalNotificationPayload, type TerminalNotificationPayload } from "./run_status_model.js";
 
 /**
  * Messages exchanged between a live runner and the host sessions that show its
- * user() gates, plus their validating parsers. Transport-independent.
+ * user() gates and terminal notifications, plus their validating parsers.
+ * Transport-independent.
  */
 export type UserGateEvent = Readonly<{
 	kind: "user_gate";
@@ -28,7 +30,22 @@ export type UserGateRef = Readonly<{
 	attempt: number;
 }>;
 
-export type RunnerToHostMessage = UserGateEvent | UserGateRef;
+export type TerminalNotificationEvent = Readonly<{
+	kind: "terminal";
+	runId: string;
+	payload: TerminalNotificationPayload;
+	/** Delivery attempt, starting at 1; resets when a host reconnects. */
+	attempt: number;
+}>;
+
+/** The terminal notification did not fit the transport; the host loads it from run status. */
+export type TerminalNotificationRef = Readonly<{
+	kind: "terminal_ref";
+	runId: string;
+	attempt: number;
+}>;
+
+export type RunnerToHostMessage = UserGateEvent | UserGateRef | TerminalNotificationEvent | TerminalNotificationRef;
 
 export type HostHello = Readonly<{ kind: "hello"; runId: string; host: string; sessionId: string }>;
 export type HostPresented = Readonly<{
@@ -39,7 +56,13 @@ export type HostPresented = Readonly<{
 	host: string;
 	sessionId: string;
 }>;
-export type HostToRunnerMessage = HostHello | HostPresented;
+export type HostTerminalPresented = Readonly<{
+	kind: "terminal_presented";
+	runId: string;
+	host: string;
+	sessionId: string;
+}>;
+export type HostToRunnerMessage = HostHello | HostPresented | HostTerminalPresented;
 
 /** Reply target for one host connection; for PostgreSQL this is the broadcast channel. */
 export type RunEventPeer = Readonly<{ send(message: RunnerToHostMessage): void }>;
@@ -89,64 +112,95 @@ export function parseHostMessage(line: string): HostToRunnerMessage | undefined 
 	if (typeof value.sessionId !== "string") {
 		return undefined;
 	}
-	if (value.kind === "hello") {
-		return { kind: "hello", runId: value.runId, host: value.host, sessionId: value.sessionId };
+	switch (value.kind) {
+		case "hello":
+			return { kind: "hello", runId: value.runId, host: value.host, sessionId: value.sessionId };
+		case "presented":
+			if (typeof value.branchId === "string" && isPositiveInteger(value.gateSeqId)) {
+				return {
+					kind: "presented",
+					runId: value.runId,
+					branchId: value.branchId,
+					gateSeqId: value.gateSeqId,
+					host: value.host,
+					sessionId: value.sessionId,
+				};
+			}
+			return undefined;
+		case "terminal_presented":
+			return {
+				kind: "terminal_presented",
+				runId: value.runId,
+				host: value.host,
+				sessionId: value.sessionId,
+			};
+		default:
+			return undefined;
 	}
-	if (value.kind === "presented" && typeof value.branchId === "string" && isPositiveInteger(value.gateSeqId)) {
-		return {
-			kind: "presented",
-			runId: value.runId,
-			branchId: value.branchId,
-			gateSeqId: value.gateSeqId,
-			host: value.host,
-			sessionId: value.sessionId,
-		};
-	}
-	return undefined;
 }
 
 export function parseRunnerMessage(line: string): RunnerToHostMessage | undefined {
 	const value = parseJson(line);
-	if (
-		value === undefined ||
-		typeof value.runId !== "string" ||
-		typeof value.branchId !== "string" ||
-		!isPositiveInteger(value.gateSeqId) ||
-		!isPositiveInteger(value.attempt)
-	) {
+	if (value === undefined || typeof value.runId !== "string" || !isPositiveInteger(value.attempt)) {
 		return undefined;
 	}
-	if (value.kind === "user_gate_ref") {
-		return {
-			kind: "user_gate_ref",
-			runId: value.runId,
-			branchId: value.branchId,
-			gateSeqId: value.gateSeqId,
-			attempt: value.attempt,
-		};
+	switch (value.kind) {
+		case "user_gate_ref":
+			if (typeof value.branchId === "string" && isPositiveInteger(value.gateSeqId)) {
+				return {
+					kind: "user_gate_ref",
+					runId: value.runId,
+					branchId: value.branchId,
+					gateSeqId: value.gateSeqId,
+					attempt: value.attempt,
+				};
+			}
+			return undefined;
+		case "user_gate":
+			if (
+				typeof value.branchId === "string" &&
+				isPositiveInteger(value.gateSeqId) &&
+				typeof value.prompt === "string" &&
+				Array.isArray(value.options) &&
+				Array.isArray(value.events) &&
+				typeof value.actionUid === "object" &&
+				value.actionUid !== null
+			) {
+				return {
+					kind: "user_gate",
+					runId: value.runId,
+					branchId: value.branchId,
+					gateSeqId: value.gateSeqId,
+					actionUid: value.actionUid as ActionUID,
+					prompt: value.prompt,
+					options: value.options as string[],
+					events: value.events as string[],
+					...(value.reply === undefined ? {} : { reply: value.reply as SchemaAst }),
+					attempt: value.attempt,
+				};
+			}
+			return undefined;
+		case "terminal": {
+			const payload = normalizeTerminalNotificationPayload(value.payload);
+			if (payload === undefined) {
+				return undefined;
+			}
+			return {
+				kind: "terminal",
+				runId: value.runId,
+				payload,
+				attempt: value.attempt,
+			};
+		}
+		case "terminal_ref":
+			return {
+				kind: "terminal_ref",
+				runId: value.runId,
+				attempt: value.attempt,
+			};
+		default:
+			return undefined;
 	}
-	if (
-		value.kind === "user_gate" &&
-		typeof value.prompt === "string" &&
-		Array.isArray(value.options) &&
-		Array.isArray(value.events) &&
-		typeof value.actionUid === "object" &&
-		value.actionUid !== null
-	) {
-		return {
-			kind: "user_gate",
-			runId: value.runId,
-			branchId: value.branchId,
-			gateSeqId: value.gateSeqId,
-			actionUid: value.actionUid as ActionUID,
-			prompt: value.prompt,
-			options: value.options as string[],
-			events: value.events as string[],
-			...(value.reply === undefined ? {} : { reply: value.reply as SchemaAst }),
-			attempt: value.attempt,
-		};
-	}
-	return undefined;
 }
 
 function isPositiveInteger(value: unknown): value is number {

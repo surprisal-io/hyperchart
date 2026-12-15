@@ -32,11 +32,10 @@ import { branchSessionSegment } from "../../packages/hyperchart/src/runtime/gene
 import { JsonlLogStore } from "../../packages/hyperchart/src/runtime/generic/log_store.js";
 import { loadRunMeta, saveRunMeta } from "../../packages/hyperchart/src/runtime/generic/run_dir.js";
 import {
-	hasTerminalNotificationReceipt,
-	persistTerminalNotificationRequest,
-	removeTerminalNotificationOutbox,
-} from "../../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
-import { patchRunStatus, readRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
+	hasTerminalPresented,
+	patchRunStatus,
+	readRunStatus,
+} from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import {
 	readSessionProgress,
 	updateSessionProgress,
@@ -617,29 +616,28 @@ describe("hyperchart extension", () => {
 		const foreignWorkDir = createRun("foreign-workdir-terminal", otherProjectDir, chartPath, "session-a");
 		for (const { runId, runDir } of [owned, foreignSession, foreignWorkDir]) {
 			await withRunStorage(testStorage(), () =>
-				persistTerminalNotificationRequest(runId, {
-					runId,
-					branchId: "main",
+				patchRunStatus(runId, {
+					branchIds: [],
 					chartId: "demo",
-					outcome: "complete",
-					prompt: `terminal ${runDir}`,
-					artifacts: [],
+					state: "complete",
+					attemptId: `attempt-${runId}`,
+					terminalNotification: {
+						runId,
+						branchId: "main",
+						chartId: "demo",
+						outcome: "complete",
+						prompt: `terminal ${runDir}`,
+						artifacts: [],
+					},
 				}),
 			);
-			await withRunStorage(testStorage(), () =>
-				patchRunStatus(runId, { branchIds: ["main"], chartId: "demo", state: "complete" }),
-			);
 		}
-		// Created last so it is scanned first: its malformed outbox must not prevent the
+		// Created last so it is scanned first: its malformed status must not prevent the
 		// valid owned run from being recovered.
 		const malformed = createRun("malformed-terminal", projectDir, chartPath, "session-a");
-		mkdirSync(join(malformed.runDir, "terminal-notification"), { recursive: true });
-		writeFileSync(join(malformed.runDir, "terminal-notification", "request.json"), "{not-json\n");
-		await withRunStorage(testStorage(), () =>
-			patchRunStatus(malformed.runId, { branchIds: ["main"], chartId: "demo", state: "complete" }),
-		);
+		writeFileSync(join(malformed.runDir, "status.json"), "{not-json\n");
 		let sessionStart: ((event: { reason: string }, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
-		const sent: Array<{ customType: string; details: { requestId: string } }> = [];
+		const sent: Array<{ customType: string; details: { runId: string; attemptId?: string } }> = [];
 		const pi = {
 			registerCommand: () => {},
 			registerTool: () => {},
@@ -648,7 +646,8 @@ describe("hyperchart extension", () => {
 					sessionStart = handler;
 				}
 			},
-			sendMessage: (message: { customType: string; details: { requestId: string } }) => sent.push(message),
+			sendMessage: (message: { customType: string; details: { runId: string; attemptId?: string } }) =>
+				sent.push(message),
 			events: { on: () => {}, emit: () => {} },
 		} as unknown as ExtensionAPI;
 		register(pi);
@@ -661,32 +660,43 @@ describe("hyperchart extension", () => {
 
 		expect(sent).toHaveLength(1);
 		expect(sent[0]?.customType).toBe("hyperchart-terminal");
-		expect(withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(owned.runId, "pi", "session-a"))).toBe(
-			true,
-		);
 		expect(
-			withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(foreignSession.runId, "pi", "session-a")),
+			hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(owned.runId)), "pi", "session-a"),
+		).toBe(true);
+		expect(
+			hasTerminalPresented(
+				await withRunStorage(testStorage(), () => readRunStatus(foreignSession.runId)),
+				"pi",
+				"session-a",
+			),
 		).toBe(false);
 		expect(
-			withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(foreignWorkDir.runId, "pi", "session-a")),
+			hasTerminalPresented(
+				await withRunStorage(testStorage(), () => readRunStatus(foreignWorkDir.runId)),
+				"pi",
+				"session-a",
+			),
 		).toBe(false);
 	});
 
 	it("confirms only after Pi accepts the message and retries a pre-delivery failure", async () => {
 		const chartPath = writeChart("terminal-send-order");
-		const { runId, runDir } = createRun("terminal-send-order", projectDir, chartPath, "session-a");
+		const { runId } = createRun("terminal-send-order", projectDir, chartPath, "session-a");
 		await withRunStorage(testStorage(), () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "terminal-send-order",
-				branchId: "main",
+			patchRunStatus(runId, {
+				branchIds: [],
 				chartId: "demo",
-				outcome: "complete",
-				prompt: "done",
-				artifacts: [],
+				state: "complete",
+				attemptId: "attempt-1",
+				terminalNotification: {
+					runId: "terminal-send-order",
+					branchId: "main",
+					chartId: "demo",
+					outcome: "complete",
+					prompt: "done",
+					artifacts: [],
+				},
 			}),
-		);
-		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "demo", state: "complete" }),
 		);
 		let sessionStart: ((event: { reason: string }, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 		let attempts = 0;
@@ -700,9 +710,6 @@ describe("hyperchart extension", () => {
 			},
 			sendMessage: () => {
 				attempts++;
-				expect(withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(runId, "pi", "session-a"))).toBe(
-					false,
-				);
 				if (attempts === 1) {
 					throw new Error("send failed");
 				}
@@ -717,28 +724,36 @@ describe("hyperchart extension", () => {
 
 		await sessionStart?.({ reason: "startup" }, context);
 		expect(attempts).toBe(1);
-		expect(withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(runId, "pi", "session-a"))).toBe(false);
+		expect(hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a")).toBe(
+			false,
+		);
 		await sessionStart?.({ reason: "resume" }, context);
 		expect(attempts).toBe(2);
-		expect(withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(runId, "pi", "session-a"))).toBe(true);
+		expect(hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a")).toBe(
+			true,
+		);
 	});
 
 	it("does not resend a terminal request already persisted in the Pi session", async () => {
 		const chartPath = writeChart("terminal-persisted");
-		const { runId, runDir } = createRun("persisted-terminal", projectDir, chartPath, "session-a");
-		const request = await withRunStorage(testStorage(), () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "persisted-terminal",
-				branchId: "main",
-				chartId: "demo",
-				outcome: "failed",
-				prompt: "failed terminal",
-				artifacts: [],
-				error: "boom",
-			}),
-		);
+		const { runId } = createRun("persisted-terminal", projectDir, chartPath, "session-a");
 		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "demo", state: "failed", error: "boom" }),
+			patchRunStatus(runId, {
+				branchIds: [],
+				chartId: "demo",
+				state: "failed",
+				attemptId: "attempt-persisted",
+				error: "boom",
+				terminalNotification: {
+					runId: "persisted-terminal",
+					branchId: "main",
+					chartId: "demo",
+					outcome: "failed",
+					prompt: "failed terminal",
+					artifacts: [],
+					error: "boom",
+				},
+			}),
 		);
 		let sessionStart: ((event: { reason: string }, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 		let sends = 0;
@@ -768,19 +783,21 @@ describe("hyperchart extension", () => {
 				customType: "hyperchart-terminal",
 				content: "failed terminal",
 				display: true,
-				details: { requestId: request.requestId },
+				details: { runId, attemptId: "attempt-persisted" },
 			},
 		];
 
 		await sessionStart?.({ reason: "resume" }, context);
 
 		expect(sends).toBe(0);
-		expect(withRunStorage(testStorage(), () => hasTerminalNotificationReceipt(runId, "pi", "session-a"))).toBe(true);
+		expect(hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a")).toBe(
+			true,
+		);
 	});
 
-	it("delivers an identical post-rewind notification because it has a new request identity", async () => {
+	it("delivers an identical post-rewind notification because it has a new attempt identity", async () => {
 		const chartPath = writeChart("terminal-rewind-generation");
-		const { runId, runDir } = createRun("terminal-rewind-generation", projectDir, chartPath, "session-a");
+		const { runId } = createRun("terminal-rewind-generation", projectDir, chartPath, "session-a");
 		const payload = {
 			runId: "terminal-rewind-generation",
 			branchId: "main",
@@ -789,15 +806,18 @@ describe("hyperchart extension", () => {
 			prompt: "identical terminal",
 			artifacts: [],
 		};
-		const oldRequest = await withRunStorage(testStorage(), () => persistTerminalNotificationRequest(runId, payload));
-		withRunStorage(testStorage(), () => removeTerminalNotificationOutbox(runId));
-		const newRequest = await withRunStorage(testStorage(), () => persistTerminalNotificationRequest(runId, payload));
 		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "demo", state: "complete" }),
+			patchRunStatus(runId, {
+				branchIds: [],
+				chartId: "demo",
+				state: "complete",
+				attemptId: "attempt-2",
+				terminalNotification: payload,
+				terminalPresented: undefined,
+			}),
 		);
-		expect(newRequest.requestId).not.toBe(oldRequest.requestId);
 		let sessionStart: ((event: { reason: string }, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
-		const sent: Array<{ details: { requestId: string } }> = [];
+		const sent: Array<{ details: { attemptId?: string } }> = [];
 		const pi = {
 			registerCommand: () => {},
 			registerTool: () => {},
@@ -806,7 +826,7 @@ describe("hyperchart extension", () => {
 					sessionStart = handler;
 				}
 			},
-			sendMessage: (message: { details: { requestId: string } }) => sent.push(message),
+			sendMessage: (message: { details: { attemptId?: string } }) => sent.push(message),
 			events: { on: () => {}, emit: () => {} },
 		} as unknown as ExtensionAPI;
 		register(pi);
@@ -822,12 +842,12 @@ describe("hyperchart extension", () => {
 				customType: "hyperchart-terminal",
 				content: "identical terminal",
 				display: true,
-				details: { requestId: oldRequest.requestId },
+				details: { runId, attemptId: "attempt-1" },
 			},
 		];
 
 		await sessionStart?.({ reason: "resume" }, context);
-		expect(sent.map((message) => message.details.requestId)).toEqual([newRequest.requestId]);
+		expect(sent.map((message) => message.details.attemptId)).toEqual(["attempt-2"]);
 	});
 
 	it("lists project and user charts with project precedence", async () => {

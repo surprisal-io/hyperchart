@@ -40,8 +40,7 @@ import {
 	type RunTerminalState,
 	terminalStateForFinalMachine,
 } from "./run_outcome.js";
-import { renderTerminalNotificationPayload } from "./terminal_notification.js";
-import type { TerminalNotificationPayload } from "../runtime/generic/terminal_notifications.js";
+import { renderTerminalNotificationPayload, type TerminalNotificationPayload } from "./terminal_notification.js";
 
 export type BranchExecutionOverview = Readonly<{
 	activeLeaves: readonly string[];

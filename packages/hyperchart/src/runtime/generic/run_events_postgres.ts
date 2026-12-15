@@ -8,6 +8,7 @@ import {
 	type RunEventServer,
 	type RunEventServerHandlers,
 	type RunnerToHostMessage,
+	type TerminalNotificationRef,
 	type UserGateRef,
 } from "./run_events_model.js";
 
@@ -27,10 +28,14 @@ export function servePostgres(
 	handlers: RunEventServerHandlers,
 	onWarn: (message: string) => void,
 ): RunEventServer {
+	const pendingNotifies = new Set<Promise<void>>();
 	const broadcast = (message: RunnerToHostMessage) => {
-		void notifyPostgresChannel(dsn, USER_GATE_CHANNEL, serializeForNotify(message), onWarn).catch((error: unknown) =>
-			onWarn(`Hyperchart run events notify failed: ${error instanceof Error ? error.message : String(error)}`),
-		);
+		const task = notifyPostgresChannel(dsn, USER_GATE_CHANNEL, serializeForNotify(message), onWarn)
+			.catch((error: unknown) =>
+				onWarn(`Hyperchart run events notify failed: ${error instanceof Error ? error.message : String(error)}`),
+			)
+			.finally(() => pendingNotifies.delete(task));
+		pendingNotifies.add(task);
 	};
 	const peer: RunEventPeer = { send: broadcast };
 	const unsubscribe = subscribePostgresChannel(
@@ -48,6 +53,9 @@ export function servePostgres(
 		ready: unsubscribe.ready,
 		broadcast,
 		close: async () => {
+			if (pendingNotifies.size > 0) {
+				await Promise.allSettled([...pendingNotifies]);
+			}
 			unsubscribe();
 		},
 	};
@@ -81,18 +89,33 @@ export async function connectPostgres(
 	};
 }
 
-/** Full content when it fits the NOTIFY limit, otherwise a reference the host resolves from the journal. */
+/** Full content when it fits the NOTIFY limit, otherwise a reference the host resolves from storage. */
 function serializeForNotify(message: RunnerToHostMessage): string {
 	const full = JSON.stringify(message);
-	if (message.kind !== "user_gate" || Buffer.byteLength(full) <= NOTIFY_PAYLOAD_LIMIT) {
+	if (Buffer.byteLength(full) <= NOTIFY_PAYLOAD_LIMIT) {
 		return full;
 	}
-	const ref: UserGateRef = {
-		kind: "user_gate_ref",
-		runId: message.runId,
-		branchId: message.branchId,
-		gateSeqId: message.gateSeqId,
-		attempt: message.attempt,
-	};
-	return JSON.stringify(ref);
+	switch (message.kind) {
+		case "user_gate": {
+			const ref: UserGateRef = {
+				kind: "user_gate_ref",
+				runId: message.runId,
+				branchId: message.branchId,
+				gateSeqId: message.gateSeqId,
+				attempt: message.attempt,
+			};
+			return JSON.stringify(ref);
+		}
+		case "terminal": {
+			const ref: TerminalNotificationRef = {
+				kind: "terminal_ref",
+				runId: message.runId,
+				attempt: message.attempt,
+			};
+			return JSON.stringify(ref);
+		}
+		case "user_gate_ref":
+		case "terminal_ref":
+			return full;
+	}
 }

@@ -20,12 +20,22 @@ export {
 } from "../runtime/generic/session_steering.js";
 export type { SessionSteeringRequest } from "../runtime/generic/session_steering.js";
 export {
+	confirmTerminalNotificationPresented,
+	defaultFailedTerminalNotificationPayload,
+	hasTerminalPresented,
 	isPidAlive,
 	isRunLive,
 	isTerminalRunState,
 	markRunHeartbeat,
 	patchRunStatus,
 	readRunStatus,
+	recoverStaleRunStatus,
 	runStatusPath,
 } from "../runtime/generic/run_status.js";
-export type { HyperchartRunState, HyperchartRunStatus, RunStatusPatch } from "../runtime/generic/run_status.js";
+export type {
+	HyperchartRunState,
+	HyperchartRunStatus,
+	RunStatusPatch,
+	TerminalNotificationPayload,
+	TerminalPresentedReceipt,
+} from "../runtime/generic/run_status.js";

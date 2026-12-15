@@ -12,6 +12,23 @@ import type { BranchId } from "../../core/durable_events.js";
  */
 export type HyperchartRunState = "starting" | "running" | "complete" | "failed" | "stopping" | "stopped";
 
+export type TerminalNotificationPayload = Readonly<{
+	runId: string;
+	branchId: BranchId;
+	chartId: string;
+	outcome: "complete" | "failed";
+	prompt: string;
+	artifacts: readonly string[];
+	/** Present for failed outcomes so hosts and recovery preserve the real runner error. */
+	error?: string;
+}>;
+
+export type TerminalPresentedReceipt = Readonly<{
+	host: string;
+	sessionId: string;
+	at: number;
+}>;
+
 export type HyperchartRunStatus = {
 	version: 2;
 	runId: string;
@@ -28,13 +45,45 @@ export type HyperchartRunStatus = {
 	exitCode?: number;
 	error?: string;
 	replayWarnings?: string[];
+	/** Rendered terminal notification payload, written atomically with a terminal state. */
+	terminalNotification?: TerminalNotificationPayload;
+	/** Host sessions that confirmed presenting the current terminal notification (idempotent by host+sessionId). */
+	terminalPresented?: readonly TerminalPresentedReceipt[];
 };
 
 export type RunStatusPatch = {
 	[K in keyof Omit<HyperchartRunStatus, "version" | "runId" | "startedAt">]?:
 		| Omit<HyperchartRunStatus, "version" | "runId" | "startedAt">[K]
 		| undefined;
+} & {
+	/** Atomically append a host+sessionId presentation receipt if not already present on a terminal status. */
+	confirmTerminalPresented?: TerminalPresentedReceipt;
 };
+
+export function defaultFailedTerminalNotificationPayload(input: {
+	runId: string;
+	branchId: BranchId;
+	chartId: string;
+	error: string;
+}): TerminalNotificationPayload {
+	return {
+		runId: input.runId,
+		branchId: input.branchId,
+		chartId: input.chartId,
+		outcome: "failed",
+		prompt: `Hyperchart run ${input.runId} (${input.chartId}) failed: ${input.error}. Inspect run ${input.runId}.`,
+		artifacts: [],
+		error: input.error,
+	};
+}
+
+export function hasTerminalPresented(
+	status: HyperchartRunStatus | undefined,
+	host: string,
+	sessionId: string,
+): boolean {
+	return status?.terminalPresented?.some((entry) => entry.host === host && entry.sessionId === sessionId) ?? false;
+}
 
 /** Merge one patch over the previous status. A key present in the patch wins even when undefined. */
 export function applyRunStatusPatch(
@@ -49,13 +98,23 @@ export function applyRunStatusPatch(
 	const error = valueFor("error", patch, previous);
 	const replayWarnings = valueFor("replayWarnings", patch, previous);
 	const attemptId = valueFor("attemptId", patch, previous);
+	const terminalNotification = valueFor("terminalNotification", patch, previous);
+	let terminalPresented = valueFor("terminalPresented", patch, previous);
+	const nextState = valueFor("state", patch, previous) ?? "starting";
+	if (patch.confirmTerminalPresented !== undefined && (nextState === "complete" || nextState === "failed")) {
+		const receipt = patch.confirmTerminalPresented;
+		const existing = terminalPresented ?? [];
+		if (!existing.some((entry) => entry.host === receipt.host && entry.sessionId === receipt.sessionId)) {
+			terminalPresented = [...existing, receipt];
+		}
+	}
 	const branchIds = valueFor("branchIds", patch, previous) ?? ["main"];
 	assertBranchIds(branchIds);
 	return {
 		version: 2,
 		runId,
 		chartId: valueFor("chartId", patch, previous) ?? "unknown",
-		state: valueFor("state", patch, previous) ?? "starting",
+		state: nextState,
 		branchIds: [...branchIds],
 		...(attemptId === undefined ? {} : { attemptId }),
 		startedAt: previous?.startedAt ?? now,
@@ -65,6 +124,8 @@ export function applyRunStatusPatch(
 		...(exitCode === undefined ? {} : { exitCode }),
 		...(error === undefined ? {} : { error }),
 		...(replayWarnings === undefined ? {} : { replayWarnings }),
+		...(terminalNotification === undefined ? {} : { terminalNotification }),
+		...(terminalPresented === undefined ? {} : { terminalPresented: [...terminalPresented] }),
 	};
 }
 
@@ -118,6 +179,8 @@ export function normalizeRunStatus(value: unknown, expectedRunId: string): Hyper
 	} catch {
 		return undefined;
 	}
+	const terminalNotification = normalizeTerminalNotificationPayload(value.terminalNotification);
+	const terminalPresented = normalizeTerminalPresented(value.terminalPresented);
 	return {
 		version: 2,
 		runId: value.runId,
@@ -134,7 +197,58 @@ export function normalizeRunStatus(value: unknown, expectedRunId: string): Hyper
 		...(Array.isArray(value.replayWarnings) && value.replayWarnings.every((entry) => typeof entry === "string")
 			? { replayWarnings: value.replayWarnings }
 			: {}),
+		...(terminalNotification === undefined ? {} : { terminalNotification }),
+		...(terminalPresented === undefined ? {} : { terminalPresented }),
 	};
+}
+
+export function normalizeTerminalNotificationPayload(value: unknown): TerminalNotificationPayload | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.runId !== "string" ||
+		typeof value.branchId !== "string" ||
+		typeof value.chartId !== "string" ||
+		(value.outcome !== "complete" && value.outcome !== "failed") ||
+		typeof value.prompt !== "string" ||
+		!Array.isArray(value.artifacts) ||
+		!value.artifacts.every((entry) => typeof entry === "string") ||
+		(value.error !== undefined && typeof value.error !== "string")
+	) {
+		return undefined;
+	}
+	return {
+		runId: value.runId,
+		branchId: value.branchId,
+		chartId: value.chartId,
+		outcome: value.outcome,
+		prompt: value.prompt,
+		artifacts: [...value.artifacts],
+		...(value.error === undefined ? {} : { error: value.error }),
+	};
+}
+
+function normalizeTerminalPresented(value: unknown): TerminalPresentedReceipt[] | undefined {
+	if (!Array.isArray(value)) {
+		return undefined;
+	}
+	const seen = new Set<string>();
+	const result: TerminalPresentedReceipt[] = [];
+	for (const entry of value) {
+		if (
+			!isRecord(entry) ||
+			typeof entry.host !== "string" ||
+			typeof entry.sessionId !== "string" ||
+			typeof entry.at !== "number"
+		) {
+			return undefined;
+		}
+		const id = `${entry.host}\0${entry.sessionId}`;
+		if (!seen.has(id)) {
+			seen.add(id);
+			result.push({ host: entry.host, sessionId: entry.sessionId, at: entry.at });
+		}
+	}
+	return result;
 }
 
 /** JSONL backend file name beside log.jsonl. */
@@ -161,12 +275,12 @@ export function writeRunStatusFile(path: string, status: HyperchartRunStatus): v
 	renameSync(temp, path);
 }
 
-function valueFor<K extends keyof RunStatusPatch>(
+function valueFor<K extends keyof Omit<HyperchartRunStatus, "version" | "runId" | "startedAt">>(
 	key: K,
 	patch: RunStatusPatch,
 	previous: HyperchartRunStatus | undefined,
 ): HyperchartRunStatus[K] | undefined {
-	return Object.hasOwn(patch, key) ? patch[key] : previous?.[key];
+	return Object.hasOwn(patch, key) ? (patch[key] as HyperchartRunStatus[K] | undefined) : previous?.[key];
 }
 
 function assertBranchIds(value: readonly string[]): void {

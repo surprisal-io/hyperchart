@@ -1,9 +1,8 @@
-import { openRunLogStore, resolveRunPaths } from "@surprisal/hyperchart/runtime";
+import { openRunLogStore, recoverStaleRunStatus, resolveRunPaths } from "@surprisal/hyperchart/runtime";
 import { closeSync, existsSync, openSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { recoverStaleRunTerminalNotification } from "@surprisal/hyperchart/runtime";
 import type { HyperchartRunnerConfig } from "@surprisal/hyperchart/runner";
 import { isRunLive, isTerminalRunState, type HyperchartRunStatus } from "@surprisal/hyperchart/sessions";
 
@@ -46,7 +45,7 @@ export function spawnDetachedRunner(config: HyperchartRunnerConfig): number {
 	}
 }
 
-/** Resolves when the run reaches terminal status, recovering a dead runner through the durable outbox helper. */
+/** Resolves when the run reaches terminal status, recovering a dead runner in run status. */
 export async function watchRun(runId: string): Promise<HyperchartRunStatus> {
 	const store = await openRunLogStore(runId, { access: "read" });
 	try {
@@ -61,8 +60,7 @@ export async function watchRun(runId: string): Promise<HyperchartRunStatus> {
 					return status;
 				}
 				if (!isRunLive(status) && Date.now() - status.updatedAt > 20_000) {
-					await recoverStaleRunTerminalNotification(runId);
-					const recovered = await store.readRunStatus();
+					const recovered = await recoverStaleRunStatus(runId);
 					if (recovered !== undefined && isTerminalRunState(recovered.state)) {
 						wait.cancel();
 						return recovered;
