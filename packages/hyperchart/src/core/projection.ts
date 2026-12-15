@@ -182,6 +182,8 @@ export type PendingActorCall =
 export type OpenProjectedUserInteraction = {
 	opened: OpenedGateLog;
 	status: "open";
+	/** Host sessions that confirmed showing this user gate; absent for machine gates. */
+	presented?: readonly Readonly<{ host: string; sessionId: string; seqId: number }>[];
 };
 
 export type ProjectedCompletion = {
@@ -601,6 +603,23 @@ export function projectBranch(
 			}
 			case "user_interaction":
 			case "gate": {
+				if (record.kind === "presented") {
+					const gate = projection.openUserInteractions[record.gateSeqId];
+					if (
+						gate === undefined ||
+						gate.status !== "open" ||
+						gate.opened.type !== "user_interaction" ||
+						!sameActionUid(gate.opened.actionUid, record.actionUid)
+					) {
+						throw new Error(`No open user interaction ${record.gateSeqId} to mark presented`);
+					}
+					const entry = { host: record.host, sessionId: record.sessionId, seqId: record.seqId };
+					gate.presented = [
+						...(gate.presented ?? []).filter((p) => p.host !== entry.host || p.sessionId !== entry.sessionId),
+						entry,
+					];
+					break;
+				}
 				if (record.kind === "opened") {
 					const pending = projection.pendingActions.find(
 						(entry) => sameActionUid(entry.actionUid, record.actionUid) && entry.phase === "running",

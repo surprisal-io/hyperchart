@@ -55,6 +55,12 @@ export type ChartRuntimeOptions = {
 	hostServices?: unknown;
 	now?: () => number;
 	onWarn?: (msg: string) => void;
+	/**
+	 * Observes every durable batch this runtime commits, after the store confirmed it
+	 * and before the machine consumes it. Operational only: hosts use it to react to
+	 * facts such as an opened user gate without re-reading the journal.
+	 */
+	onCommitted?: (records: readonly DurableLogRecord[]) => void;
 };
 
 export class ChartRuntime implements Runtime {
@@ -157,6 +163,7 @@ export class ChartRuntime implements Runtime {
 				switch (effect.kind) {
 					case "durable_records": {
 						const records = await this.options.logStore.appendDrafts(effect.records, this.options.prepareStampedCommit);
+						this.options.onCommitted?.(records);
 						if (!this.quiescing) {
 							this.queue.send({ kind: "durable_records_added", effectId: effect.id, records });
 						}
