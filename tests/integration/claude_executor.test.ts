@@ -275,12 +275,15 @@ describe("ClaudeAgentExecutor", () => {
 
 		const done = startAndAwait(executor, effect({ id: "chart:work:worker:2:2" }));
 		await expect.poll(() => fake.prompts.length).toBe(1);
-		expect(await executor.steer("chart:work:worker", 1, "stale visit")).toBe(false);
-		expect(await executor.steer("chart:work:worker", 2, "focus on tests")).toBe(true);
+		expect(await executor.steer("chart:work:other", "missing")).toBeUndefined();
+		expect(await executor.steer("chart:work:worker", "focus on tests")).toEqual({
+			actionName: "worker",
+			invokeSeqId: 2,
+		});
 		releaseTurn?.();
 		await done;
 		expect(fake.steered).toEqual(["focus on tests"]);
-		await expect.poll(async () => executor.steer("chart:work:worker", 2, "too late")).toBe(false);
+		await expect.poll(async () => executor.steer("chart:work:worker", "too late")).toBeUndefined();
 		await executor.dispose();
 	});
 

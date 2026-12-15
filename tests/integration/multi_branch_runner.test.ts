@@ -84,8 +84,8 @@ class ControlledExecutor implements SteerableAgentExecutor {
 			throw this.disposeError;
 		}
 	}
-	async steer(): Promise<boolean> {
-		return true;
+	async steer() {
+		return undefined;
 	}
 	complete(): void {
 		this.emit?.({ kind: "completed", event: { type: "DONE" } });
@@ -120,8 +120,8 @@ class CompletingExecutor implements SteerableAgentExecutor {
 		this.onDispose?.();
 		await this.disposeGate;
 	}
-	async steer(): Promise<boolean> {
-		return true;
+	async steer() {
+		return undefined;
 	}
 }
 

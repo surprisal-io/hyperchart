@@ -4,29 +4,38 @@ import type { BranchId } from "../../core/durable_events.js";
 import type { RunLogStore, UserInteractionResponseCommit } from "./log_store.js";
 import { openRunLogStore } from "./log_store_factory.js";
 import { isRunLive } from "./run_status_model.js";
+import { readRunStatus } from "./run_status.js";
 import {
 	CONTROL_VERSION,
 	isMoveCommit,
+	isSteerCommit,
+	MAX_STEERING_MESSAGE_LENGTH,
 	RunnerControlUnavailableError,
 	type RunnerControlRequest,
 	type RunnerControlResult,
 	type RunnerMoveBranchCommit,
 	type RunnerMoveBranchRequest,
+	type RunnerSteerSessionCommit,
+	type RunnerSteerSessionRequest,
 	type RunnerUserResponseRequest,
 } from "./runner_control_model.js";
 
 export {
+	MAX_STEERING_MESSAGE_LENGTH,
 	RunnerControlUnavailableError,
 	type RunnerControlRequest,
 	type RunnerControlResult,
 	type RunnerMoveBranchCommit,
 	type RunnerMoveBranchRequest,
 	type RunnerMoveBranchResult,
+	type RunnerSteerSessionCommit,
+	type RunnerSteerSessionRequest,
+	type RunnerSteerSessionResult,
 	type RunnerUserResponseRequest,
 	type RunnerUserResponseResult,
 } from "./runner_control_model.js";
 
-export type RunnerControlCommit = UserInteractionResponseCommit | RunnerMoveBranchCommit;
+export type RunnerControlCommit = UserInteractionResponseCommit | RunnerMoveBranchCommit | RunnerSteerSessionCommit;
 
 /** Fallback wake-ups only; change notifications normally wake waiters within milliseconds. */
 const HOST_WAIT_FALLBACK_MS = 1_000;
@@ -80,6 +89,50 @@ export async function requestLiveRunnerBranchMove(
 		previousHeadSeqId: result.previousHeadSeqId,
 		preservedRecords: result.preservedRecords,
 	};
+}
+
+/** Deliver a steering message to a live agent session through the owning live runtime. */
+export async function requestLiveRunnerSteerSession(
+	runId: string,
+	input: { attemptId?: string; branchId: BranchId; actionKey: string; message: string },
+	options: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<RunnerSteerSessionCommit> {
+	if (input.branchId.trim().length === 0) {
+		throw new Error("Steering branch is required");
+	}
+	if (input.actionKey.length === 0) {
+		throw new Error("Steering target is required");
+	}
+	const trimmed = input.message.trim();
+	if (trimmed.length === 0) {
+		throw new Error("Steering message is required");
+	}
+	if (trimmed.length > MAX_STEERING_MESSAGE_LENGTH) {
+		throw new Error(`Steering message is limited to ${MAX_STEERING_MESSAGE_LENGTH} characters`);
+	}
+	let attemptId = input.attemptId;
+	if (attemptId === undefined) {
+		const status = await readRunStatus(runId);
+		if (!isRunLive(status) || status?.attemptId === undefined) {
+			throw new RunnerControlUnavailableError("Hyperchart run is not live and cannot be steered");
+		}
+		attemptId = status.attemptId;
+	}
+	const request: RunnerSteerSessionRequest = {
+		version: CONTROL_VERSION,
+		kind: "steer_session",
+		id: randomUUID(),
+		attemptId,
+		branchId: input.branchId,
+		actionKey: input.actionKey,
+		message: trimmed,
+		createdAt: Date.now(),
+	};
+	const result = await publishAndWait(runId, request, options);
+	if (result.kind !== "steer_session") {
+		throw new RunnerControlUnavailableError("Runner returned the wrong control result kind");
+	}
+	return { actionName: result.actionName, invokeSeqId: result.invokeSeqId };
 }
 
 /**
@@ -160,33 +213,48 @@ async function resultFor(
 ): Promise<RunnerControlResult> {
 	try {
 		const committed = await deliver(request);
-		if (request.kind === "move_branch") {
-			if (!isMoveCommit(committed)) {
-				throw new Error("Runner move control returned invalid commit metadata");
-			}
-			return {
-				version: CONTROL_VERSION,
-				kind: request.kind,
-				requestId: request.id,
-				attemptId,
-				ok: true,
-				...committed,
-				completedAt: Date.now(),
-			};
+		switch (request.kind) {
+			case "move_branch":
+				if (!isMoveCommit(committed)) {
+					throw new Error("Runner move control returned invalid commit metadata");
+				}
+				return {
+					version: CONTROL_VERSION,
+					kind: request.kind,
+					requestId: request.id,
+					attemptId,
+					ok: true,
+					...committed,
+					completedAt: Date.now(),
+				};
+			case "steer_session":
+				if (!isSteerCommit(committed)) {
+					throw new Error("Runner steer control returned invalid commit metadata");
+				}
+				return {
+					version: CONTROL_VERSION,
+					kind: request.kind,
+					requestId: request.id,
+					attemptId,
+					ok: true,
+					...committed,
+					completedAt: Date.now(),
+				};
+			case "respond_user_interaction":
+				if (typeof committed !== "object" || committed === null || !("record" in committed)) {
+					throw new Error("Runner response control returned an invalid commit");
+				}
+				return {
+					version: CONTROL_VERSION,
+					kind: request.kind,
+					requestId: request.id,
+					attemptId,
+					ok: true,
+					idempotent: committed.idempotent,
+					record: committed.record,
+					completedAt: Date.now(),
+				};
 		}
-		if (typeof committed !== "object" || committed === null || !("record" in committed)) {
-			throw new Error("Runner response control returned an invalid commit");
-		}
-		return {
-			version: CONTROL_VERSION,
-			kind: request.kind,
-			requestId: request.id,
-			attemptId,
-			ok: true,
-			idempotent: committed.idempotent,
-			record: committed.record,
-			completedAt: Date.now(),
-		};
 	} catch (error) {
 		return {
 			version: CONTROL_VERSION,

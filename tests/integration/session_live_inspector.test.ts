@@ -1,11 +1,20 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-	queueSessionSteering,
-	watchSessionSteering,
-} from "../../packages/hyperchart/src/runtime/generic/session_steering.js";
+	requestLiveRunnerSteerSession,
+	RunnerControlUnavailableError,
+	watchRunnerControl,
+} from "../../packages/hyperchart/src/runtime/generic/runner_control.js";
+import { patchRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
+import {
+	resolveRunPaths,
+	withRunStorage,
+	type RunStorage,
+} from "../../packages/hyperchart/src/runtime/generic/run_paths.js";
+import { deleteRunStorage, initializeRun, saveRunMeta } from "../../packages/hyperchart/src/runtime/generic/run_dir.js";
+import { createHyperchartRunnerController } from "../../packages/hyperchart/src/runner/runner_main.js";
 import { readSessionTranscript } from "../../packages/pi-hyperchart/src/runtime/pi/session_transcript.js";
 
 const roots: string[] = [];
@@ -113,33 +122,153 @@ describe("live inspector sessions", () => {
 		expect(readSessionTranscript(sessions, file, { limit: false })).toHaveLength(130);
 	});
 
-	it("atomically queues and delivers steering to the matching runner", async () => {
-		const sessions = tempSessions();
-		const delivered: string[] = [];
-		const stop = watchSessionSteering(sessions, (request) => {
-			delivered.push(`${request.branchId}:${request.actionKey}:${request.invokeSeqId}:${request.message}`);
-			return true;
+	it("delivers steering through the runner control mailbox, routes by branch, and rejects stopped runs", async () => {
+		const root = mkdtempSync(join(tmpdir(), "hyperchart-steer-control-"));
+		roots.push(root);
+		const storage: RunStorage = { kind: "jsonl", rootDir: join(root, "runs"), layout: "sha256" };
+		mkdirSync(storage.rootDir);
+		const runId = "steer-control-run";
+		await withRunStorage(storage, async () => {
+			await initializeRun(runId);
+			await patchRunStatus(runId, {
+				chartId: "demo",
+				state: "running",
+				branchIds: ["main", "experiment"],
+				attemptId: "attempt-1",
+				pid: process.pid,
+				heartbeatAt: Date.now(),
+			});
+			const main: string[] = [];
+			const experiment: string[] = [];
+			const stop = watchRunnerControl(runId, "attempt-1", async (request) => {
+				if (request.kind !== "steer_session") {
+					throw new Error("unexpected request");
+				}
+				if (request.branchId === "experiment" && request.actionKey === "same-action") {
+					experiment.push(request.message);
+					return { actionName: "worker", invokeSeqId: 22 };
+				}
+				if (request.branchId === "main" && request.actionKey === "agent-key") {
+					main.push(request.message);
+					return { actionName: "agent", invokeSeqId: 17 };
+				}
+				throw new Error(`No live agent session '${request.actionKey}' on branch '${request.branchId}'`);
+			});
+			try {
+				const steered = await requestLiveRunnerSteerSession(runId, {
+					branchId: "experiment",
+					actionKey: "same-action",
+					message: "only experiment",
+				});
+				expect(steered).toEqual({ actionName: "worker", invokeSeqId: 22 });
+				expect(experiment).toEqual(["only experiment"]);
+				expect(main).toEqual([]);
+				expect(existsSync(join(resolveRunPaths(runId, storage).runDir, "sessions", "steering"))).toBe(false);
+
+				await expect(
+					requestLiveRunnerSteerSession(runId, {
+						branchId: "main",
+						actionKey: "missing-action",
+						message: "hello",
+					}),
+				).rejects.toThrow(/No live agent session/);
+			} finally {
+				stop();
+			}
+
+			await patchRunStatus(runId, { state: "stopped", branchIds: [], pid: undefined, heartbeatAt: undefined });
+			await expect(
+				requestLiveRunnerSteerSession(runId, {
+					branchId: "main",
+					actionKey: "agent-key",
+					message: "too late",
+				}),
+			).rejects.toBeInstanceOf(RunnerControlUnavailableError);
 		});
-		queueSessionSteering(sessions, "main", "agent-key", 17, "Change direction");
-		await expect.poll(() => delivered).toEqual(["main:agent-key:17:Change direction"]);
-		stop();
 	});
 
-	it("does not route a request to an executor for another branch", async () => {
-		const sessions = tempSessions();
-		const main: string[] = [];
-		const experiment: string[] = [];
-		const executors = new Map([
-			["main", (message: string) => main.push(message)],
-			["experiment", (message: string) => experiment.push(message)],
-		]);
-		const stop = watchSessionSteering(sessions, (request) => {
-			executors.get(request.branchId)?.(request.message);
-			return true;
+	for (const kind of ["jsonl", "postgres"] as const) {
+		const dsn = process.env.HYPERCHART_PG_DSN;
+		const testFn = kind === "postgres" && dsn === undefined ? it.skip : it;
+		testFn(`steers a live runner executor end-to-end over ${kind} without creating sessions/steering`, async () => {
+			const root = mkdtempSync(join(tmpdir(), `hyperchart-steer-e2e-${kind}-`));
+			roots.push(root);
+			const storage: RunStorage =
+				kind === "jsonl"
+					? { kind: "jsonl", rootDir: join(root, "runs"), layout: "sha256" }
+					: { kind: "postgres", dsn: dsn as string, rootDir: join(root, "runs"), layout: "sha256" };
+			mkdirSync(storage.rootDir);
+			const chartPath = join(root, "chart.ts");
+			writeFileSync(
+				chartPath,
+				`import { chart, agent, final } from "@surprisal/hyperchart";
+export default chart({ kind: "chart", id: "steer-e2e", initial: "work", states: {
+  work: { kind: "state", action: agent("worker"), transitions: { DONE: "done" } },
+  done: final(),
+} });`,
+			);
+			const runId = `steer-e2e-${kind}-${Date.now()}`;
+			await withRunStorage(storage, async () => {
+				await initializeRun(runId);
+				await saveRunMeta(runId, {
+					chartId: "steer-e2e",
+					chartPath,
+					workDir: root,
+					createdAt: new Date().toISOString(),
+				});
+				let release!: () => void;
+				let started!: () => void;
+				const isStarted = new Promise<void>((resolve) => {
+					started = resolve;
+				});
+				const steeredMessages: string[] = [];
+				const controller = await createHyperchartRunnerController(
+					{
+						runId,
+						storage,
+						chartId: "steer-e2e",
+						chartPath,
+						workDir: root,
+						branchId: "main",
+						attemptId: "attempt-e2e",
+					},
+					() => ({
+						start(_effect, emit) {
+							started();
+							void new Promise<void>((resolve) => {
+								release = resolve;
+							}).then(() => emit({ kind: "completed", event: { type: "DONE" } }));
+						},
+						async cancel() {},
+						async dispose() {},
+						async steer(actionKey, message) {
+							if (actionKey !== "steer-e2e:work:agent") {
+								return undefined;
+							}
+							steeredMessages.push(message);
+							return { actionName: "worker", invokeSeqId: 2 };
+						},
+					}),
+				);
+				const running = controller.start();
+				try {
+					await isStarted;
+					const result = await requestLiveRunnerSteerSession(runId, {
+						branchId: "main",
+						actionKey: "steer-e2e:work:agent",
+						message: "change plan",
+					});
+					expect(result).toEqual({ actionName: "worker", invokeSeqId: 2 });
+					expect(steeredMessages).toEqual(["change plan"]);
+					expect(existsSync(join(resolveRunPaths(runId, storage).runDir, "sessions", "steering"))).toBe(false);
+				} finally {
+					release?.();
+					await running;
+					if (kind === "postgres") {
+						await deleteRunStorage(runId);
+					}
+				}
+			});
 		});
-		queueSessionSteering(sessions, "experiment", "same-action", 22, "only experiment");
-		await expect.poll(() => experiment).toEqual(["only experiment"]);
-		expect(main).toEqual([]);
-		stop();
-	});
+	}
 });

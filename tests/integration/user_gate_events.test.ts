@@ -90,7 +90,7 @@ async function controllerFor(
 			async cancel() {},
 			async dispose() {},
 			async steer() {
-				return false;
+				return undefined;
 			},
 		}),
 	);

@@ -178,7 +178,7 @@ The Pi package adds files that are useful but not semantic history:
 | `runner-control/user-responses/{requests,results}/*.json` | attempt-fenced, non-semantic command/ack transport to the sole live runtime writer; journal facts remain authoritative. PostgreSQL keeps the same mailbox in `hyperchart_control` |
 | `sessions/progress.json` | optional branch-tagged agent progress summaries |
 | `sessions/<sanitized-branch-prefix>-<hash>/<actionUid>/<invocation>/` | collision-resistant branch-separated host conversation state and usage; there is no legacy-directory migration |
-| `sessions/steering/*.json` | requests carrying `branchId`; the runner routes each only to that branch's executor |
+| `control/` (or `hyperchart_control` in PostgreSQL) | attempt-fenced runner control mailbox for user-gate responses, live branch moves, and live session steering |
 
 A run may have a valid log and a stale process status. Conversely, a process can be alive while replay is incompatible. Operators must inspect both.
 

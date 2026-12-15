@@ -29,8 +29,8 @@ class NoopExecutor implements SteerableAgentExecutor {
 	start(_effect: AgentEffect, _emit: (outcome: AgentOutcome) => void): void {}
 	async cancel(_actionUid: ActionUID): Promise<void> {}
 	async dispose(): Promise<void> {}
-	async steer(): Promise<boolean> {
-		return false;
+	async steer() {
+		return undefined;
 	}
 }
 

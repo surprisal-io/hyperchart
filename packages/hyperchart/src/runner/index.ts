@@ -51,11 +51,13 @@ export type {
 	UserGateTransport,
 } from "./user_gate_delivery.js";
 export {
+	MAX_STEERING_MESSAGE_LENGTH,
 	requestLiveRunnerBranchMove,
+	requestLiveRunnerSteerSession,
 	requestLiveRunnerUserResponse,
 	RunnerControlUnavailableError,
 } from "../runtime/generic/runner_control.js";
-export type { RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
+export type { RunnerMoveBranchCommit, RunnerSteerSessionCommit } from "../runtime/generic/runner_control.js";
 export { StaleUserInteractionError } from "../execution/user_interaction.js";
 export {
 	BranchAdmissionError,

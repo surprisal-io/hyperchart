@@ -81,8 +81,8 @@ class PausingExecutor implements SteerableAgentExecutor {
 		this.disposalStarted.resolve();
 		await this.disposeGate;
 	}
-	async steer(): Promise<boolean> {
-		return false;
+	async steer() {
+		return undefined;
 	}
 	complete(): void {
 		this.emit?.({ kind: "completed", event: { type: "DONE" } });

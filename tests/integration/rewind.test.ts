@@ -45,8 +45,8 @@ class LiveExecutor implements SteerableAgentExecutor {
 	}
 	async cancel(_actionUid: ActionUID): Promise<void> {}
 	async dispose(): Promise<void> {}
-	async steer(): Promise<boolean> {
-		return false;
+	async steer() {
+		return undefined;
 	}
 }
 

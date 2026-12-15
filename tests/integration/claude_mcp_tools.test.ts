@@ -17,6 +17,7 @@ import {
 	readRunStatus,
 } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import { readUserInteractionResponse } from "../../packages/hyperchart/src/runner/user_interactions.js";
+import { watchRunnerControl } from "../../packages/hyperchart/src/runtime/generic/runner_control.js";
 import { actionUidKey, updateSessionProgress } from "../../packages/hyperchart/src/runtime/generic/session_progress.js";
 import { closeRunInspectorServer } from "../../packages/hyperchart/src/inspect/inspector_server.js";
 import { createHyperchartMcpTools, type HyperchartMcpTool } from "../../packages/claude-hyperchart/src/mcp/tools.js";
@@ -529,8 +530,8 @@ export default chart({
 		expect(config.toolsets).toEqual({ reading: ["Read", "Grep"], coding: ["Read", "Edit", "Bash"] });
 	}, 30_000);
 
-	it("queues steering for a live session and rejects dead sessions", async () => {
-		const { storage, tools, runsRoot, cwd, chartPath } = makeWorld();
+	it("steers a live session via the runner control mailbox and rejects stopped or missing sessions", async () => {
+		const { storage, tools, cwd, chartPath } = makeWorld();
 		const runId = "steer-run";
 		const runDir = resolveRunPaths(runId, storage).runDir;
 		mkdirSync(join(runDir, "sessions"), { recursive: true });
@@ -539,48 +540,65 @@ export default chart({
 		);
 		const actionUid = { chart: "simple", state: "work", action: "agent" };
 		const actionKey = actionUidKey(actionUid);
-		updateSessionProgress(
-			join(runDir, "sessions"),
-			actionUid,
-			{ actionName: "worker", status: "running" },
-			`${actionKey}:1:7`,
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				chartId: "simple",
+				state: "running",
+				branchIds: ["main"],
+				attemptId: "attempt-steer",
+				pid: process.pid,
+				heartbeatAt: Date.now(),
+			}),
 		);
+		let live = true;
+		const received: string[] = [];
+		const stop = withRunStorage(storage, () =>
+			watchRunnerControl(runId, "attempt-steer", async (request) => {
+				if (request.kind !== "steer_session") {
+					throw new Error("unexpected control request");
+				}
+				if (!live || request.actionKey !== actionKey) {
+					throw new Error(`No live agent session '${request.actionKey}' on branch '${request.branchId}'`);
+				}
+				received.push(request.message);
+				return { actionName: "worker", invokeSeqId: 7 };
+			}),
+		);
+		try {
+			const steered = await tools.get("hyperchart_steer")!.handler({
+				runId: "steer-run",
+				branchId: "main",
+				actionKey,
+				message: "focus",
+			});
+			expect(steered.isError).toBeUndefined();
+			expect(JSON.parse(text(steered))).toEqual({ steered: true, actionName: "worker", invokeSeqId: 7 });
+			expect(received).toEqual(["focus"]);
+			expect(existsSync(join(runDir, "sessions", "steering"))).toBe(false);
 
-		const queued = await tools.get("hyperchart_steer")!.handler({
+			live = false;
+			const rejected = await tools.get("hyperchart_steer")!.handler({
+				runId: "steer-run",
+				branchId: "main",
+				actionKey,
+				message: "late",
+			});
+			expect(rejected.isError).toBe(true);
+		} finally {
+			stop();
+		}
+
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, { state: "stopped", branchIds: [], pid: undefined, heartbeatAt: undefined }),
+		);
+		const stopped = await tools.get("hyperchart_steer")!.handler({
 			runId: "steer-run",
 			branchId: "main",
 			actionKey,
-			message: "focus",
+			message: "dead runner",
 		});
-		expect(queued.isError).toBeUndefined();
-		const queuedFiles = readdirSync(join(runDir, "sessions", "steering"));
-		expect(queuedFiles).toHaveLength(1);
-		expect(JSON.parse(readFileSync(join(runDir, "sessions", "steering", queuedFiles[0]!), "utf8"))).toMatchObject({
-			branchId: "main",
-			actionKey,
-			invokeSeqId: 7,
-			message: "focus",
-		});
-
-		updateSessionProgress(join(runDir, "sessions"), actionUid, { status: "completed" }, `${actionKey}:1:7`);
-		const rejected = await tools.get("hyperchart_steer")!.handler({
-			runId: "steer-run",
-			branchId: "main",
-			actionKey,
-			message: "late",
-		});
-		expect(rejected.isError).toBe(true);
-
-		updateSessionProgress(join(runDir, "sessions"), actionUid, { status: "running" }, `${actionKey}:2:8`);
-		updateSessionProgress(join(runDir, "sessions"), actionUid, { status: "running" }, `${actionKey}:3:9`);
-		const ambiguous = await tools.get("hyperchart_steer")!.handler({
-			runId: "steer-run",
-			branchId: "main",
-			actionKey,
-			message: "which one",
-		});
-		expect(ambiguous).toMatchObject({ isError: true });
-		expect(text(ambiguous)).toMatch(/ambiguous/);
+		expect(stopped.isError).toBe(true);
+		expect(text(stopped)).toMatch(/not live/);
 	});
 
 	it("stops a run that is not live by marking it stopped", async () => {
@@ -688,18 +706,49 @@ export default chart({
 			{ id: "assistant-1", role: "assistant", text: "inspector transcript", timestamp },
 		]);
 
-		// The inspector's steering endpoint must land in the run's file queue.
-		const steer = await fetch(`${viewed.url.replace("/runs/", "/api/runs/")}/steer`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ branchId: "experiment", actionKey: actionUidKey(actionUid), message: "from inspector" }),
-		});
-		expect(steer.status).toBe(202);
-		const steeringFiles = readdirSync(join(runDir, "sessions", "steering"));
-		expect(steeringFiles).toHaveLength(1);
-		expect(JSON.parse(readFileSync(join(runDir, "sessions", "steering", steeringFiles[0]!), "utf8"))).toMatchObject({
-			branchId: "experiment",
-		});
+		// The inspector's steering endpoint routes through the live runner control mailbox.
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				chartId: "simple",
+				state: "running",
+				branchIds: ["experiment"],
+				attemptId: "attempt-inspector",
+				pid: process.pid,
+				heartbeatAt: Date.now(),
+			}),
+		);
+		const steeredRequests: Array<{ branchId: string; actionKey: string; message: string }> = [];
+		const stopControl = withRunStorage(storage, () =>
+			watchRunnerControl(runId, "attempt-inspector", async (request) => {
+				if (request.kind !== "steer_session") {
+					throw new Error("unexpected control request");
+				}
+				steeredRequests.push({
+					branchId: request.branchId,
+					actionKey: request.actionKey,
+					message: request.message,
+				});
+				return { actionName: "worker", invokeSeqId: invoke!.seqId };
+			}),
+		);
+		try {
+			const steer = await fetch(`${viewed.url.replace("/runs/", "/api/runs/")}/steer`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					branchId: "experiment",
+					actionKey: actionUidKey(actionUid),
+					message: "from inspector",
+				}),
+			});
+			expect(steer.status).toBe(202);
+			expect(steeredRequests).toEqual([
+				{ branchId: "experiment", actionKey: actionUidKey(actionUid), message: "from inspector" },
+			]);
+			expect(existsSync(join(runDir, "sessions", "steering"))).toBe(false);
+		} finally {
+			stopControl();
+		}
 	});
 });
 
