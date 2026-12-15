@@ -25,10 +25,6 @@ The [API index](api/README.md) lists every supported package entry point and the
 ├── runner.config.json
 ├── runner.stdout.log
 ├── runner.stderr.log
-├── user-interactions/
-│   └── <branchId>/
-│       └── <seqId>/
-│           └── receipts/        # presentation only; gates and answers are journal facts
 └── sessions/
     ├── progress.json
     ├── steering/
