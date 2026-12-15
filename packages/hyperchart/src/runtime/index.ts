@@ -154,3 +154,25 @@ export {
 	validateDeclaredReadPaths,
 } from "./generic/executor_helpers.js";
 export type { EvaluateAgentTurnOptions, SessionPlan } from "./generic/executor_helpers.js";
+export {
+	connectRunEvents,
+	HOST_CHANNEL,
+	parseHostMessage,
+	parseRunnerMessage,
+	runEventsSocketPath,
+	serveRunEvents,
+	USER_GATE_CHANNEL,
+} from "./generic/run_events.js";
+export type {
+	HostHello,
+	HostPresented,
+	HostToRunnerMessage,
+	RunEventClient,
+	RunEventClientHandlers,
+	RunEventPeer,
+	RunEventServer,
+	RunEventServerHandlers,
+	RunnerToHostMessage,
+	UserGateEvent,
+	UserGateRef,
+} from "./generic/run_events.js";

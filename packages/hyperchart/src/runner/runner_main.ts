@@ -12,12 +12,7 @@ import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
 import type { ChartAst, ChartEvent } from "../core/types.js";
-import type {
-	BranchHead,
-	BranchId,
-	BranchMetadata,
-	DurableLogRecord,
-} from "../core/durable_events.js";
+import type { BranchHead, BranchId, BranchMetadata, DurableLogRecord } from "../core/durable_events.js";
 import type { SchemaRegistry } from "../core/schema_registry.js";
 import { ChartRuntime } from "../runtime/generic/chart_runtime.js";
 import { ArtifactStore } from "../runtime/generic/artifact_store.js";
@@ -39,6 +34,14 @@ import {
 	persistTerminalNotificationRequest,
 } from "../runtime/generic/terminal_notifications.js";
 import type { TerminalNotificationPayload } from "../runtime/generic/terminal_notifications.js";
+import {
+	serveRunEvents,
+	type HostPresented,
+	type HostToRunnerMessage,
+	type RunEventPeer,
+	type RunEventServer,
+} from "../runtime/generic/run_events.js";
+import { DEFAULT_USER_GATE_DELIVERY, UserGateDelivery, type UserGateDeliveryPolicy } from "./user_gate_delivery.js";
 import { watchSessionSteering } from "../runtime/generic/session_steering.js";
 import { watchRunnerControl, type RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
 import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
@@ -62,6 +65,8 @@ export type RunnerCommonConfig = {
 	ignoreReplayWarnings?: boolean;
 	agentDir?: string;
 	storage?: RunLogStorage;
+	/** Retry and deadline policy for delivering open user() gates to host sessions. */
+	userGateDelivery?: Partial<UserGateDeliveryPolicy>;
 	/**
 	 * Services of this run that only the host has (a query engine, a database client, per-run state), handed as `context.hostServices` to every imported
 	 * guard and imported action the runner executes. In-process only: never journaled or serialized, and absent from
@@ -349,6 +354,8 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private heartbeat: NodeJS.Timeout | undefined;
 	private stopSteering: (() => void) | undefined;
 	private stopControl: (() => void) | undefined;
+	private readonly events: RunEventServer;
+	private readonly delivery: UserGateDelivery;
 	private shutdownSignal: NodeJS.Signals | undefined;
 	private readonly onSigterm = AsyncLocalStorage.bind(() => void this.close("SIGTERM"));
 	private readonly onSigint = AsyncLocalStorage.bind(() => void this.close("SIGINT"));
@@ -381,6 +388,22 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				? this.queueBranchMove(request.branchId, request.targetHeadSeqId)
 				: this.respondToUserInteraction(request.branchId, request.gateSeqId, request.event),
 		);
+		this.events = serveRunEvents(config.runId, resolveRunPaths(config.runId, config.storage).storage, {
+			onMessage: (message, peer) => this.handleHostMessage(message, peer),
+			onWarn: (message) => console.warn(message),
+		});
+		this.events.ready.catch((error: unknown) =>
+			console.warn(`Hyperchart run events transport unavailable: ${errorMessage(error)}`),
+		);
+		this.delivery = new UserGateDelivery({
+			runId: config.runId,
+			policy: { ...DEFAULT_USER_GATE_DELIVERY, ...config.userGateDelivery },
+			send: (message, peer) => (peer === undefined ? this.events.broadcast(message) : peer.send(message)),
+			onGiveUp: (gate) =>
+				void this.abortRun(
+					`No host confirmed presentation of user gate ${gate.gateSeqId} on branch '${gate.branchId}' after ${gate.attempts} attempts over ${Math.round(gate.elapsedMs / 1000)}s`,
+				),
+		});
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
 		process.on("SIGTERM", this.onSigterm);
@@ -749,6 +772,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		if (committed.idempotent) {
 			return;
 		}
+		this.observeCommitted(branchId, records);
 		this.live
 			.get(branchId)
 			?.runtime?.acknowledgeCommittedRecords(records, `${source}:${gateSeqId}:${committed.record.seqId}`);
@@ -1147,6 +1171,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 					schemaRegistry: this.schemaRegistry,
 					...(this.config.hostServices === undefined ? {} : { hostServices: this.config.hostServices }),
 					onWarn: (message) => console.warn(message),
+					onCommitted: (records) => this.observeCommitted(entry.branchId, records),
 					prepareStampedCommit: gate.semantic!.prepareStampedCommit,
 					validateArtifactSnapshot: artifactSnapshotValidator(this.schemaRegistry),
 				});
@@ -1288,6 +1313,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				schemaRegistry: this.schemaRegistry,
 				...(this.config.hostServices === undefined ? {} : { hostServices: this.config.hostServices }),
 				onWarn: (message) => console.warn(message),
+				onCommitted: (records) => this.observeCommitted(entry.branchId, records),
 				prepareStampedCommit: gate.semantic.prepareStampedCommit,
 				validateArtifactSnapshot: artifactSnapshotValidator(this.schemaRegistry),
 			});
@@ -1315,6 +1341,8 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			if (!this.isRunnable(entry) || entry.runtime === undefined || entry.semantic === undefined) {
 				return;
 			}
+			// Gates opened before this attempt and never confirmed are delivered again now.
+			this.trackOpenUserGates(entry.branchId, entry.semantic);
 			const state = await start(entry.runtime, entry.semantic, this.config.args);
 			if (!this.isRunnable(entry)) {
 				return;
@@ -1434,6 +1462,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private disposeEntry(entry: BranchEntry, saveCheckpoint = true): Promise<void> {
+		this.delivery.dropBranch(entry.branchId);
 		entry.disposal ??= (async () => {
 			await entry.ready.promise;
 			try {
@@ -1585,6 +1614,113 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.completion.resolve({ state, ...(error === undefined ? {} : { error }), branches: [...this.outcomes] });
 	}
 
+	/** Committed facts on a live branch drive user-gate delivery: open starts it, confirm or resolve stops it. */
+	private observeCommitted(branchId: BranchId, records: readonly DurableLogRecord[]): void {
+		for (const record of records) {
+			if (record.type !== "user_interaction") {
+				continue;
+			}
+			if (record.kind === "opened") {
+				this.delivery.track(branchId, record);
+			} else {
+				this.delivery.settle(branchId, record.gateSeqId);
+			}
+		}
+	}
+
+	/** Gates restored from history that no host session ever confirmed are delivered again. */
+	private trackOpenUserGates(branchId: BranchId, semantic: BranchExecution): void {
+		for (const entry of semantic.openUserInteractionEntries()) {
+			if (entry.opened.type === "user_interaction" && (entry.presented ?? []).length === 0) {
+				this.delivery.track(branchId, entry.opened);
+			}
+		}
+	}
+
+	private handleHostMessage(message: HostToRunnerMessage, peer: RunEventPeer): void {
+		switch (message.kind) {
+			case "hello":
+				this.delivery.hello(peer);
+				return;
+			case "presented":
+				void this.markPresented(message).catch((error: unknown) =>
+					console.warn(`Hyperchart user gate confirmation failed: ${errorMessage(error)}`),
+				);
+				return;
+		}
+	}
+
+	/**
+	 * A host showed the gate: record user_interaction/presented at the branch head so
+	 * delivery stops and survives restarts. Idempotent per host session; a gate that is
+	 * no longer open just drops its pending delivery.
+	 */
+	private async markPresented(message: HostPresented): Promise<void> {
+		const operation = "confirm user gate presentation";
+		const { branchId, gateSeqId } = message;
+		if (this.phase !== "accepting" || this.sealedBranches.has(branchId)) {
+			return;
+		}
+		const entry = this.live.get(branchId);
+		if (entry === undefined || entry.draining) {
+			this.delivery.settle(branchId, gateSeqId);
+			return;
+		}
+		await this.trackBranchOperation([branchId], operation, async () => {
+			await this.awaitLiveBranchReadiness(branchId, operation);
+			await this.mutateJournal([branchId], operation, async () => {
+				for (let attempt = 0; attempt < 3; attempt++) {
+					const store = entry.store;
+					const snapshot = await store.captureSnapshot(branchId);
+					const semantic =
+						entry.semantic !== undefined && entry.semantic.headSeqId() === snapshot.headSeqId
+							? entry.semantic
+							: await BranchExecution.restore({
+									ast: this.ast,
+									branchId,
+									store,
+									saveCheckpoint: "never",
+									snapshot,
+								});
+					const gate = semantic.openUserInteractionEntries().find((open) => open.opened.seqId === gateSeqId);
+					if (gate === undefined || gate.opened.type !== "user_interaction") {
+						this.delivery.settle(branchId, gateSeqId);
+						return;
+					}
+					if (gate.presented?.some((p) => p.host === message.host && p.sessionId === message.sessionId)) {
+						this.delivery.settle(branchId, gateSeqId);
+						return;
+					}
+					try {
+						const records = await store.appendDraftsAtHead(
+							{
+								expectedHeadSeqId: snapshot.headSeqId,
+								drafts: [
+									{
+										type: "user_interaction",
+										kind: "presented",
+										gateSeqId,
+										actionUid: gate.opened.actionUid,
+										host: message.host,
+										sessionId: message.sessionId,
+									},
+								],
+							},
+							semantic.prepareStampedCommit,
+						);
+						entry.runtime?.acknowledgeCommittedRecords(records, `presented:${gateSeqId}:${records[0]?.seqId}`);
+						this.observeCommitted(branchId, records);
+						return;
+					} catch (error) {
+						if (!isHeadMovedError(error) || attempt === 2) {
+							throw error;
+						}
+					}
+				}
+			});
+		});
+	}
+
 	private publishLiveStatus(): void {
 		if (this.phase !== "accepting") {
 			return;
@@ -1676,7 +1812,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	/** Signal handlers exit the standalone runner; embedded hosts use stop(). */
-	private async close(signal: NodeJS.Signals, exitProcess = true): Promise<void> {
+	/** Fail the whole run from a non-branch condition, such as no host accepting a user gate. */
+	private abortRun(error: string): Promise<void> {
+		console.error(`Hyperchart run ${this.config.runId} aborted: ${error}`);
+		return this.close("SIGTERM", false, error);
+	}
+
+	private async close(signal: NodeJS.Signals, exitProcess = true, abort?: string): Promise<void> {
 		if (this.phase !== "accepting") {
 			return;
 		}
@@ -1689,12 +1831,12 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.initialReplayBarrier.resolve();
 		const entries = [...this.live.values()];
 		const stoppedOutcome = (entry: BranchEntry): RunnerBranchOutcome => {
-			const message = `Runner stopped by ${signal}`;
+			const message = abort ?? `Runner stopped by ${signal}`;
 			return {
 				branchId: entry.branchId,
 				outcome: "failed",
 				error: message,
-				failure: { kind: "shutdown", message },
+				failure: { kind: abort === undefined ? "shutdown" : "runtime", message },
 			};
 		};
 		for (const entry of entries) {
@@ -1727,13 +1869,16 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				result.status === "rejected" ? [`${entries[index]!.branchId} disposal: ${errorMessage(result.reason)}`] : [],
 			),
 		];
-		const exitCode = signal === "SIGTERM" ? 143 : 130;
+		const exitCode = abort !== undefined ? 1 : signal === "SIGTERM" ? 143 : 130;
+		const cleanup = cleanupErrors.length === 0 ? undefined : `cleanup failed: ${cleanupErrors.join("; ")}`;
 		const error =
-			cleanupErrors.length === 0
-				? undefined
-				: `Runner stopped by ${signal}; cleanup failed: ${cleanupErrors.join("; ")}`;
+			abort !== undefined
+				? [abort, cleanup].filter((part) => part !== undefined).join("; ")
+				: cleanup === undefined
+					? undefined
+					: `Runner stopped by ${signal}; ${cleanup}`;
 		await this.rootStore.patchRunStatus({
-			state: "stopped",
+			state: abort === undefined ? "stopped" : "failed",
 			branchIds: [],
 			pid: process.pid,
 			heartbeatAt: Date.now(),
@@ -1745,10 +1890,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			.catch((error: unknown) => console.warn(`Hyperchart journal close failed: ${errorMessage(error)}`));
 		this.phase = "closed";
 		this.completion.resolve({
-			state: "stopped",
+			state: abort === undefined ? "stopped" : "failed",
 			...(error === undefined ? {} : { error }),
 			branches: entries.map(stoppedOutcome),
 		});
+		if (abort !== undefined) {
+			process.exitCode = 1;
+		}
 		if (exitProcess) {
 			process.exit(exitCode);
 		}
@@ -1763,6 +1911,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.stopSteering = undefined;
 		this.stopControl?.();
 		this.stopControl = undefined;
+		this.delivery.close();
+		void this.events
+			.close()
+			.catch((error: unknown) => console.warn(`Hyperchart run events close failed: ${errorMessage(error)}`));
 		process.off("SIGTERM", this.onSigterm);
 		process.off("SIGINT", this.onSigint);
 	}
