@@ -294,15 +294,6 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 				}
 
 				const attemptId = randomUUID();
-				await patchRunStatus(runId, {
-					chartId: parsed.ast.id,
-					state: "starting",
-					branchIds,
-					attemptId,
-					heartbeatAt: Date.now(),
-					error: undefined,
-					exitCode: undefined,
-				});
 				const hostPaths = claudeHostPaths();
 				const sharedChartsDir = hostPaths.getSharedHyperchartsDir(workDir);
 				const { modelRoles, toolsets } = loadHostSettings(
@@ -313,6 +304,25 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 					],
 					"claude",
 				);
+				const defaultModel = typeof args.defaultModel === "string" ? args.defaultModel : undefined;
+				const agentDefaults =
+					defaultModel !== undefined || Object.keys(modelRoles).length > 0 || Object.keys(toolsets).length > 0
+						? {
+								...(defaultModel === undefined ? {} : { defaultModel }),
+								...(Object.keys(modelRoles).length === 0 ? {} : { modelRoles }),
+								...(Object.keys(toolsets).length === 0 ? {} : { toolsets }),
+							}
+						: undefined;
+				await patchRunStatus(runId, {
+					chartId: parsed.ast.id,
+					state: "starting",
+					branchIds,
+					attemptId,
+					heartbeatAt: Date.now(),
+					error: undefined,
+					exitCode: undefined,
+					agentDefaults,
+				});
 				const config: HyperchartRunnerConfig = {
 					storage,
 					runId,
@@ -324,11 +334,11 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 					...(exportName === undefined ? {} : { exportName }),
 					...(isRecord(args.args) ? { args: args.args } : {}),
 					...(args.ignoreReplayWarnings === true ? { ignoreReplayWarnings: true } : {}),
-					...(typeof args.defaultModel === "string" ? { defaultModel: args.defaultModel } : {}),
+					...(defaultModel === undefined ? {} : { defaultModel }),
 					...(Object.keys(modelRoles).length === 0 ? {} : { modelRoles }),
 					...(Object.keys(toolsets).length === 0 ? {} : { toolsets }),
 				};
-				const pid = spawnDetachedRunner(config);
+				const pid = await spawnDetachedRunner(config);
 				// The child runner alone promotes starting -> running after every replay gate passes.
 				await patchRunStatus(runId, { chartId: parsed.ast.id, branchIds, pid, heartbeatAt: Date.now() });
 				if (args.wait === true) {

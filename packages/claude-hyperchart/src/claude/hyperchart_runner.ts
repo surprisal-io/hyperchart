@@ -1,4 +1,4 @@
-import { readRunnerConfig, runHyperchartRunner } from "@surprisal/hyperchart/runner";
+import { readRunnerConfig, readRunnerConfigFromStdin, runHyperchartRunner } from "@surprisal/hyperchart/runner";
 import { ClaudeAgentExecutor } from "./claude_agent_executor.js";
 import { resolveClaudeSubagentDefinitionDirs } from "./agent_definitions.js";
 
@@ -6,10 +6,7 @@ export type { HyperchartRunnerConfig } from "@surprisal/hyperchart/runner";
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
 	const configPath = argv[0];
-	if (configPath === undefined) {
-		throw new Error("hyperchart runner requires a config path");
-	}
-	const config = readRunnerConfig(configPath);
+	const config = configPath !== undefined ? readRunnerConfig(configPath) : await readRunnerConfigFromStdin();
 	await runHyperchartRunner(config, ({ config: runnerConfig, schemaRegistry, sessionsDir, sessionProgress }) => {
 		return new ClaudeAgentExecutor({
 			workDir: runnerConfig.workDir,

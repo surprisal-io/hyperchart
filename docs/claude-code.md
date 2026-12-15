@@ -67,7 +67,7 @@ Each agent action becomes one SDK `query()` session in the run's working directo
 
 ## Inspector
 
-`hyperchart_view` registers the run with a localhost inspector server (it lives inside the long-running MCP server process) and returns exactly `{ "url": string }` with a tokenized URL. The browser then fetches the chart graph with runtime overlay, per-state details, live agent transcripts, and steering composer on demand. Agent cards show declared role/toolset names and their resolved model/tool allowlists. Concrete runs resolve against their persisted `runner.config.json`; session progress records the actual launch plan.
+`hyperchart_view` registers the run with a localhost inspector server (it lives inside the long-running MCP server process) and returns exactly `{ "url": string }` with a tokenized URL. The browser then fetches the chart graph with runtime overlay, per-state details, live agent transcripts, and steering composer on demand. Agent cards show declared role/toolset names and their resolved model/tool allowlists. Concrete runs resolve against `agentDefaults` persisted in operational run status; session progress records the actual launch plan.
 
 Remote setups are configured through environment variables — set them in the `env` block of Claude Code's `settings.json` so the MCP server and runners inherit them:
 

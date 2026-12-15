@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveRunPaths, withRunStorage } from "../runtime/generic/run_paths.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { start } from "../execution/execution_loop.js";
 import { BranchExecution } from "../execution/branch_execution.js";
@@ -37,6 +37,7 @@ import type { RunTerminalState } from "../execution/run_outcome.js";
 import {
 	defaultFailedTerminalNotificationPayload,
 	patchRunStatus,
+	type RunAgentDefaults,
 	type RunStatusPatch,
 	type TerminalNotificationPayload,
 } from "../runtime/generic/run_status.js";
@@ -296,15 +297,15 @@ export function runnerBranchIds(config: Pick<HyperchartRunnerConfig, "branchId" 
 	return [...branchIds];
 }
 
-export function readRunnerConfig(path: string): HyperchartRunnerConfig {
-	const value = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+export function parseRunnerConfig(value: unknown, source: string): HyperchartRunnerConfig {
 	if (
+		!isRecord(value) ||
 		typeof value.runId !== "string" ||
 		typeof value.chartPath !== "string" ||
 		typeof value.chartId !== "string" ||
 		typeof value.workDir !== "string"
 	) {
-		throw new Error(`Invalid hyperchart runner config: ${path}`);
+		throw new Error(`Invalid hyperchart runner config: ${source}`);
 	}
 	const hasBranchId = Object.hasOwn(value, "branchId");
 	const hasBranchIds = Object.hasOwn(value, "branchIds");
@@ -312,7 +313,7 @@ export function readRunnerConfig(path: string): HyperchartRunnerConfig {
 		(hasBranchId && typeof value.branchId !== "string") ||
 		(hasBranchIds && (!Array.isArray(value.branchIds) || !value.branchIds.every((entry) => typeof entry === "string")))
 	) {
-		throw new Error(`Invalid hyperchart runner config: ${path} (branch selectors must be strings)`);
+		throw new Error(`Invalid hyperchart runner config: ${source} (branch selectors must be strings)`);
 	}
 	const branchInput = {
 		...(hasBranchId ? { branchId: value.branchId as string } : {}),
@@ -322,13 +323,13 @@ export function readRunnerConfig(path: string): HyperchartRunnerConfig {
 		runnerBranchIds(branchInput);
 	} catch (error) {
 		throw new Error(
-			`Invalid hyperchart runner config: ${path} (${error instanceof Error ? error.message : String(error)})`,
+			`Invalid hyperchart runner config: ${source} (${error instanceof Error ? error.message : String(error)})`,
 		);
 	}
 	const storage = parseRunLogStorage(value.storage);
 	if (value.storage !== undefined && storage === undefined) {
 		throw new Error(
-			`Invalid hyperchart runner config: ${path} (storage must select jsonl or postgres with a non-empty dsn)`,
+			`Invalid hyperchart runner config: ${source} (storage must select jsonl or postgres with a non-empty dsn)`,
 		);
 	}
 	const common: RunnerCommonConfig = {
@@ -349,6 +350,24 @@ export function readRunnerConfig(path: string): HyperchartRunnerConfig {
 	return hasBranchId
 		? { ...common, branchId: value.branchId as string }
 		: { ...common, branchIds: value.branchIds as string[] };
+}
+
+export function readRunnerConfig(path: string): HyperchartRunnerConfig {
+	return parseRunnerConfig(JSON.parse(readFileSync(path, "utf8")) as unknown, path);
+}
+
+export async function readRunnerConfigFromStdin(
+	stream: AsyncIterable<string | Buffer> = process.stdin,
+): Promise<HyperchartRunnerConfig> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of stream) {
+		chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+	}
+	const text = Buffer.concat(chunks).toString("utf8");
+	if (text.trim().length === 0) {
+		throw new Error("hyperchart runner requires a config on stdin or a config path");
+	}
+	return parseRunnerConfig(JSON.parse(text) as unknown, "stdin");
 }
 
 class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
@@ -1990,7 +2009,14 @@ async function prepareRunnerController(
 ): Promise<HyperchartRunnerController> {
 	const initialBranchIds = runnerBranchIds(config);
 	const attemptId = config.attemptId ?? randomUUID();
-	mkdirSync(join(config.runDir, "sessions"), { recursive: true });
+	const agentDefaults: RunAgentDefaults | undefined =
+		config.defaultModel !== undefined || config.modelRoles !== undefined || config.toolsets !== undefined
+			? {
+					...(config.defaultModel === undefined ? {} : { defaultModel: config.defaultModel }),
+					...(config.modelRoles === undefined ? {} : { modelRoles: config.modelRoles }),
+					...(config.toolsets === undefined ? {} : { toolsets: config.toolsets }),
+				}
+			: undefined;
 	await patchRunStatus(config.runId, {
 		chartId: config.chartId,
 		state: "starting",
@@ -2000,6 +2026,7 @@ async function prepareRunnerController(
 		heartbeatAt: Date.now(),
 		error: undefined,
 		exitCode: undefined,
+		agentDefaults,
 	});
 	try {
 		await assertChartPreflight(config.chartPath);

@@ -1,5 +1,5 @@
-import { openRunLogStore, recoverStaleRunStatus, resolveRunPaths } from "@surprisal/hyperchart/runtime";
-import { closeSync, existsSync, openSync, writeFileSync } from "node:fs";
+import { openRunLogStore, recoverStaleRunStatus } from "@surprisal/hyperchart/runtime";
+import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -21,28 +21,28 @@ function runnerEntry(): string {
 	return found;
 }
 
-/** Spawns the detached runner process for a prepared run directory and returns its pid. */
-export function spawnDetachedRunner(config: HyperchartRunnerConfig): number {
-	const configPath = resolve(resolveRunPaths(config.runId, config.storage).runDir, "runner.config.json");
-	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-	const stdoutFd = openSync(resolve(resolveRunPaths(config.runId, config.storage).runDir, "runner.stdout.log"), "a");
-	const stderrFd = openSync(resolve(resolveRunPaths(config.runId, config.storage).runDir, "runner.stderr.log"), "a");
-	try {
-		const child = spawn(process.execPath, [runnerEntry(), configPath], {
-			cwd: config.workDir,
-			detached: true,
-			stdio: ["ignore", stdoutFd, stderrFd],
-			env: process.env,
-		});
-		child.unref();
-		if (child.pid === undefined) {
-			throw new Error("hyperchart runner did not produce a pid");
-		}
-		return child.pid;
-	} finally {
-		closeSync(stdoutFd);
-		closeSync(stderrFd);
+/** Spawns the detached runner process, delivers config on stdin, and returns its pid. */
+export async function spawnDetachedRunner(config: HyperchartRunnerConfig): Promise<number> {
+	const { hostServices: _hostServices, ...serializable } = config;
+	const child = spawn(process.execPath, [runnerEntry()], {
+		cwd: config.workDir,
+		detached: true,
+		stdio: ["pipe", "ignore", "ignore"],
+		env: process.env,
+	});
+	if (child.pid === undefined) {
+		throw new Error("hyperchart runner did not produce a pid");
 	}
+	const stdin = child.stdin;
+	if (stdin === null) {
+		throw new Error("hyperchart runner stdin pipe is unavailable");
+	}
+	await new Promise<void>((resolveWrite, rejectWrite) => {
+		stdin.once("error", (error) => rejectWrite(new Error(`Failed to send runner config on stdin: ${error.message}`)));
+		stdin.end(`${JSON.stringify(serializable)}\n`, "utf8", () => resolveWrite());
+	});
+	child.unref();
+	return child.pid;
 }
 
 /** Resolves when the run reaches terminal status, recovering a dead runner in run status. */

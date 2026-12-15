@@ -1,8 +1,7 @@
 import { explainReplay, type ReplayBrokenRecord } from "../core/replay_check.js";
 import { collectSnapshotRecordsForMapping } from "./run_history.js";
 import { resolveRunPaths } from "../runtime/generic/run_paths.js";
-import { existsSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 import { actionUidKey } from "../core/action_uid.js";
 import { templatePath } from "../core/paths.js";
 import { inspectChartAst, parseChartModuleSync, type HyperchartInspectAgentDefaults } from "../core/inspect.js";
@@ -17,8 +16,7 @@ import { openRunLogStore } from "../runtime/generic/log_store_factory.js";
 import type { BranchListChunk, HistorySnapshot } from "../runtime/generic/log_store.js";
 import { BranchExecution, type BranchExecutionOverview } from "../execution/branch_execution.js";
 import { loadRunMeta, type RunMeta } from "../runtime/generic/run_dir.js";
-import { readRunStatus } from "../runtime/generic/run_status.js";
-import { readRunnerConfig } from "../runner/runner_main.js";
+import type { HyperchartRunStatus, RunAgentDefaults } from "../runtime/generic/run_status.js";
 import { sessionProgressKey, type HyperchartSessionProgressFile } from "../runtime/generic/session_progress.js";
 
 export type InvocationTranscriptBinding = Readonly<{ sessionId: string }>;
@@ -75,13 +73,6 @@ export async function hyperchartRunFromRunId(
 	const absoluteRunDir = resolveRunPaths(runId).runDir;
 	const meta = options.meta ?? (await loadRunMeta(runId));
 	const ast = options.ast ?? parsedRunAst(meta);
-	const agentDefaults = runAgentDefaults(absoluteRunDir, options.agentDefaults);
-	const inspect = inspectChartAst(ast, {
-		chartPath: meta.chartPath,
-		...(meta.exportName === undefined ? {} : { exportName: meta.exportName }),
-		...(agentDefaults === undefined ? {} : { agentDefaults }),
-	});
-	const status = options.snapshot === undefined ? await readRunStatus(runId) : undefined;
 	const branchId = options.branchId ?? options.snapshot?.branchId ?? "main";
 	if (options.snapshot !== undefined && options.snapshot.branchId !== branchId) {
 		throw new Error("Inspector snapshot branch does not match selected branch");
@@ -94,6 +85,7 @@ export async function hyperchartRunFromRunId(
 	let broken: ReplayBrokenRecord | undefined;
 	const replayWarnings: string[] = [];
 	let rawSessionProgress: HyperchartSessionProgressFile;
+	let storedStatus: HyperchartRunStatus | undefined;
 	const store = await openRunLogStore(runId, {
 		access: "read",
 		branchId,
@@ -125,20 +117,29 @@ export async function hyperchartRunFromRunId(
 				throw error;
 			}
 		}
-		const [recordChunk, branchChunk, progressFile] = await Promise.all([
+		const [recordChunk, branchChunk, progressFile, runStatus] = await Promise.all([
 			syntheticEmptyBranch
 				? Promise.resolve({ snapshot, items: [] as readonly DurableLogRecord[] })
 				: store.readRecords({ snapshot }),
 			store.listBranches(),
 			store.readSessionProgress(),
+			store.readRunStatus(),
 		]);
 		records = [...recordChunk.items].reverse();
 		initialBranches = branchChunk;
 		branches = branchChunk.items;
 		rawSessionProgress = progressFile;
+		storedStatus = runStatus;
 	} finally {
 		await store.close();
 	}
+	const status = options.snapshot === undefined ? storedStatus : undefined;
+	const agentDefaults = runAgentDefaults(storedStatus?.agentDefaults, options.agentDefaults);
+	const inspect = inspectChartAst(ast, {
+		chartPath: meta.chartPath,
+		...(meta.exportName === undefined ? {} : { exportName: meta.exportName }),
+		...(agentDefaults === undefined ? {} : { agentDefaults }),
+	});
 	const branchSessionProgress = {
 		...rawSessionProgress,
 		sessions: Object.fromEntries(
@@ -491,40 +492,16 @@ function agentInvocationsByAction(records: readonly DurableLogRecord[]): Map<str
 }
 
 function runAgentDefaults(
-	runDir: string,
+	captured: RunAgentDefaults | undefined,
 	resolver: HyperchartRunFromRunIdOptions["agentDefaults"],
 ): HyperchartRunFromRunIdOptions["agentDefaults"] {
-	if (resolver === undefined) {
-		return undefined;
-	}
-	const configPath = resolve(runDir, "runner.config.json");
-	if (!existsSync(configPath)) {
+	if (resolver === undefined || captured === undefined) {
 		return resolver;
 	}
-	try {
-		const config = readRunnerConfig(configPath);
-		return (agentName) => {
-			const defaults = resolver(agentName);
-			return defaults === undefined
-				? undefined
-				: resolveAgentDefaults(defaults, {
-						...(config.defaultModel === undefined ? {} : { defaultModel: config.defaultModel }),
-						...(config.modelRoles === undefined ? {} : { modelRoles: config.modelRoles }),
-						...(config.toolsets === undefined ? {} : { toolsets: config.toolsets }),
-					});
-		};
-	} catch {
-		return (agentName) => {
-			const defaults = resolver(agentName);
-			if (defaults === undefined) {
-				return undefined;
-			}
-			const declared = { ...defaults };
-			delete declared.resolvedModel;
-			delete declared.resolvedTools;
-			return declared;
-		};
-	}
+	return (agentName) => {
+		const defaults = resolver(agentName);
+		return defaults === undefined ? undefined : resolveAgentDefaults(defaults, captured);
+	};
 }
 
 function parsedRunAst(meta: RunMeta): ChartAst {

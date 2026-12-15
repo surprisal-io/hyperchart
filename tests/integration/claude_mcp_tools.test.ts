@@ -293,9 +293,9 @@ describe("hyperchart MCP tools", () => {
 			text(await foreignTools.get("hyperchart_run")!.handler({ branchId: "main", runId: runId, wait: true })),
 		);
 		expect(foreign).toMatchObject({ boundary: "terminal", final: true, status: { state: "complete" } });
-		expect(
-			hasTerminalPresented(await withRunStorage(storage, () => readRunStatus(runId)), "claude", "session-b"),
-		).toBe(false);
+		expect(hasTerminalPresented(await withRunStorage(storage, () => readRunStatus(runId)), "claude", "session-b")).toBe(
+			false,
+		);
 	}, 30_000);
 
 	it("publishes the actual FAILED error in terminalNotification with matching failed status", async () => {
@@ -397,11 +397,16 @@ export default chart({ kind: "chart", id: "common", initial: "done", states: { d
 			text(await tools.get("hyperchart_run")!.handler({ branchId: "main", chartPath: "common", wait: true })),
 		);
 		expect(run.status.state).toBe("complete");
-		const config = JSON.parse(
-			readFileSync(join(resolveRunPaths(run.runId, storage).runDir, "runner.config.json"), "utf8"),
-		);
-		expect(config.modelRoles).toEqual({ reviewer: "claude-haiku-4-5" });
-		expect(config.toolsets).toEqual({ reading: ["Read"] });
+		const runDir = resolveRunPaths(run.runId, storage).runDir;
+		const status = await withRunStorage(storage, () => readRunStatus(run.runId));
+		expect(status?.agentDefaults).toEqual({
+			modelRoles: { reviewer: "claude-haiku-4-5" },
+			toolsets: { reading: ["Read"] },
+		});
+		expect(existsSync(join(runDir, "runner.config.json"))).toBe(false);
+		expect(existsSync(join(runDir, "runner.stdout.log"))).toBe(false);
+		expect(existsSync(join(runDir, "runner.stderr.log"))).toBe(false);
+		expect(existsSync(join(runDir, "sessions"))).toBe(false);
 	}, 30_000);
 
 	it("opens a static chart view without a run", async () => {
@@ -522,12 +527,17 @@ export default chart({
 		const run = JSON.parse(
 			text(await tools.get("hyperchart_run")!.handler({ branchId: "main", chartPath: "simple", wait: true })),
 		);
-		const config = JSON.parse(
-			readFileSync(join(resolveRunPaths(run.runId, storage).runDir, "runner.config.json"), "utf8"),
-		);
+		const runDir = resolveRunPaths(run.runId, storage).runDir;
+		const status = await withRunStorage(storage, () => readRunStatus(run.runId));
 
-		expect(config.modelRoles).toEqual({ reviewer: "opus", scout: "haiku" });
-		expect(config.toolsets).toEqual({ reading: ["Read", "Grep"], coding: ["Read", "Edit", "Bash"] });
+		expect(status?.agentDefaults).toEqual({
+			modelRoles: { reviewer: "opus", scout: "haiku" },
+			toolsets: { reading: ["Read", "Grep"], coding: ["Read", "Edit", "Bash"] },
+		});
+		expect(existsSync(join(runDir, "runner.config.json"))).toBe(false);
+		expect(existsSync(join(runDir, "runner.stdout.log"))).toBe(false);
+		expect(existsSync(join(runDir, "runner.stderr.log"))).toBe(false);
+		expect(existsSync(join(runDir, "sessions"))).toBe(false);
 	}, 30_000);
 
 	it("steers a live session via the runner control mailbox and rejects stopped or missing sessions", async () => {

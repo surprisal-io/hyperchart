@@ -29,6 +29,12 @@ export type TerminalPresentedReceipt = Readonly<{
 	at: number;
 }>;
 
+export type RunAgentDefaults = Readonly<{
+	defaultModel?: string;
+	modelRoles?: Record<string, string>;
+	toolsets?: Record<string, string[]>;
+}>;
+
 export type HyperchartRunStatus = {
 	version: 2;
 	runId: string;
@@ -45,6 +51,8 @@ export type HyperchartRunStatus = {
 	exitCode?: number;
 	error?: string;
 	replayWarnings?: string[];
+	/** Effective model/role/toolset mappings captured when this run attempt started. */
+	agentDefaults?: RunAgentDefaults;
 	/** Rendered terminal notification payload, written atomically with a terminal state. */
 	terminalNotification?: TerminalNotificationPayload;
 	/** Host sessions that confirmed presenting the current terminal notification (idempotent by host+sessionId). */
@@ -101,6 +109,7 @@ export function applyRunStatusPatch(
 	const exitCode = valueFor("exitCode", patch, previous);
 	const error = valueFor("error", patch, previous);
 	const replayWarnings = valueFor("replayWarnings", patch, previous);
+	const agentDefaults = valueFor("agentDefaults", patch, previous);
 	const attemptId = valueFor("attemptId", patch, previous);
 	const nextState = valueFor("state", patch, previous) ?? "starting";
 	const isTerminalOutcome = nextState === "complete" || nextState === "failed";
@@ -141,6 +150,7 @@ export function applyRunStatusPatch(
 		...(exitCode === undefined ? {} : { exitCode }),
 		...(error === undefined ? {} : { error }),
 		...(replayWarnings === undefined ? {} : { replayWarnings }),
+		...(agentDefaults === undefined ? {} : { agentDefaults }),
 		...(terminalNotification === undefined ? {} : { terminalNotification }),
 		...(terminalPresented === undefined ? {} : { terminalPresented: [...terminalPresented] }),
 	};
@@ -197,6 +207,7 @@ export function normalizeRunStatus(value: unknown, expectedRunId: string): Hyper
 		return undefined;
 	}
 	const terminalNotification = normalizeTerminalNotificationPayload(value.terminalNotification);
+	const agentDefaults = normalizeAgentDefaults(value.agentDefaults);
 	return {
 		version: 2,
 		runId: value.runId,
@@ -213,6 +224,7 @@ export function normalizeRunStatus(value: unknown, expectedRunId: string): Hyper
 		...(Array.isArray(value.replayWarnings) && value.replayWarnings.every((entry) => typeof entry === "string")
 			? { replayWarnings: value.replayWarnings }
 			: {}),
+		...(agentDefaults === undefined ? {} : { agentDefaults }),
 		...(terminalNotification === undefined ? {} : { terminalNotification }),
 		...(Array.isArray(value.terminalPresented) && value.terminalPresented.every(isTerminalPresentedReceipt)
 			? { terminalPresented: value.terminalPresented }
@@ -252,6 +264,45 @@ function isTerminalPresentedReceipt(value: unknown): value is TerminalPresentedR
 		typeof value.sessionId === "string" &&
 		typeof value.at === "number"
 	);
+}
+
+function normalizeAgentDefaults(value: unknown): RunAgentDefaults | undefined {
+	if (!isRecord(value)) {
+		return undefined;
+	}
+	const defaultModel = typeof value.defaultModel === "string" ? value.defaultModel : undefined;
+	let modelRoles: Record<string, string> | undefined;
+	if (isRecord(value.modelRoles)) {
+		const entries: Record<string, string> = {};
+		for (const [key, entry] of Object.entries(value.modelRoles)) {
+			if (typeof entry === "string") {
+				entries[key] = entry;
+			}
+		}
+		if (Object.keys(entries).length > 0) {
+			modelRoles = entries;
+		}
+	}
+	let toolsets: Record<string, string[]> | undefined;
+	if (isRecord(value.toolsets)) {
+		const entries: Record<string, string[]> = {};
+		for (const [key, entry] of Object.entries(value.toolsets)) {
+			if (Array.isArray(entry) && entry.every((item) => typeof item === "string")) {
+				entries[key] = [...entry];
+			}
+		}
+		if (Object.keys(entries).length > 0) {
+			toolsets = entries;
+		}
+	}
+	if (defaultModel === undefined && modelRoles === undefined && toolsets === undefined) {
+		return undefined;
+	}
+	return {
+		...(defaultModel === undefined ? {} : { defaultModel }),
+		...(modelRoles === undefined ? {} : { modelRoles }),
+		...(toolsets === undefined ? {} : { toolsets }),
+	};
 }
 
 /** JSONL backend file name beside log.jsonl. */

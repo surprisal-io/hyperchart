@@ -248,7 +248,7 @@ function resolveAgentDefaults(
 ): HyperchartInspectAgentDefaults;
 ```
 
-`createAgentDefaultsResolver()` loads markdown definitions, preserves declared `role`/`toolset` plus model/tool fallbacks, and computes `resolvedModel`/`resolvedTools` from the supplied host mappings. Explicit resolved tool lists include the injected `finish` protocol tool. `resolveAgentDefaults()` reapplies another immutable mapping snapshot, which run-directory inspection uses for `runner.config.json` settings.
+`createAgentDefaultsResolver()` loads markdown definitions, preserves declared `role`/`toolset` plus model/tool fallbacks, and computes `resolvedModel`/`resolvedTools` from the supplied host mappings. Explicit resolved tool lists include the injected `finish` protocol tool. `resolveAgentDefaults()` reapplies another immutable mapping snapshot, which run inspection uses for `agentDefaults` persisted in operational run status.
 
 These helpers describe inspection configuration. Runtime launch strictness and chart-level override precedence remain owned by `buildSessionPlan()`.
 
@@ -760,7 +760,7 @@ artifact, schema, executor, run-directory, settings, status, and notification I/
 `@surprisal/hyperchart/runner`:
 
 ```text
-createHyperchartRunnerController, runHyperchartRunner, readRunnerConfig
+createHyperchartRunnerController, runHyperchartRunner, parseRunnerConfig, readRunnerConfig, readRunnerConfigFromStdin
 listHyperchartBranchPage, getHyperchartBranch, forkHyperchartRun, rewindHyperchartRun
 user-interaction scanning, presentation confirmation, response, and arbitration controls
 user gate delivery functions over UserGateDeliveryState, DEFAULT_USER_GATE_DELIVERY

@@ -1358,6 +1358,93 @@ describePg("PostgresLogStore", () => {
 		await writer.deleteRunData();
 		expect(await reader.readSessionProgress()).toEqual({ version: 1, updatedAt: 0, sessions: {} });
 	});
+
+	it("persists agentDefaults in hyperchart_run_status and runs a PG-backed chart without creating runDir", async () => {
+		const runId = newRunId();
+		const writer = await openWriter(runId);
+		const reader = await openReader(runId);
+		await writer.patchRunStatus({
+			chartId: "pg-defaults",
+			state: "starting",
+			branchIds: ["main"],
+			agentDefaults: {
+				defaultModel: "openai/gpt-5",
+				modelRoles: { reviewer: "anthropic/sonnet" },
+				toolsets: { reading: ["read", "grep"] },
+			},
+		});
+		const stored = await reader.readRunStatus();
+		expect(stored?.agentDefaults).toEqual({
+			defaultModel: "openai/gpt-5",
+			modelRoles: { reviewer: "anthropic/sonnet" },
+			toolsets: { reading: ["read", "grep"] },
+		});
+
+		const { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { resolveRunPaths } = await import("../../packages/hyperchart/src/runtime/generic/run_paths.js");
+		const { runHyperchartRunner } = await import("../../packages/hyperchart/src/runner/runner_main.js");
+		const root = mkdtempSync(join(tmpdir(), "hyperchart-pg-nodir-"));
+		try {
+			const chartPath = join(root, "simple.chart.ts");
+			writeFileSync(
+				chartPath,
+				`import { chart, final } from "@surprisal/hyperchart";
+export default chart({ kind: "chart", id: "pg-simple", initial: "done", states: { done: final() } });
+`,
+			);
+			const pgRunId = newRunId();
+			const storage = {
+				kind: "postgres" as const,
+				dsn: dsn as string,
+				rootDir: join(root, "runs"),
+				layout: "sha256" as const,
+			};
+			const runDir = resolveRunPaths(pgRunId, storage).runDir;
+			await runHyperchartRunner(
+				{
+					runId: pgRunId,
+					branchId: "main",
+					storage,
+					chartPath,
+					chartId: "pg-simple",
+					workDir: root,
+					defaultModel: "openai/gpt-5",
+					modelRoles: { worker: "anthropic/sonnet" },
+					toolsets: { reading: ["read"] },
+				},
+				() => ({
+					start: async () => {
+						throw new Error("no agent expected");
+					},
+					cancel: async () => {},
+					dispose: async () => {},
+					steer: async () => undefined,
+				}),
+			);
+			const pgReader = await openReader(pgRunId);
+			const pgStatus = await pgReader.readRunStatus();
+			expect(pgStatus?.state).toBe("complete");
+			expect(pgStatus?.agentDefaults).toEqual({
+				defaultModel: "openai/gpt-5",
+				modelRoles: { worker: "anthropic/sonnet" },
+				toolsets: { reading: ["read"] },
+			});
+			expect(existsSync(join(runDir, "meta.json"))).toBe(false);
+			expect(existsSync(join(runDir, "log.jsonl"))).toBe(false);
+			expect(existsSync(join(runDir, "status.json"))).toBe(false);
+			expect(existsSync(join(runDir, "runner.config.json"))).toBe(false);
+			expect(existsSync(join(runDir, "runner.stdout.log"))).toBe(false);
+			expect(existsSync(join(runDir, "runner.stderr.log"))).toBe(false);
+			expect(existsSync(join(runDir, "sessions"))).toBe(false);
+			if (existsSync(runDir)) {
+				expect(readdirSync(runDir)).toEqual(["workspaces"]);
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
 
 describePg("PostgresLogStore schema creation", () => {
