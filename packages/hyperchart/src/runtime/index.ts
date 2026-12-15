@@ -30,6 +30,13 @@ export type {
 } from "./generic/log_store.js";
 export { MemoryLogStore } from "./generic/memory_log_store.js";
 export type {
+	ClaimPresentationReceiptInput,
+	PresentationReceiptKey,
+	PresentationReceiptView,
+	PresentationSubject,
+	StoredPresentationReceipt,
+} from "./generic/presentation_receipt_model.js";
+export type {
 	RunChangeTopic,
 	RunChangeWait,
 	RunnerControlRequest,

@@ -2,21 +2,25 @@ import { StaleUserInteractionError } from "../execution/user_interaction.js";
 import { assertRunId, currentRunStorage, resolveRunPaths } from "../runtime/generic/run_paths.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { BranchId, ResolvedGateLog, UserInteractionOpenedLog } from "../core/durable_events.js";
 import type { ActionUID, ChartEvent, SchemaAst } from "../core/types.js";
 import { listRunIds, loadRunMeta, type RunMeta } from "../runtime/generic/run_dir.js";
 import { openRunLogStore } from "../runtime/generic/log_store_factory.js";
-import { BranchHeadMovedError, collectBranches } from "../runtime/generic/log_store.js";
+import {
+	BranchHeadMovedError,
+	collectBranches,
+	USER_INTERACTIONS_DIR,
+	type RunLogStore,
+} from "../runtime/generic/log_store.js";
+import type { PresentationReceiptKey } from "../runtime/generic/presentation_receipt_model.js";
 import { BranchExecution } from "../execution/branch_execution.js";
 import { requestLiveRunnerUserResponse, RunnerControlUnavailableError } from "../runtime/generic/runner_control.js";
 import { isRunLive, readRunStatus } from "../runtime/generic/run_status.js";
 
-/** Presentation-only directory. Semantic requests and answers live exclusively in the journal. */
-export const USER_INTERACTIONS_DIR = "user-interactions";
-export const USER_INTERACTION_ARBITER_DIR = ".user-interaction-arbiter";
+export { USER_INTERACTIONS_DIR };
 export const USER_INTERACTION_CLAIM_LEASE_MS = 30_000;
 export const USER_INTERACTION_WAIT_LEASE_MS = 5 * 60_000;
 
@@ -85,16 +89,6 @@ export type OwnedUserInteraction = Readonly<{
 	presentation: "pending" | "claimed" | "confirmed";
 	presentationOrder?: bigint;
 }>;
-export type UserInteractionArbiterRecord = Readonly<{
-	version: 2;
-	host: string;
-	sessionId: string;
-	workDir: string;
-	runId: string;
-	branchId: BranchId;
-	seqId: number;
-	pinnedAt: string;
-}>;
 export type PersistUserInteractionResponseOptions = Readonly<{
 	runId: string;
 	branchId: BranchId;
@@ -109,23 +103,22 @@ export function userInteractionDir(runId: string, branchId: BranchId, seqId: num
 	return join(resolveRunPaths(runId).runDir, USER_INTERACTIONS_DIR, branchId, String(seqId));
 }
 
-export function userInteractionReceiptPath(
-	runId: string,
-	branchId: BranchId,
-	seqId: number,
-	host: string,
-	sessionId: string,
-): string {
-	const key = createHash("sha256").update(`${host}\0${sessionId}`).digest("hex");
-	return join(userInteractionDir(runId, branchId, seqId), "receipts", `${key}.claim.json`);
-}
-function confirmationPath(runId: string, branchId: BranchId, seqId: number, host: string, sessionId: string): string {
-	return userInteractionReceiptPath(runId, branchId, seqId, host, sessionId).replace(
-		/\.claim\.json$/,
-		".confirmed.json",
-	);
+function receiptKey(branchId: BranchId, seqId: number, host: string, sessionId: string): PresentationReceiptKey {
+	assertBranchId(branchId);
+	assertSeqId(seqId);
+	return { subject: { kind: "user_interaction", branchId, seqId }, host, sessionId };
 }
 
+async function withReceiptStore<T>(runId: string, task: (store: RunLogStore) => Promise<T>): Promise<T> {
+	const store = await openRunLogStore(runId, { access: "read" });
+	try {
+		return await task(store);
+	} finally {
+		await store.close();
+	}
+}
+
+/** Take a short presentation lease. False when another presenter of this session holds it or already confirmed. */
 export function claimUserInteractionReceipt(
 	runId: string,
 	branchId: BranchId,
@@ -133,27 +126,12 @@ export function claimUserInteractionReceipt(
 	host: string,
 	sessionId: string,
 	options: { now?: number; leaseMs?: number; source?: string } = {},
-): boolean {
-	const confirmed = readConfirmedReceipt(runId, branchId, seqId, host, sessionId);
-	if (confirmed !== undefined) {
-		writePublicationMarker(confirmationPath(runId, branchId, seqId, host, sessionId));
-		return false;
-	}
-	const path = userInteractionReceiptPath(runId, branchId, seqId, host, sessionId);
-	const existing = readReceipt(path);
+): Promise<boolean> {
 	const now = options.now ?? Date.now();
-	if (existing?.state === "claimed") {
-		const until = existing.leaseUntil === undefined ? Number.NaN : Date.parse(existing.leaseUntil);
-		if (Number.isFinite(until) && now < until) {
-			writePublicationMarker(path);
-			return false;
-		}
-		rmSync(path, { force: true });
-		rmSync(`${path}.published`, { force: true });
-	}
+	const leaseUntil = now + (options.leaseMs ?? USER_INTERACTION_CLAIM_LEASE_MS);
 	const claim: UserInteractionReceipt = {
 		version: 2,
-		runId: runId,
+		runId,
 		branchId,
 		seqId,
 		host,
@@ -161,35 +139,24 @@ export function claimUserInteractionReceipt(
 		state: "claimed",
 		...(options.source === undefined ? {} : { source: options.source }),
 		claimedAt: new Date(now).toISOString(),
-		leaseUntil: new Date(now + (options.leaseMs ?? USER_INTERACTION_CLAIM_LEASE_MS)).toISOString(),
+		leaseUntil: new Date(leaseUntil).toISOString(),
 	};
-	mkdirSync(join(userInteractionDir(runId, branchId, seqId), "receipts"), { recursive: true });
-	try {
-		writeJsonExclusive(path, claim);
-		writePublicationMarker(path);
-		return true;
-	} catch (error) {
-		if (isNodeError(error) && error.code === "EEXIST") {
-			return false;
-		}
-		throw error;
-	}
+	return withReceiptStore(runId, (store) =>
+		store.claimPresentationReceipt(receiptKey(branchId, seqId, host, sessionId), { payload: claim, now, leaseUntil }),
+	);
 }
 
+/** Record that the human saw the gate. Idempotent: a repeat returns the first confirmation. */
 export function markUserInteractionReceipt(
 	runId: string,
 	branchId: BranchId,
 	seqId: number,
 	host: string,
 	sessionId: string,
-): UserInteractionReceipt {
-	const existing = readConfirmedReceipt(runId, branchId, seqId, host, sessionId);
-	if (existing !== undefined) {
-		return existing;
-	}
+): Promise<UserInteractionReceipt> {
 	const receipt: UserInteractionReceipt = {
 		version: 2,
-		runId: runId,
+		runId,
 		branchId,
 		seqId,
 		host,
@@ -197,44 +164,35 @@ export function markUserInteractionReceipt(
 		state: "confirmed",
 		deliveredAt: new Date().toISOString(),
 	};
-	const path = confirmationPath(runId, branchId, seqId, host, sessionId);
-	mkdirSync(join(userInteractionDir(runId, branchId, seqId), "receipts"), { recursive: true });
-	try {
-		writeJsonExclusive(path, receipt);
-	} catch (error) {
-		if (!isNodeError(error) || error.code !== "EEXIST") {
-			throw error;
-		}
-		const raced = readConfirmedReceipt(runId, branchId, seqId, host, sessionId);
-		if (raced === undefined) {
-			throw error;
-		}
-		return raced;
-	}
-	writePublicationMarker(path);
-	return receipt;
+	return withReceiptStore(
+		runId,
+		async (store) =>
+			(await store.confirmPresentationReceipt(receiptKey(branchId, seqId, host, sessionId), receipt))
+				.payload as UserInteractionReceipt,
+	);
 }
 
-export function hasUserInteractionReceipt(
+export async function hasUserInteractionReceipt(
 	runId: string,
 	branchId: BranchId,
 	seqId: number,
 	host: string,
 	sessionId: string,
-): boolean {
-	return readConfirmedReceipt(runId, branchId, seqId, host, sessionId) !== undefined;
+): Promise<boolean> {
+	return (await readUserInteractionReceipt(runId, branchId, seqId, host, sessionId))?.state === "confirmed";
 }
+/** The confirmation when present, otherwise the current claim. */
 export function readUserInteractionReceipt(
 	runId: string,
 	branchId: BranchId,
 	seqId: number,
 	host: string,
 	sessionId: string,
-): UserInteractionReceipt | undefined {
-	return (
-		readConfirmedReceipt(runId, branchId, seqId, host, sessionId) ??
-		readReceipt(userInteractionReceiptPath(runId, branchId, seqId, host, sessionId))
-	);
+): Promise<UserInteractionReceipt | undefined> {
+	return withReceiptStore(runId, async (store) => {
+		const view = await store.readPresentationReceipt(receiptKey(branchId, seqId, host, sessionId));
+		return (view.confirmed?.payload ?? view.claimed?.payload) as UserInteractionReceipt | undefined;
+	});
 }
 export function removeUserInteractionReceipt(
 	runId: string,
@@ -242,20 +200,25 @@ export function removeUserInteractionReceipt(
 	seqId: number,
 	host: string,
 	sessionId: string,
-): void {
-	for (const path of [
-		userInteractionReceiptPath(runId, branchId, seqId, host, sessionId),
-		confirmationPath(runId, branchId, seqId, host, sessionId),
-	]) {
-		rmSync(path, { force: true });
-		rmSync(`${path}.published`, { force: true });
-	}
+): Promise<void> {
+	return withReceiptStore(runId, (store) =>
+		store.removePresentationReceipt(receiptKey(branchId, seqId, host, sessionId)),
+	);
 }
-export function releaseActiveUserInteraction(owner: UserInteractionOwner, coordinate: UserInteractionCoordinate): void {
+export async function releaseActiveUserInteraction(
+	owner: UserInteractionOwner,
+	coordinate: UserInteractionCoordinate,
+): Promise<void> {
 	if (canonicalPath(resolveRunPaths(coordinate.runId).storage.rootDir) !== canonicalPath(owner.runsRoot)) {
 		throw new Error(`Run '${coordinate.runId}' is outside the configured runs root`);
 	}
-	removeUserInteractionReceipt(coordinate.runId, coordinate.branchId, coordinate.seqId, owner.host, owner.sessionId);
+	await removeUserInteractionReceipt(
+		coordinate.runId,
+		coordinate.branchId,
+		coordinate.seqId,
+		owner.host,
+		owner.sessionId,
+	);
 }
 
 function parseChartForInteractionScan(chartPath: string, exportName?: string): ParsedChartModule {
@@ -328,15 +291,21 @@ export async function scanOwnedOpenUserInteractions(ownerInput: UserInteractionO
 		try {
 			const meta = await loadRunMetaForOwnedScan(runId);
 			await assertUserInteractionOwner(owner, runId, meta);
-			for (const request of await scanOpenUserInteractionsWithMeta(runId, meta)) {
-				const receipt = receiptState(runId, request, owner.host, owner.sessionId);
-				result.push({
-					runId,
-					request,
-					presentation: receipt.presentation,
-					...(receipt.order === undefined ? {} : { presentationOrder: receipt.order }),
-				});
+			const requests = await scanOpenUserInteractionsWithMeta(runId, meta);
+			if (requests.length === 0) {
+				continue;
 			}
+			await withReceiptStore(runId, async (store) => {
+				for (const request of requests) {
+					const receipt = await receiptState(store, request, owner.host, owner.sessionId);
+					result.push({
+						runId,
+						request,
+						presentation: receipt.presentation,
+						...(receipt.order === undefined ? {} : { presentationOrder: receipt.order }),
+					});
+				}
+			});
 		} catch {
 			/* isolate malformed/foreign runs */
 		}
@@ -466,14 +435,6 @@ export async function readUserInteractionResponse(
 	}
 }
 
-export function userInteractionArbiterPath(owner: UserInteractionOwner): string {
-	const normalized = normalizeOwner(owner);
-	const key = createHash("sha256")
-		.update(`${normalized.host}\0${normalized.sessionId}\0${normalized.workDir}`)
-		.digest("hex");
-	return join(normalized.runsRoot, USER_INTERACTION_ARBITER_DIR, `${key}.json`);
-}
-
 function requestFromOpened(
 	runId: string,
 	branchId: BranchId,
@@ -529,66 +490,18 @@ function compareCoordinates(left: UserInteractionCoordinate, right: UserInteract
 		left.runId.localeCompare(right.runId) || left.branchId.localeCompare(right.branchId) || left.seqId - right.seqId
 	);
 }
-function receiptState(
-	runId: string,
+async function receiptState(
+	store: RunLogStore,
 	request: UserInteractionRequest,
 	host: string,
 	sessionId: string,
-): { presentation: OwnedUserInteraction["presentation"]; order?: bigint } {
-	const confirmed = confirmationPath(runId, request.branchId, request.seqId, host, sessionId);
-	if (readConfirmedReceipt(runId, request.branchId, request.seqId, host, sessionId) !== undefined) {
-		const order = publicationOrder(confirmed);
-		return { presentation: "confirmed", ...(order === undefined ? {} : { order }) };
+): Promise<{ presentation: OwnedUserInteraction["presentation"]; order?: bigint }> {
+	const view = await store.readPresentationReceipt(receiptKey(request.branchId, request.seqId, host, sessionId));
+	const stored = view.confirmed ?? view.claimed;
+	if (stored === undefined) {
+		return { presentation: "pending" };
 	}
-	const claim = userInteractionReceiptPath(runId, request.branchId, request.seqId, host, sessionId);
-	if (readReceipt(claim)?.state === "claimed") {
-		const order = publicationOrder(claim);
-		return { presentation: "claimed", ...(order === undefined ? {} : { order }) };
-	}
-	return { presentation: "pending" };
-}
-function readConfirmedReceipt(
-	runId: string,
-	branchId: BranchId,
-	seqId: number,
-	host: string,
-	sessionId: string,
-): UserInteractionReceipt | undefined {
-	const value = readReceipt(confirmationPath(runId, branchId, seqId, host, sessionId));
-	return value?.state === "confirmed" ? value : undefined;
-}
-function readReceipt(path: string): UserInteractionReceipt | undefined {
-	if (!existsSync(path)) {
-		return undefined;
-	}
-	try {
-		const value = JSON.parse(readFileSync(path, "utf8")) as UserInteractionReceipt;
-		return value.version === 2 && (value.state === "claimed" || value.state === "confirmed") ? value : undefined;
-	} catch {
-		return undefined;
-	}
-}
-function publicationOrder(path: string): bigint | undefined {
-	try {
-		return statSync(`${path}.published`, { bigint: true }).ctimeNs;
-	} catch {
-		return undefined;
-	}
-}
-function writePublicationMarker(path: string): void {
-	try {
-		writeFileSync(`${path}.published`, "", { flag: "wx" });
-	} catch {}
-}
-function writeJsonExclusive(path: string, value: unknown): void {
-	mkdirSync(dirname(path), { recursive: true });
-	const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-	writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx" });
-	try {
-		linkSync(temp, path);
-	} finally {
-		rmSync(temp, { force: true });
-	}
+	return { presentation: stored.state, ...(stored.order === undefined ? {} : { order: stored.order }) };
 }
 async function assertUserInteractionOwner(
 	ownerInput: UserInteractionOwner,
@@ -637,7 +550,4 @@ function assertSeqId(value: number): void {
 	if (!Number.isSafeInteger(value) || value <= 0) {
 		throw new Error("seqId must be a positive safe integer");
 	}
-}
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-	return error instanceof Error && "code" in error;
 }
