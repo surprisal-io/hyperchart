@@ -420,9 +420,12 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			policy: { ...DEFAULT_USER_GATE_DELIVERY, ...config.userGateDelivery },
 			send: (message, peer) => (peer === undefined ? this.events.broadcast(message) : peer.send(message)),
 			onGiveUp: (gate) =>
-				void this.abortRun(
-					`No host confirmed presentation of user gate ${gate.gateSeqId} on branch '${gate.branchId}' after ${gate.attempts} attempts over ${Math.round(gate.elapsedMs / 1000)}s`,
-				),
+				this.live
+					.get(gate.branchId)
+					?.runtime?.failUserGate(
+						gate.effectId,
+						`No host confirmed presentation of user gate ${gate.gateSeqId} after ${gate.attempts} attempts over ${Math.round(gate.elapsedMs / 1000)}s`,
+					),
 		};
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
@@ -1675,7 +1678,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private applyUserGateEffect(branchId: BranchId, effect: UserGateEffect): void {
 		switch (effect.op) {
 			case "deliver":
-				trackUserGate(this.gateDelivery, this.gateTransport, branchId, effect.opened);
+				trackUserGate(this.gateDelivery, this.gateTransport, branchId, effect.id, effect.opened);
 				return;
 			case "settle":
 				settleUserGate(this.gateDelivery, branchId, effect.gateSeqId);
@@ -1821,13 +1824,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	/** Signal handlers exit the standalone runner; embedded hosts use stop(). */
-	/** Fail the whole run from a non-branch condition, such as no host accepting a user gate. */
-	private abortRun(error: string): Promise<void> {
-		console.error(`Hyperchart run ${this.config.runId} aborted: ${error}`);
-		return this.close("SIGTERM", false, error);
-	}
-
-	private async close(signal: NodeJS.Signals, exitProcess = true, abort?: string): Promise<void> {
+	private async close(signal: NodeJS.Signals, exitProcess = true): Promise<void> {
 		if (this.phase !== "accepting") {
 			return;
 		}
@@ -1840,12 +1837,12 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.initialReplayBarrier.resolve();
 		const entries = [...this.live.values()];
 		const stoppedOutcome = (entry: BranchEntry): RunnerBranchOutcome => {
-			const message = abort ?? `Runner stopped by ${signal}`;
+			const message = `Runner stopped by ${signal}`;
 			return {
 				branchId: entry.branchId,
 				outcome: "failed",
 				error: message,
-				failure: { kind: abort === undefined ? "shutdown" : "runtime", message },
+				failure: { kind: "shutdown", message },
 			};
 		};
 		for (const entry of entries) {
@@ -1878,16 +1875,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				result.status === "rejected" ? [`${entries[index]!.branchId} disposal: ${errorMessage(result.reason)}`] : [],
 			),
 		];
-		const exitCode = abort !== undefined ? 1 : signal === "SIGTERM" ? 143 : 130;
-		const cleanup = cleanupErrors.length === 0 ? undefined : `cleanup failed: ${cleanupErrors.join("; ")}`;
+		const exitCode = signal === "SIGTERM" ? 143 : 130;
 		const error =
-			abort !== undefined
-				? [abort, cleanup].filter((part) => part !== undefined).join("; ")
-				: cleanup === undefined
-					? undefined
-					: `Runner stopped by ${signal}; ${cleanup}`;
+			cleanupErrors.length === 0
+				? undefined
+				: `Runner stopped by ${signal}; cleanup failed: ${cleanupErrors.join("; ")}`;
 		await this.rootStore.patchRunStatus({
-			state: abort === undefined ? "stopped" : "failed",
+			state: "stopped",
 			branchIds: [],
 			pid: process.pid,
 			heartbeatAt: Date.now(),
@@ -1899,13 +1893,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			.catch((error: unknown) => console.warn(`Hyperchart journal close failed: ${errorMessage(error)}`));
 		this.phase = "closed";
 		this.completion.resolve({
-			state: abort === undefined ? "stopped" : "failed",
+			state: "stopped",
 			...(error === undefined ? {} : { error }),
 			branches: entries.map(stoppedOutcome),
 		});
-		if (abort !== undefined) {
-			process.exitCode = 1;
-		}
 		if (exitProcess) {
 			process.exit(exitCode);
 		}

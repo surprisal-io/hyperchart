@@ -58,7 +58,8 @@ export type ChartRuntimeOptions = {
 	onWarn?: (msg: string) => void;
 	/**
 	 * Receives the machine's user_gate effects: deliver an open user() gate to host
-	 * sessions, or settle it once confirmed or closed. The controller owns the hosts.
+	 * sessions, or settle it once confirmed or closed. The controller owns the hosts
+	 * and reports a missed delivery deadline back through failUserGate().
 	 */
 	onUserGate?: (effect: UserGateEffect) => void;
 };
@@ -448,6 +449,14 @@ export class ChartRuntime implements Runtime {
 			return;
 		}
 		this.send({ kind: "durable_records_added", effectId, records });
+	}
+
+	/** The controller gave up delivering a user gate: the machine fails the branch at that gate. */
+	failUserGate(effectId: string, error: string): void {
+		if (this.disposed) {
+			return;
+		}
+		this.send({ kind: "user_gate", effectId, error });
 	}
 
 	eventsQueue(): AsyncIterable<MachineEvent> {

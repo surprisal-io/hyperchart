@@ -520,6 +520,13 @@ export type GatePayloadMachineEvent = Readonly<{
 		| Readonly<{ kind: "failed"; error: string; failureKind?: "validation" | "protocol" | "runtime"; code?: string }>;
 }>;
 
+/** No host confirmed a user() gate delivery before the controller's deadline. */
+export type UserGateMachineEvent = Readonly<{
+	kind: "user_gate";
+	effectId: EffectId;
+	error: string;
+}>;
+
 export type MachineStartEvent = Readonly<{
 	kind: "start";
 }>;
@@ -534,7 +541,8 @@ export type MachineEvent =
 	| TimerMachineEvent
 	| ActorEffectMachineEvent
 	| CompletionEffectMachineEvent
-	| GatePayloadMachineEvent;
+	| GatePayloadMachineEvent
+	| UserGateMachineEvent;
 
 export type MachineOutput = MachineOutputEffect | MachineOutputFinal | MachineOutputError;
 
@@ -1641,6 +1649,30 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			);
 			assert(draft !== undefined, `Gate payload read for non-gate state ${pending.actionUid.state}`);
 			return createMachineOutput(state, [{ kind: "append", id: gateOpenEffectId(pending), records: [draft] }]);
+		}
+		case "user_gate": {
+			// Undelivered gate: fail the branch at the gate's state, like any other action failure.
+			// Stale once the gate was confirmed or closed.
+			const gateSeqId = userGateDeliveryGateSeqId(event.effectId);
+			const entry = gateSeqId === undefined ? undefined : state.projection.openUserInteractions[gateSeqId];
+			if (entry === undefined || entry.opened.type !== "user_interaction" || (entry.presented ?? []).length > 0) {
+				break;
+			}
+			return createMachineOutput(state, [
+				{
+					kind: "append",
+					id: `failure:${event.effectId}`,
+					records: [
+						{
+							type: "failure_intent",
+							origin: entry.opened.actionUid.state,
+							error: event.error,
+							failureKind: "runtime",
+							code: "USER_GATE_UNDELIVERED",
+						},
+					],
+				},
+			]);
 		}
 		case "completion_effect": {
 			const pending = state.projection.pendingActions.find(

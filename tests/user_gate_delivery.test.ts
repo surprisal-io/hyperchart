@@ -53,7 +53,7 @@ describe("user gate delivery", () => {
 	});
 
 	it("sends immediately, retries with doubling delay capped at the maximum, and stops on confirmation", () => {
-		trackUserGate(state, transport, "main", opened(5));
+		trackUserGate(state, transport, "main", "user_gate:deliver:5", opened(5));
 		expect(sent.map((entry) => entry.message.attempt)).toEqual([1]);
 		expect(sent[0]?.message).toMatchObject({ kind: "user_gate", runId: "run", gateSeqId: 5, prompt: "Approve?" });
 
@@ -76,10 +76,16 @@ describe("user gate delivery", () => {
 	});
 
 	it("gives up once the deadline passes without confirmation", () => {
-		trackUserGate(state, transport, "main", opened(5));
+		trackUserGate(state, transport, "main", "user_gate:deliver:5", opened(5));
 		vi.advanceTimersByTime(30_000);
 		expect(gaveUp).toEqual([
-			{ branchId: "main", gateSeqId: 5, attempts: expect.any(Number), elapsedMs: expect.any(Number) },
+			{
+				branchId: "main",
+				effectId: "user_gate:deliver:5",
+				gateSeqId: 5,
+				attempts: expect.any(Number),
+				elapsedMs: expect.any(Number),
+			},
 		]);
 		expect(gaveUp[0]!.elapsedMs).toBeGreaterThanOrEqual(20_000);
 		expect(pendingUserGates(state)).toEqual([]);
@@ -89,8 +95,8 @@ describe("user gate delivery", () => {
 	});
 
 	it("re-serves every pending gate to a connecting host and restarts backoff and deadline", () => {
-		trackUserGate(state, transport, "main", opened(5));
-		trackUserGate(state, transport, "fork", opened(9));
+		trackUserGate(state, transport, "main", "user_gate:deliver:5", opened(5));
+		trackUserGate(state, transport, "fork", "user_gate:deliver:9", opened(9));
 		vi.advanceTimersByTime(15_000);
 		const before = sent.length;
 		const peer = { send: (message: RunnerToHostMessage) => sent.push({ message, peer: true }) };
@@ -108,9 +114,9 @@ describe("user gate delivery", () => {
 	});
 
 	it("ignores duplicate tracking and drops a branch's gates together", () => {
-		trackUserGate(state, transport, "main", opened(5));
-		trackUserGate(state, transport, "main", opened(5));
-		trackUserGate(state, transport, "main", opened(7));
+		trackUserGate(state, transport, "main", "user_gate:deliver:5", opened(5));
+		trackUserGate(state, transport, "main", "user_gate:deliver:5", opened(5));
+		trackUserGate(state, transport, "main", "user_gate:deliver:7", opened(7));
 		expect(sent).toHaveLength(2);
 		dropBranchUserGates(state, "main");
 		expect(pendingUserGates(state)).toEqual([]);

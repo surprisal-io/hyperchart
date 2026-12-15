@@ -5,8 +5,10 @@ import type { RunEventPeer, RunnerToHostMessage, UserGateEvent } from "../runtim
  * Delivery of open user() gates to host sessions. The runner publishes each
  * open gate, then waits for a host to confirm it showed the gate; until then it
  * re-sends with exponential backoff, and gives up after a deadline because
- * nobody is listening. Confirmation and resolution both stop the retries; a host
- * reconnecting resets them so a fresh session is served immediately.
+ * nobody is listening; giving up fails that branch at the gate's state through
+ * the machine, other branches and the runner continue. Confirmation and
+ * resolution both stop the retries; a host reconnecting resets them so a fresh
+ * session is served immediately.
  *
  * Only user() gates are delivered. Machine gate() actions park the branch and
  * wait for a resolved fact through the control mailbox; they send nothing.
@@ -18,7 +20,7 @@ export type UserGateDeliveryPolicy = Readonly<{
 	/** First retry delay; doubles each attempt. */
 	initialDelayMs: number;
 	maxDelayMs: number;
-	/** Time since the first send after which an unconfirmed gate fails the run. */
+	/** Time since the first send after which an unconfirmed gate fails its branch. */
 	deadlineMs: number;
 }>;
 
@@ -28,7 +30,14 @@ export const DEFAULT_USER_GATE_DELIVERY: UserGateDeliveryPolicy = {
 	deadlineMs: 60 * 60_000,
 };
 
-export type UserGateGiveUp = Readonly<{ branchId: BranchId; gateSeqId: number; attempts: number; elapsedMs: number }>;
+export type UserGateGiveUp = Readonly<{
+	branchId: BranchId;
+	/** The machine's deliver effect id, echoed back so the machine can fail the gate. */
+	effectId: string;
+	gateSeqId: number;
+	attempts: number;
+	elapsedMs: number;
+}>;
 
 /** How a runner reaches its hosts and what it does when none confirms. */
 export type UserGateTransport = Readonly<{
@@ -41,6 +50,7 @@ export type UserGateTransport = Readonly<{
 
 export type PendingUserGate = {
 	branchId: BranchId;
+	effectId: string;
 	opened: UserInteractionOpenedLog;
 	attempt: number;
 	firstSentAt: number;
@@ -59,13 +69,21 @@ export function trackUserGate(
 	state: UserGateDeliveryState,
 	transport: UserGateTransport,
 	branchId: BranchId,
+	effectId: string,
 	opened: UserInteractionOpenedLog,
 ): void {
 	const id = key(branchId, opened.seqId);
 	if (state.has(id)) {
 		return;
 	}
-	const entry: PendingUserGate = { branchId, opened, attempt: 0, firstSentAt: now(transport), timer: undefined };
+	const entry: PendingUserGate = {
+		branchId,
+		effectId,
+		opened,
+		attempt: 0,
+		firstSentAt: now(transport),
+		timer: undefined,
+	};
 	state.set(id, entry);
 	dispatch(state, transport, entry);
 }
@@ -137,6 +155,7 @@ function dispatch(
 			state.delete(key(entry.branchId, entry.opened.seqId));
 			transport.onGiveUp({
 				branchId: entry.branchId,
+				effectId: entry.effectId,
 				gateSeqId: entry.opened.seqId,
 				attempts: entry.attempt,
 				elapsedMs,

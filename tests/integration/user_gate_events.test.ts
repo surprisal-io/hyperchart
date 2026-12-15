@@ -255,7 +255,7 @@ describe("user gate events over the JSONL runner socket", () => {
 		});
 	});
 
-	it("fails the run when no host confirms the gate before the delivery deadline", async () => {
+	it("fails the branch at the gate's state when no host confirms it before the delivery deadline", async () => {
 		const f = fixture();
 		await withRunStorage(f.storage, async () => {
 			await seed(f);
@@ -268,6 +268,13 @@ describe("user gate events over the JSONL runner socket", () => {
 			expect(outcome.error).toMatch(/No host confirmed presentation of user gate/);
 			const store = await openRunLogStore(f.runId, { access: "read" });
 			try {
+				// The failure is a durable branch fact at the gate's state, not a runner abort.
+				const records = await collectHistoryRecords(store, "main");
+				expect(records.find((record) => record.type === "failure_intent")).toMatchObject({
+					origin: "ask",
+					failureKind: "runtime",
+					code: "USER_GATE_UNDELIVERED",
+				});
 				expect((await store.readRunStatus())?.state).toBe("failed");
 			} finally {
 				await store.close();

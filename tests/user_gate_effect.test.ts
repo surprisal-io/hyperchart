@@ -144,6 +144,46 @@ describe("user_gate effect", () => {
 		expect(userGateEffects(fresh.kind === "effect" ? fresh.effects : [])).toEqual([`deliver:${restarted.gateSeqId}`]);
 	});
 
+	it("fails the branch at the gate's state when the controller gives up delivering, and ignores a stale give-up", async () => {
+		const f = await openedGate("user");
+		const started = stepMachine(f.machine, { kind: "start" });
+		const deliver =
+			started.kind === "effect" ? started.effects.find((effect) => effect.kind === "user_gate") : undefined;
+		if (deliver?.kind !== "user_gate" || deliver.op !== "deliver") {
+			throw new Error("expected a deliver effect");
+		}
+		const failed = stepMachine(f.machine, { kind: "user_gate", effectId: deliver.id, error: "nobody listening" });
+		const appended =
+			failed.kind === "effect" ? failed.effects.find((effect) => effect.kind === "durable_records") : undefined;
+		expect(appended?.kind === "durable_records" ? appended.records : []).toEqual([
+			{
+				type: "failure_intent",
+				origin: "ask",
+				error: "nobody listening",
+				failureKind: "runtime",
+				code: "USER_GATE_UNDELIVERED",
+			},
+		]);
+
+		const confirmed = await openedGate("user");
+		const run = stepMachine(confirmed.machine, { kind: "start" });
+		const id = run.kind === "effect" ? run.effects.find((effect) => effect.kind === "user_gate")?.id : undefined;
+		await confirmed.append([
+			{
+				type: "user_interaction",
+				kind: "presented",
+				gateSeqId: confirmed.gateSeqId,
+				actionUid: confirmed.actionUid,
+				host: "pi",
+				sessionId: "a",
+			},
+		]);
+		const stale = stepMachine(confirmed.machine, { kind: "user_gate", effectId: id!, error: "late" });
+		expect(stale.kind === "effect" ? stale.effects.filter((effect) => effect.kind === "durable_records") : []).toEqual(
+			[],
+		);
+	});
+
 	it("never delivers a machine gate()", async () => {
 		const f = await openedGate("gate");
 		const started = stepMachine(f.machine, { kind: "start" });

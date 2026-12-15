@@ -477,6 +477,8 @@ Handle the third variant with `output.kind === "error"`; it contains `state` and
 | `CancelEffect` | `cancel` | Stop abandoned work. |
 | `UserGateEffect` | `user_gate` | `deliver` an open `user()` gate to host sessions while it has no `presented` fact; `settle` it once confirmed or closed. Never produced for machine `gate()` actions. |
 
+The `user_gate` machine event is the runtime's answer when delivery gives up: the machine appends a `failure_intent` at the gate's state (`code: "USER_GATE_UNDELIVERED"`), or ignores the event when the gate was already confirmed or closed.
+
 Each `DurableRecordsEffect` is exactly one atomic append boundary. The runtime must commit all records in that effect together or commit none before sending `durable_records_added`; it must never split one effect across storage commits. Separate `durable_records` effects are separate atomic units. The effect itself is transient: durable storage contains only the resulting flat records, not an effect or batch wrapper.
 
 `ValidateEffect` carries guard env rendered by the same helper as `ScriptEffect.env`:
@@ -729,7 +731,7 @@ HyperchartInspectInput, HyperchartInspectOnReenter, HyperchartInspectRef,
 HyperchartInspectResult, HyperchartInspectState,
 HyperchartInspectTransition, InspectChartModuleOptions,
 ParseChartModuleOptions, ActionEffect, AgentEffect, AgentMachineEvent,
-CancelEffect, UserGateEffect,
+CancelEffect, UserGateEffect, UserGateMachineEvent,
 DurableRecordsAddedMachineEvent, DurableRecordsEffect, Effect,
 RecordAppend, RejectedEffect, ResumeRequest, ScriptEffect,
 ScriptMachineEvent, ImportedActionEffect, ImportedActionMachineEvent, TimerEffect, TimerMachineEvent, ValidateEffect,
