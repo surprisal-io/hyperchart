@@ -13,8 +13,10 @@ import {
 
 /**
  * PostgreSQL transport: NOTIFY in both directions through the shared per-DSN
- * listener. Payloads are capped at 8000 bytes, so an oversized gate is sent by
- * reference and the host loads the opened record from the journal.
+ * listener. Carries user() gate events and terminal wake-ups on
+ * USER_GATE_CHANNEL, and host messages on HOST_CHANNEL. Payloads are capped at
+ * 8000 bytes, so an oversized gate is sent by reference and the host loads the
+ * opened record from the journal.
  */
 export const USER_GATE_CHANNEL = "hyperchart_user_gate";
 export const HOST_CHANNEL = "hyperchart_host";
@@ -27,10 +29,14 @@ export function servePostgres(
 	handlers: RunEventServerHandlers,
 	onWarn: (message: string) => void,
 ): RunEventServer {
+	const pendingNotifies = new Set<Promise<void>>();
 	const broadcast = (message: RunnerToHostMessage) => {
-		void notifyPostgresChannel(dsn, USER_GATE_CHANNEL, serializeForNotify(message), onWarn).catch((error: unknown) =>
-			onWarn(`Hyperchart run events notify failed: ${error instanceof Error ? error.message : String(error)}`),
-		);
+		const task = notifyPostgresChannel(dsn, USER_GATE_CHANNEL, serializeForNotify(message), onWarn)
+			.catch((error: unknown) =>
+				onWarn(`Hyperchart run events notify failed: ${error instanceof Error ? error.message : String(error)}`),
+			)
+			.finally(() => pendingNotifies.delete(task));
+		pendingNotifies.add(task);
 	};
 	const peer: RunEventPeer = { send: broadcast };
 	const unsubscribe = subscribePostgresChannel(
@@ -48,6 +54,12 @@ export function servePostgres(
 		ready: unsubscribe.ready,
 		broadcast,
 		close: async () => {
+			if (pendingNotifies.size > 0) {
+				await Promise.race([
+					Promise.allSettled([...pendingNotifies]),
+					new Promise<void>((resolve) => setTimeout(resolve, 100).unref()),
+				]);
+			}
 			unsubscribe();
 		},
 	};

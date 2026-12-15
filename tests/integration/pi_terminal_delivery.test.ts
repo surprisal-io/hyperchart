@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -10,14 +10,14 @@ import {
 	withRunStorage,
 	type RunStorage,
 } from "../../packages/hyperchart/src/runtime/generic/run_paths.js";
-import { patchRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import {
-	hasTerminalNotificationReceipt,
-	persistTerminalNotificationRequest,
-} from "../../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
+	hasTerminalPresented,
+	patchRunStatus,
+	readRunStatus,
+} from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 
 // Replace only metadata transport and process spawning. Exercise the real Pi
-// registration, storage scope, watcher, notification outbox and receipt protocol.
+// registration, storage scope, watcher, terminal status, and confirmation flow.
 const metadata = vi.hoisted(() => new Map<string, RunMeta>());
 vi.mock("../../packages/hyperchart/src/runtime/generic/run_dir.js", async (original) => ({
 	...(await original<typeof import("../../packages/hyperchart/src/runtime/generic/run_dir.js")>()),
@@ -133,23 +133,24 @@ function fixture(kind: RunStorage["kind"]) {
 			tool.execute("test", params, new AbortController().signal, () => {}, ctx),
 		finish: () =>
 			scoped(async () => {
-				await persistTerminalNotificationRequest(runId, {
-					runId,
-					branchId: "main",
-					chartId: "terminal-test",
-					outcome: "failed",
-					prompt: "launch failed",
-					artifacts: [],
-					error: "launch failed",
-				});
 				await patchRunStatus(runId, {
 					chartId: "terminal-test",
 					state: "failed",
 					branchIds: [],
 					error: "launch failed",
+					terminalNotification: {
+						runId,
+						branchId: "main",
+						chartId: "terminal-test",
+						outcome: "failed",
+						prompt: "launch failed",
+						artifacts: [],
+						error: "launch failed",
+					},
 				});
 			}),
-		receipted: () => scoped(() => hasTerminalNotificationReceipt(runId, "pi", "owner")),
+		receipted: () => scoped(async () => hasTerminalPresented(await readRunStatus(runId), "pi", "owner")),
+		outboxExists: () => scoped(() => existsSync(join(resolveRunPaths(runId).runDir, "terminal-notification"))),
 	};
 }
 
@@ -188,8 +189,9 @@ for (const kind of ["jsonl", "postgres"] as const) {
 					await vi.advanceTimersByTimeAsync(1000);
 					// PostgreSQL status reads are real I/O behind the faked watcher tick.
 					await vi.waitFor(() => expect(f.sendMessage).toHaveBeenCalledTimes(1));
-					expect(f.ctx.ui.setWidget).toHaveBeenCalledWith(`hyperchart:${f.runId}`, undefined);
-					expect(f.receipted()).toBe(!sendFails);
+					await vi.waitFor(() => expect(f.ctx.ui.setWidget).toHaveBeenCalledWith(`hyperchart:${f.runId}`, undefined));
+					expect(await f.receipted()).toBe(!sendFails);
+					expect(f.outboxExists()).toBe(false);
 					if (sendFails) {
 						expect(errors).toHaveBeenCalledWith(
 							expect.stringContaining("background completion failed"),
@@ -197,7 +199,7 @@ for (const kind of ["jsonl", "postgres"] as const) {
 						);
 						await f.hook("agent_settled");
 						expect(f.sendMessage).toHaveBeenCalledTimes(2);
-						expect(f.receipted()).toBe(true);
+						expect(await f.receipted()).toBe(true);
 					} else {
 						expect(errors).not.toHaveBeenCalled();
 					}

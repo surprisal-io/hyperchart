@@ -44,19 +44,16 @@ import {
 } from "@surprisal/hyperchart";
 import {
 	assertChartPreflight,
-	claimTerminalNotificationReceipt,
+	confirmTerminalNotificationPresented,
 	currentRunLogStorage,
 	createRun,
 	deleteRunStorage,
+	hasTerminalPresented,
 	initializeRun,
-	hasTerminalNotificationReceipt,
 	loadHostSettings,
 	loadRunMeta,
-	markTerminalNotificationReceipt,
 	openRunLogStore,
-	readDeliverableTerminalNotificationRequest,
-	removeTerminalNotificationReceipt,
-	recoverStaleRunTerminalNotification,
+	recoverStaleRunStatus,
 	saveRunMeta,
 	withRunLogStorage,
 	type RunLogStorage,
@@ -486,6 +483,7 @@ type PiInteractionState = { key?: string; phase: PiInteractionPhase };
 class PiUserInteractionCoordinator {
 	private state: PiInteractionState = { phase: "pending" };
 	private scanning: Promise<void> | undefined;
+	private rescan = false;
 	/** Live event channels to this session's runners, keyed by run id. */
 	private readonly channels = new Map<string, RunEventClient>();
 	private readonly connecting = new Set<string>();
@@ -594,16 +592,22 @@ class PiUserInteractionCoordinator {
 
 	async scan(): Promise<void> {
 		if (this.scanning !== undefined) {
+			this.rescan = true;
 			return this.scanning;
 		}
-		this.scanning = this.scanOnce()
-			.catch(() => {
-				// A resolution/close can land between arbitration and presentation. The loser
-				// must not crash the host; the next event or settle converges on journal state.
-			})
-			.finally(() => {
-				this.scanning = undefined;
-			});
+		this.scanning = (async () => {
+			do {
+				this.rescan = false;
+				try {
+					await this.scanOnce();
+				} catch {
+					// A resolution/close can land between arbitration and presentation. The loser
+					// must not crash the host; the next event or settle converges on journal state.
+				}
+			} while (this.rescan && !this.stopped);
+		})().finally(() => {
+			this.scanning = undefined;
+		});
 		return this.scanning;
 	}
 
@@ -1454,7 +1458,6 @@ function createHyperchartRunTool(delivery: PiTerminalDelivery) {
 						details,
 					};
 				}
-				await receiptWaitedPiTerminalNotification(result.runId, ctx);
 				const details = safeToolDetails({
 					runId: result.runId,
 					chartId: result.chartId,
@@ -1813,9 +1816,9 @@ async function runCommand(tokens: string[], ctx: HyperchartContext, delivery: Pi
 			);
 			return;
 		}
-		const notification = await receiptWaitedPiTerminalNotification(result.runId, ctx);
+		const notification = boundary.status.terminalNotification;
 		if (notification !== undefined) {
-			ctx.ui.notify(notification.payload.prompt, notification.payload.outcome === "failed" ? "error" : "info");
+			ctx.ui.notify(notification.prompt, notification.outcome === "failed" ? "error" : "info");
 		}
 	}
 }
@@ -2135,78 +2138,99 @@ async function deliverToCurrentPiSession(delivery: PiTerminalDelivery, runId: st
 	return ctx === undefined ? false : deliverPendingPiTerminalNotification(delivery.api, ctx, runId);
 }
 
+const deliveringPiTerminals = new Set<string>();
+
 async function deliverPendingPiTerminalNotification(
 	pi: ExtensionAPI,
 	ctx: HyperchartContext,
 	runId: string,
+	options: { skipGateCheck?: boolean } = {},
 ): Promise<boolean> {
 	const meta = await loadRunMetaIfPresent(runId);
 	const sessionId = ctx.sessionManager.getSessionId();
-	if (meta === undefined || meta.originSessionId !== sessionId || resolve(meta.workDir) !== resolve(ctx.cwd)) {
+	if (
+		meta === undefined ||
+		meta.originSessionId !== sessionId ||
+		canonicalHostPath(meta.workDir) !== canonicalHostPath(ctx.cwd)
+	) {
 		return false;
 	}
 	// A visible or queued owned gate is the current conversational boundary. Leave the
-	// terminal outbox unclaimed so it remains recoverable after the gate is resolved.
-	if ((await activePiUserInteraction(ctx)) !== undefined) {
+	// terminal notification unconfirmed so it remains recoverable after the gate is resolved.
+	if (options.skipGateCheck !== true && (await activePiUserInteraction(ctx)) !== undefined) {
 		return false;
 	}
-	await recoverStaleRunTerminalNotification(runId);
-	const request = await readDeliverableTerminalNotificationRequest(runId);
-	if (request === undefined) {
+	const status = await recoverStaleRunStatus(runId);
+	if (
+		status === undefined ||
+		(status.state !== "complete" && status.state !== "failed") ||
+		status.terminalNotification === undefined
+	) {
 		return false;
 	}
-	if (hasTerminalNotificationReceipt(runId, "pi", sessionId)) {
+	if (hasTerminalPresented(status, "pi", sessionId)) {
 		return false;
 	}
 	// The Pi session log is the host acknowledgement. It must be checked even when
-	// the filesystem confirmation is missing (for example, a crash after sendMessage).
-	if (piSessionContainsTerminalRequest(ctx, request.requestId)) {
-		markTerminalNotificationReceipt(runId, request.requestId, "pi", sessionId);
+	// the status confirmation is missing (for example, a crash after sendMessage).
+	if (piSessionContainsTerminalNotification(ctx, runId, status.attemptId)) {
+		await confirmTerminalNotificationPresented(runId, "pi", sessionId, {
+			...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+		});
 		return false;
 	}
-	if (!claimTerminalNotificationReceipt(runId, request.requestId, "pi", sessionId)) {
+	const deliveryKey = `${sessionId}\0${runId}\0${status.attemptId ?? ""}`;
+	if (deliveringPiTerminals.has(deliveryKey)) {
 		return false;
 	}
-	if ((await readDeliverableTerminalNotificationRequest(runId))?.requestId !== request.requestId) {
-		return false;
-	}
+	deliveringPiTerminals.add(deliveryKey);
 	try {
+		const payload = status.terminalNotification;
 		pi.sendMessage(
 			boundedPiMessage({
 				customType: "hyperchart-terminal",
-				content: `Hyperchart run ${request.payload.runId} (${request.payload.chartId}) reached ${request.payload.outcome}. Open hyperchart view for full results.`,
+				content: `Hyperchart run ${payload.runId} (${payload.chartId}) reached ${payload.outcome}. Open hyperchart view for full results.`,
 				display: true,
 				details: safeToolDetails({
-					requestId: request.requestId,
-					runId: request.payload.runId,
-					chartId: request.payload.chartId,
-					outcome: request.payload.outcome,
+					runId: payload.runId,
+					chartId: payload.chartId,
+					outcome: payload.outcome,
+					...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
 				}),
 			}),
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
-	} catch (error) {
-		removeTerminalNotificationReceipt(runId, request.requestId, "pi", sessionId);
-		throw error;
+		// Never confirm before Pi accepts/persists the custom message: a crash before
+		// send remains recoverable, while a crash here is deduplicated by the session log.
+		await confirmTerminalNotificationPresented(runId, "pi", sessionId, {
+			...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+		});
+		return true;
+	} finally {
+		deliveringPiTerminals.delete(deliveryKey);
 	}
-	// Never confirm before Pi accepts/persists the custom message: a crash before
-	// send remains recoverable, while a crash here is deduplicated by the session log.
-	markTerminalNotificationReceipt(runId, request.requestId, "pi", sessionId);
-	return true;
 }
 
-function piSessionContainsTerminalRequest(ctx: HyperchartContext, requestId: string): boolean {
-	return ctx.sessionManager
-		.getEntries()
-		.some(
-			(entry) =>
-				entry.type === "custom_message" &&
-				entry.customType === "hyperchart-terminal" &&
-				typeof entry.details === "object" &&
-				entry.details !== null &&
-				"requestId" in entry.details &&
-				(entry.details as { requestId?: unknown }).requestId === requestId,
-		);
+function piSessionContainsTerminalNotification(
+	ctx: HyperchartContext,
+	runId: string,
+	attemptId: string | undefined,
+): boolean {
+	return ctx.sessionManager.getEntries().some((entry) => {
+		if (
+			entry.type !== "custom_message" ||
+			entry.customType !== "hyperchart-terminal" ||
+			typeof entry.details !== "object" ||
+			entry.details === null
+		) {
+			return false;
+		}
+		const details = entry.details as { runId?: unknown; attemptId?: unknown };
+		if (details.runId !== runId) {
+			return false;
+		}
+		return attemptId === undefined ? details.attemptId === undefined : details.attemptId === attemptId;
+	});
 }
 
 type PiRunBoundary =
@@ -2257,30 +2281,14 @@ function waitForPiRunBoundary(
 	});
 }
 
-async function receiptWaitedPiTerminalNotification(runId: string, ctx: HyperchartContext) {
-	const meta = await loadRunMetaIfPresent(runId);
-	const sessionId = ctx.sessionManager.getSessionId();
-	if (meta === undefined || meta.originSessionId !== sessionId || resolve(meta.workDir) !== resolve(ctx.cwd)) {
-		return undefined;
-	}
-	if ((await activePiUserInteraction(ctx)) !== undefined) {
-		return undefined;
-	}
-	const request = await readDeliverableTerminalNotificationRequest(runId);
-	if (request === undefined || !claimTerminalNotificationReceipt(runId, request.requestId, "pi", sessionId)) {
-		return undefined;
-	}
-	return request;
-}
-
 async function recoverPiTerminalNotifications(pi: ExtensionAPI, ctx: HyperchartContext): Promise<void> {
-	const root = currentRunLogStorage()?.rootDir;
-	if (root === undefined || !existsSync(root)) {
+	const storage = currentRunLogStorage();
+	if (storage === undefined || (storage.kind === "jsonl" && !existsSync(storage.rootDir))) {
 		return;
 	}
 	for (const runId of await listRunIds()) {
 		try {
-			await deliverPendingPiTerminalNotification(pi, ctx, runId);
+			await deliverPendingPiTerminalNotification(pi, ctx, runId, { skipGateCheck: true });
 		} catch {
 			// One concurrently-created, malformed, or temporarily unavailable run must not
 			// prevent recovery of other runs owned by this session.
@@ -2357,8 +2365,7 @@ async function watchRun(runId: string): Promise<HyperchartRunStatus> {
 					return status;
 				}
 				if (!isRunLive(status) && Date.now() - status.updatedAt > 20_000) {
-					await recoverStaleRunTerminalNotification(runId);
-					const recovered = await store.readRunStatus();
+					const recovered = await recoverStaleRunStatus(runId);
 					if (recovered !== undefined && isTerminalRunState(recovered.state)) {
 						wait.cancel();
 						return recovered;

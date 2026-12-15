@@ -42,6 +42,7 @@ const MODEL_ENVELOPE_FIELDS = new Set([
 	"boundary",
 	"branchId",
 	"branchIds",
+	"attemptId",
 	"branchWorkspace",
 	"branches",
 	"cacheRead",

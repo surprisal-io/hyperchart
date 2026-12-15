@@ -70,28 +70,12 @@ export type { RunMeta } from "./generic/run_dir.js";
 export { assertRunId, currentRunStorage, resolveRunPaths, withRunStorage } from "./generic/run_paths.js";
 export type { RunStorage } from "./generic/run_paths.js";
 export {
-	TERMINAL_NOTIFICATION_DIR,
-	TERMINAL_NOTIFICATION_HISTORY_DIR,
-	TERMINAL_NOTIFICATION_REQUEST,
-	archiveTerminalNotificationGeneration,
-	claimTerminalNotificationReceipt,
+	confirmTerminalNotificationPresented,
 	defaultFailedTerminalNotificationPayload,
-	hasTerminalNotificationReceipt,
-	markTerminalNotificationReceipt,
-	persistTerminalNotificationRequest,
-	readDeliverableTerminalNotificationRequest,
-	readTerminalNotificationRequest,
-	recoverStaleRunTerminalNotification,
-	removeTerminalNotificationOutbox,
-	removeTerminalNotificationReceipt,
-	terminalNotificationReceiptPath,
-	terminalNotificationRequestPath,
-} from "./generic/terminal_notifications.js";
-export type {
-	TerminalNotificationPayload,
-	TerminalNotificationReceipt,
-	TerminalNotificationRequest,
-} from "./generic/terminal_notifications.js";
+	hasTerminalPresented,
+	recoverStaleRunStatus,
+} from "./generic/run_status.js";
+export type { TerminalNotificationPayload, TerminalPresentedReceipt } from "./generic/run_status.js";
 export { SchemaRegistry } from "../core/schema_registry.js";
 export type { SchemaRegistryLike } from "../core/schema_registry.js";
 export { checkSchema, checkSchemaAsync } from "./generic/schema.js";
@@ -173,6 +157,7 @@ export type {
 	RunEventServer,
 	RunEventServerHandlers,
 	RunnerToHostMessage,
+	TerminalNotificationEvent,
 	UserGateEvent,
 	UserGateRef,
 } from "./generic/run_events.js";

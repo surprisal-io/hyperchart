@@ -1,11 +1,6 @@
-import {
-	withRunStorage,
-	resolveRunPaths,
-	type RunStorage,
-} from "../packages/hyperchart/src/runtime/generic/run_paths.js";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { agent, artifact, chart, failed, final, t, z } from "../packages/hyperchart/src/index.js";
 import { artifactOf, event, input, result } from "../packages/hyperchart/src/core/dsl.js";
@@ -14,20 +9,21 @@ import { createMachine } from "../packages/hyperchart/src/core/machine.js";
 import { normalizeChartConfig } from "../packages/hyperchart/src/core/normalize.js";
 import { createBranchProjection, projectBranch } from "../packages/hyperchart/src/core/projection.js";
 import type { ChartAst, StateActionAst } from "../packages/hyperchart/src/core/types.js";
-import { patchRunStatus, readRunStatus } from "../packages/hyperchart/src/runtime/generic/run_status.js";
 import {
-	archiveTerminalNotificationGeneration,
-	claimTerminalNotificationReceipt,
-	hasTerminalNotificationReceipt,
-	markTerminalNotificationReceipt,
-	persistTerminalNotificationRequest,
-	readDeliverableTerminalNotificationRequest,
-	readTerminalNotificationRequest,
-	recoverStaleRunTerminalNotification,
-	removeTerminalNotificationOutbox,
-	terminalNotificationReceiptPath,
-	terminalNotificationRequestPath,
-} from "../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
+	withRunStorage,
+	resolveRunPaths,
+	type RunStorage,
+} from "../packages/hyperchart/src/runtime/generic/run_paths.js";
+import {
+	confirmTerminalNotificationPresented,
+	hasTerminalPresented,
+	normalizeRunStatus,
+	patchRunStatus,
+	readRunStatus,
+	recoverStaleRunStatus,
+	type TerminalNotificationPayload,
+} from "../packages/hyperchart/src/runtime/generic/run_status.js";
+import { parseRunnerMessage } from "../packages/hyperchart/src/runtime/generic/run_events.js";
 import { renderTerminalNotificationPayload } from "../packages/hyperchart/src/execution/terminal_notification.js";
 
 const roots: string[] = [];
@@ -59,7 +55,7 @@ function action(ast: ChartAst, state: string): StateActionAst {
 	return node.action;
 }
 
-describe("terminal notification outbox", () => {
+describe("terminal notifications", () => {
 	it("renders scoped prompts and authoritative artifact paths", async () => {
 		const root = tempRoot();
 		const workDir = join(root, "project");
@@ -150,327 +146,171 @@ describe("terminal notification outbox", () => {
 		expect(payload.prompt).toContain(join(workDir, "artifacts", "alpha.txt"));
 	});
 
-	it("gates delivery on matching terminal status and keeps receipts idempotent", async () => {
+	it("stores terminalNotification and idempotent attempt-scoped terminalPresented receipts in run status", async () => {
 		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
 		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
-		const ast = normalized(chart({ kind: "chart", id: "done", initial: "done", states: { done: final() } }));
-		const state = createMachine(ast, projectBranch(createBranchProjection(ast), ast, []));
-		const payload = renderTerminalNotificationPayload(state, {
-			runId: "run",
+		mkdirSync(resolveRunPaths(runId, storage).runDir, { recursive: true });
+		const payload: TerminalNotificationPayload = {
+			runId,
 			branchId: "main",
-			workDir: runDir,
+			chartId: "done",
 			outcome: "complete",
-		});
-		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "done", state: "starting", attemptId: "attempt-current" }),
-		);
-		const first = await withRunStorage(storage, () => persistTerminalNotificationRequest(runId, payload));
-		expect(await withRunStorage(storage, () => persistTerminalNotificationRequest(runId, payload))).toEqual(first);
-		await expect(
-			withRunStorage(storage, () => persistTerminalNotificationRequest(runId, { ...payload, prompt: "different" })),
-		).rejects.toThrow(/conflict/);
-
-		await withRunStorage(storage, () => patchRunStatus(runId, { state: "running", heartbeatAt: Date.now() }));
-		expect(await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId))).toBeUndefined();
-		await withRunStorage(storage, () => patchRunStatus(runId, { state: "failed" }));
-		expect(await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId))).toBeUndefined();
-		await withRunStorage(storage, () => patchRunStatus(runId, { state: "complete", branchIds: [] }));
-		expect((await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId)))?.requestId).toBe(
-			first.requestId,
-		);
-
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "pi", "session"))).toBe(false);
-		const receipt = withRunStorage(storage, () =>
-			markTerminalNotificationReceipt(runId, first.requestId, "pi", "session"),
-		);
-		expect(
-			withRunStorage(storage, () => markTerminalNotificationReceipt(runId, first.requestId, "pi", "session")),
-		).toEqual(receipt);
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "pi", "session"))).toBe(true);
-	});
-
-	it("archives a failed attempt before a resumed attempt publishes success", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
-		const failed = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "failed",
-				prompt: "first attempt failed",
-				artifacts: [],
-				error: "stale provenance",
-			}),
-		);
-		withRunStorage(storage, () => markTerminalNotificationReceipt(runId, failed.requestId, "pi", "session"));
-		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "chart", state: "starting" }),
-		);
-
-		const archiveDir = withRunStorage(storage, () => archiveTerminalNotificationGeneration(runId));
-		expect(archiveDir).toBeDefined();
-		expect(withRunStorage(storage, () => readTerminalNotificationRequest(runId))).toBeUndefined();
-		expect(JSON.parse(readFileSync(join(archiveDir!, "request.json"), "utf8"))).toEqual(failed);
-		const receiptRelativePath = relative(
-			join(runDir, "terminal-notification"),
-			withRunStorage(storage, () => terminalNotificationReceiptPath(runId, failed.requestId, "pi", "session")),
-		);
-		expect(existsSync(join(archiveDir!, receiptRelativePath))).toBe(true);
-
-		const complete = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "complete",
-				prompt: "resumed attempt completed",
-				artifacts: [],
-			}),
-		);
-		expect(complete.requestId).not.toBe(failed.requestId);
-		await withRunStorage(storage, () => patchRunStatus(runId, { state: "complete" }));
-		expect((await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId)))?.requestId).toBe(
-			complete.requestId,
-		);
-	});
-
-	it("never claims or confirms a cached request after its generation is replaced", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
-		const oldRequest = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "failed",
-				prompt: "old failure",
-				artifacts: [],
-				error: "old failure",
-			}),
-		);
-		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "chart", state: "starting" }),
-		);
-		withRunStorage(storage, () => archiveTerminalNotificationGeneration(runId));
-		const newRequest = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "complete",
-				prompt: "new success",
-				artifacts: [],
-			}),
-		);
-		await withRunStorage(storage, () => patchRunStatus(runId, { state: "complete" }));
-
-		expect(
-			withRunStorage(storage, () => claimTerminalNotificationReceipt(runId, oldRequest.requestId, "pi", "session")),
-		).toBe(false);
-		expect(() =>
-			withRunStorage(storage, () => markTerminalNotificationReceipt(runId, oldRequest.requestId, "pi", "session")),
-		).toThrow(/no longer active/);
-		expect(
-			withRunStorage(storage, () => claimTerminalNotificationReceipt(runId, newRequest.requestId, "pi", "session")),
-		).toBe(true);
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "pi", "session"))).toBe(false);
-		withRunStorage(storage, () => markTerminalNotificationReceipt(runId, newRequest.requestId, "pi", "session"));
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "pi", "session"))).toBe(true);
-
-		const stalePath = withRunStorage(storage, () =>
-			terminalNotificationReceiptPath(runId, oldRequest.requestId, "pi", "session"),
-		);
-		mkdirSync(dirname(stalePath), { recursive: true });
-		writeFileSync(
-			stalePath,
-			`${JSON.stringify({
-				version: 1,
-				requestId: oldRequest.requestId,
-				host: "pi",
-				sessionId: "session",
-				state: "confirmed",
-				deliveredAt: new Date().toISOString(),
-			})}\n`,
-		);
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "pi", "session"))).toBe(true);
-	});
-
-	it("gives a recreated post-rewind outbox a fresh identity even for an identical payload", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
-		const payload = {
-			runId: "run",
-			branchId: "main",
-			chartId: "chart",
-			outcome: "complete" as const,
-			prompt: "same terminal payload",
+			prompt: "Run completed.",
 			artifacts: [],
 		};
-		const beforeRewind = await withRunStorage(storage, () => persistTerminalNotificationRequest(runId, payload));
-		expect((await withRunStorage(storage, () => persistTerminalNotificationRequest(runId, payload))).requestId).toBe(
-			beforeRewind.requestId,
-		);
-		withRunStorage(storage, () => removeTerminalNotificationOutbox(runId));
-		const afterRewind = await withRunStorage(storage, () => persistTerminalNotificationRequest(runId, payload));
-		expect(afterRewind.requestId).not.toBe(beforeRewind.requestId);
-	});
-
-	it("reclaims an unconfirmed delivery after its lease but never reclaims a confirmation", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
-		const request = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "complete",
-				prompt: "done",
-				artifacts: [],
-			}),
-		);
-		expect(
-			withRunStorage(storage, () =>
-				claimTerminalNotificationReceipt(runId, request.requestId, "claude", "session", { now: 1_000, leaseMs: 100 }),
-			),
-		).toBe(true);
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "claude", "session"))).toBe(false);
-		expect(
-			withRunStorage(storage, () =>
-				claimTerminalNotificationReceipt(runId, request.requestId, "claude", "session", { now: 1_050, leaseMs: 100 }),
-			),
-		).toBe(false);
-		expect(
-			withRunStorage(storage, () =>
-				claimTerminalNotificationReceipt(runId, request.requestId, "claude", "session", { now: 1_101, leaseMs: 100 }),
-			),
-		).toBe(true);
-		withRunStorage(storage, () => markTerminalNotificationReceipt(runId, request.requestId, "claude", "session"));
-		expect(withRunStorage(storage, () => hasTerminalNotificationReceipt(runId, "claude", "session"))).toBe(true);
-		expect(
-			withRunStorage(storage, () =>
-				claimTerminalNotificationReceipt(runId, request.requestId, "claude", "session", { now: 10_000, leaseMs: 100 }),
-			),
-		).toBe(false);
-	});
-
-	it("recovers a stale dead run by writing the failed request before terminal status", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
 		await withRunStorage(storage, () =>
 			patchRunStatus(runId, {
-				branchIds: ["main"],
-				chartId: "chart",
-				state: "running",
-				heartbeatAt: 1,
-				error: "worker crashed",
+				chartId: "done",
+				state: "complete",
+				branchIds: [],
+				attemptId: "attempt-1",
+				terminalNotification: payload,
 			}),
 		);
 
-		const request = await withRunStorage(storage, () => recoverStaleRunTerminalNotification(runId, 20_000));
-		expect(request?.payload).toMatchObject({ outcome: "failed", error: "worker crashed" });
-		expect(
-			readFileSync(
-				withRunStorage(storage, () => terminalNotificationRequestPath(runId)),
-				"utf8",
-			),
-		).toContain("worker crashed");
-		expect(await withRunStorage(storage, () => readRunStatus(runId))).toMatchObject({
-			state: "failed",
-			error: "worker crashed",
-			exitCode: 1,
-		});
-		expect((await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId)))?.requestId).toBe(
-			request?.requestId,
-		);
-	});
+		const initial = await withRunStorage(storage, () => readRunStatus(runId));
+		expect(initial?.terminalNotification).toEqual(payload);
+		expect(hasTerminalPresented(initial, "pi", "session-a")).toBe(false);
 
-	it("preserves a same-attempt outbox written before a hard crash and terminalizes status to its outcome", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
+		// A stale attemptId confirmation is ignored.
 		await withRunStorage(storage, () =>
 			patchRunStatus(runId, {
-				branchIds: ["main"],
-				chartId: "chart",
-				state: "running",
-				pid: 999_999_999,
-				heartbeatAt: 1,
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 50, attemptId: "attempt-old" },
 			}),
 		);
-		const request = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "complete",
-				prompt: "completed before status write",
-				artifacts: [],
-			}),
+		expect(hasTerminalPresented(await withRunStorage(storage, () => readRunStatus(runId)), "pi", "session-a")).toBe(
+			false,
 		);
 
-		expect((await withRunStorage(storage, () => recoverStaleRunTerminalNotification(runId, 20_000)))?.requestId).toBe(
-			request.requestId,
-		);
-		expect(await withRunStorage(storage, () => readRunStatus(runId))).toMatchObject({ state: "complete", exitCode: 0 });
-		expect((await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId)))?.requestId).toBe(
-			request.requestId,
-		);
-	});
-
-	it("fails a dead resumed attempt instead of inheriting its predecessor before archival", async () => {
-		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
-		const runId = "run";
-		const runDir = resolveRunPaths(runId, storage).runDir;
-		mkdirSync(runDir);
 		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { branchIds: ["main"], chartId: "chart", state: "complete", attemptId: "attempt-old" }),
-		);
-		const previous = await withRunStorage(storage, () =>
-			persistTerminalNotificationRequest(runId, {
-				runId: "run",
-				branchId: "main",
-				chartId: "chart",
-				outcome: "complete",
-				prompt: "previous success",
-				artifacts: [],
+			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 100, attemptId: "attempt-1" },
 			}),
 		);
 		await withRunStorage(storage, () =>
 			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 200, attemptId: "attempt-1" },
+			}),
+		);
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "claude", sessionId: "session-a", at: 300, attemptId: "attempt-1" },
+			}),
+		);
+
+		const after = await withRunStorage(storage, () => readRunStatus(runId));
+		expect(after?.terminalPresented).toEqual([
+			{ host: "pi", sessionId: "session-a", at: 100 },
+			{ host: "claude", sessionId: "session-a", at: 300 },
+		]);
+		expect(hasTerminalPresented(after, "pi", "session-a")).toBe(true);
+		expect(hasTerminalPresented(after, "claude", "session-a")).toBe(true);
+		expect(hasTerminalPresented(after, "pi", "session-b")).toBe(false);
+	});
+
+	it("automatically clears terminalNotification and terminalPresented on non-terminal states and ignores non-terminal confirmations", async () => {
+		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
+		const runId = "run";
+		mkdirSync(resolveRunPaths(runId, storage).runDir, { recursive: true });
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				chartId: "chart",
+				state: "failed",
+				branchIds: [],
+				error: "first failure",
+				terminalNotification: {
+					runId,
+					branchId: "main",
+					chartId: "chart",
+					outcome: "failed",
+					prompt: "first attempt failed",
+					artifacts: [],
+					error: "first failure",
+				},
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 100 },
+			}),
+		);
+
+		// Transitioning to starting (or stopped) clears both fields automatically without manual undefineds.
+		const resumed = await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				chartId: "chart",
 				state: "starting",
-				attemptId: "attempt-new",
-				pid: 999_999_999,
+				branchIds: ["main"],
+				attemptId: "attempt-2",
+				error: undefined,
+				exitCode: undefined,
+			}),
+		);
+		expect(resumed.state).toBe("starting");
+		expect(resumed.terminalNotification).toBeUndefined();
+		expect(resumed.terminalPresented).toBeUndefined();
+
+		// Confirmations in a non-terminal state are ignored.
+		const confirmedWhileStarting = await withRunStorage(storage, () =>
+			patchRunStatus(runId, { confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 200 } }),
+		);
+		expect(confirmedWhileStarting.terminalPresented).toBeUndefined();
+	});
+
+	it("does not fabricate a status file when confirming a missing run", async () => {
+		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
+		const runId = "missing-run";
+		const result = await withRunStorage(storage, () => confirmTerminalNotificationPresented(runId, "pi", "session-a"));
+		expect(result).toBeUndefined();
+		expect(existsSync(resolveRunPaths(runId, storage).runDir)).toBe(false);
+	});
+
+	it("ignores malformed terminalPresented entries when normalizing status", () => {
+		const normalizedStatus = normalizeRunStatus(
+			{
+				version: 2,
+				runId: "run",
+				chartId: "chart",
+				state: "complete",
+				branchIds: [],
+				startedAt: 1,
+				updatedAt: 2,
+				terminalPresented: [{ host: "pi", sessionId: 123, at: "bad" }],
+			},
+			"run",
+		);
+		expect(normalizedStatus?.state).toBe("complete");
+		expect(normalizedStatus?.terminalPresented).toBeUndefined();
+	});
+
+	it("recovers a stale dead run into failed status with a terminal notification", async () => {
+		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
+		const runId = "stale-run";
+		mkdirSync(resolveRunPaths(runId, storage).runDir, { recursive: true });
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				chartId: "chart",
+				state: "running",
+				branchIds: ["main"],
+				pid: 999_999,
 				heartbeatAt: 1,
-				error: "resumed runner died before archival",
 			}),
 		);
 
-		const recovered = await withRunStorage(storage, () => recoverStaleRunTerminalNotification(runId, 20_000));
-		expect(recovered?.requestId).not.toBe(previous.requestId);
-		expect(recovered?.attemptId).toBe("attempt-new");
-		expect(recovered?.payload).toMatchObject({ outcome: "failed", error: "resumed runner died before archival" });
-		expect(await withRunStorage(storage, () => readRunStatus(runId))).toMatchObject({
-			state: "failed",
-			attemptId: "attempt-new",
-			exitCode: 1,
+		const recovered = await withRunStorage(storage, () => recoverStaleRunStatus(runId, 60_000));
+		expect(recovered?.state).toBe("failed");
+		expect(recovered?.branchIds).toEqual([]);
+		expect(recovered?.terminalNotification).toMatchObject({
+			runId,
+			branchId: "main",
+			chartId: "chart",
+			outcome: "failed",
 		});
-		expect((await withRunStorage(storage, () => readDeliverableTerminalNotificationRequest(runId)))?.requestId).toBe(
-			recovered?.requestId,
-		);
+		expect(recovered?.terminalPresented).toBeUndefined();
+	});
+
+	it("parses terminal wake-up messages on the run event channel", () => {
+		expect(parseRunnerMessage(JSON.stringify({ kind: "terminal", runId: "run-1" }))).toEqual({
+			kind: "terminal",
+			runId: "run-1",
+		});
+		expect(parseRunnerMessage(JSON.stringify({ kind: "terminal" }))).toBeUndefined();
 	});
 
 	it("preserves explicit failed outcomes independently of final names", async () => {

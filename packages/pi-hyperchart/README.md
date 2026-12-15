@@ -37,9 +37,9 @@ Asynchronous runs inject only a compact terminal boundary notice into the exact 
 Terminal notifications and automatic user-gate presentation support JSONL and PostgreSQL storage; user gates are pushed by the runner over its event channel and presentation is confirmed into the journal, so nothing is written under the run directory for them. A waited call returns only the gate coordinate; the extension presents the gate. Background completion errors are contained and logged, with undelivered notifications recoverable on startup or agent settlement.
 Stop waits for the runner process to exit. If it dies before writing its final status, a lingering `stopping` state is reconciled with an explicit cleanup-unconfirmed diagnostic rather than hanging the tool.
 Terminal-notification delivery uses at-least-once semantics.
-Durable terminal request IDs and recoverable claims prevent permanent suppression after crash.
+Per-attempt confirmations in `status.terminalPresented` and Pi's session log prevent permanent suppression or duplicates after a crash.
 The host may redeliver the same terminal notification after a crash between delivery and confirmation.
-Treat each terminal `requestId` idempotently; user gates instead use exact `(runId, branchId, seqId)` coordinates.
+Terminal notices are keyed by `(runId, attemptId)`; user gates use exact `(runId, branchId, seqId)` coordinates.
 
 ## Pi agent tool
 

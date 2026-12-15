@@ -3,7 +3,8 @@ import type { BranchId } from "../../core/durable_events.js";
 
 /**
  * Messages exchanged between a live runner and the host sessions that show its
- * user() gates, plus their validating parsers. Transport-independent.
+ * user() gates and react to terminal status wake-ups, plus their validating
+ * parsers. Transport-independent.
  */
 export type UserGateEvent = Readonly<{
 	kind: "user_gate";
@@ -28,7 +29,13 @@ export type UserGateRef = Readonly<{
 	attempt: number;
 }>;
 
-export type RunnerToHostMessage = UserGateEvent | UserGateRef;
+/** The run reached a terminal status; hosts load the payload from run status. */
+export type TerminalNotificationEvent = Readonly<{
+	kind: "terminal";
+	runId: string;
+}>;
+
+export type RunnerToHostMessage = UserGateEvent | UserGateRef | TerminalNotificationEvent;
 
 export type HostHello = Readonly<{ kind: "hello"; runId: string; host: string; sessionId: string }>;
 export type HostPresented = Readonly<{
@@ -89,64 +96,77 @@ export function parseHostMessage(line: string): HostToRunnerMessage | undefined 
 	if (typeof value.sessionId !== "string") {
 		return undefined;
 	}
-	if (value.kind === "hello") {
-		return { kind: "hello", runId: value.runId, host: value.host, sessionId: value.sessionId };
+	switch (value.kind) {
+		case "hello":
+			return { kind: "hello", runId: value.runId, host: value.host, sessionId: value.sessionId };
+		case "presented":
+			if (typeof value.branchId === "string" && isPositiveInteger(value.gateSeqId)) {
+				return {
+					kind: "presented",
+					runId: value.runId,
+					branchId: value.branchId,
+					gateSeqId: value.gateSeqId,
+					host: value.host,
+					sessionId: value.sessionId,
+				};
+			}
+			return undefined;
+		default:
+			return undefined;
 	}
-	if (value.kind === "presented" && typeof value.branchId === "string" && isPositiveInteger(value.gateSeqId)) {
-		return {
-			kind: "presented",
-			runId: value.runId,
-			branchId: value.branchId,
-			gateSeqId: value.gateSeqId,
-			host: value.host,
-			sessionId: value.sessionId,
-		};
-	}
-	return undefined;
 }
 
 export function parseRunnerMessage(line: string): RunnerToHostMessage | undefined {
 	const value = parseJson(line);
-	if (
-		value === undefined ||
-		typeof value.runId !== "string" ||
-		typeof value.branchId !== "string" ||
-		!isPositiveInteger(value.gateSeqId) ||
-		!isPositiveInteger(value.attempt)
-	) {
+	if (value === undefined || typeof value.runId !== "string") {
 		return undefined;
 	}
-	if (value.kind === "user_gate_ref") {
-		return {
-			kind: "user_gate_ref",
-			runId: value.runId,
-			branchId: value.branchId,
-			gateSeqId: value.gateSeqId,
-			attempt: value.attempt,
-		};
+	switch (value.kind) {
+		case "terminal":
+			return { kind: "terminal", runId: value.runId };
+		case "user_gate_ref":
+			if (
+				typeof value.branchId === "string" &&
+				isPositiveInteger(value.gateSeqId) &&
+				isPositiveInteger(value.attempt)
+			) {
+				return {
+					kind: "user_gate_ref",
+					runId: value.runId,
+					branchId: value.branchId,
+					gateSeqId: value.gateSeqId,
+					attempt: value.attempt,
+				};
+			}
+			return undefined;
+		case "user_gate":
+			if (
+				typeof value.branchId === "string" &&
+				isPositiveInteger(value.gateSeqId) &&
+				isPositiveInteger(value.attempt) &&
+				typeof value.prompt === "string" &&
+				Array.isArray(value.options) &&
+				Array.isArray(value.events) &&
+				typeof value.actionUid === "object" &&
+				value.actionUid !== null
+			) {
+				return {
+					kind: "user_gate",
+					runId: value.runId,
+					branchId: value.branchId,
+					gateSeqId: value.gateSeqId,
+					actionUid: value.actionUid as ActionUID,
+					prompt: value.prompt,
+					options: value.options as string[],
+					events: value.events as string[],
+					...(value.reply === undefined ? {} : { reply: value.reply as SchemaAst }),
+					attempt: value.attempt,
+				};
+			}
+			return undefined;
+		default:
+			return undefined;
 	}
-	if (
-		value.kind === "user_gate" &&
-		typeof value.prompt === "string" &&
-		Array.isArray(value.options) &&
-		Array.isArray(value.events) &&
-		typeof value.actionUid === "object" &&
-		value.actionUid !== null
-	) {
-		return {
-			kind: "user_gate",
-			runId: value.runId,
-			branchId: value.branchId,
-			gateSeqId: value.gateSeqId,
-			actionUid: value.actionUid as ActionUID,
-			prompt: value.prompt,
-			options: value.options as string[],
-			events: value.events as string[],
-			...(value.reply === undefined ? {} : { reply: value.reply as SchemaAst }),
-			attempt: value.attempt,
-		};
-	}
-	return undefined;
 }
 
 function isPositiveInteger(value: unknown): value is number {

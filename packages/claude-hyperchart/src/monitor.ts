@@ -1,22 +1,19 @@
 import {
-	listRunIds,
-	currentRunStorage,
-	withRunStorage,
+	confirmTerminalNotificationPresented,
 	connectRunEvents,
+	currentRunStorage,
+	hasTerminalPresented,
+	listRunIds,
+	loadRunMeta,
+	recoverStaleRunStatus,
+	withRunStorage,
 	type RunEventClient,
 	type RunStorage,
+	type TerminalNotificationPayload,
 } from "@surprisal/hyperchart/runtime";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
-import {
-	claimTerminalNotificationReceipt,
-	hasTerminalNotificationReceipt,
-	loadRunMeta,
-	markTerminalNotificationReceipt,
-	readDeliverableTerminalNotificationRequest,
-	recoverStaleRunTerminalNotification,
-	type TerminalNotificationRequest,
-} from "@surprisal/hyperchart/runtime";
+import { readRunStatus } from "@surprisal/hyperchart/sessions";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import {
 	acquireActiveUserInteraction,
 	confirmUserInteractionPresented,
@@ -45,7 +42,12 @@ function writeStdoutLine(line: string): Promise<void> {
 /** Backwards-compatible name retained for callers that only scan terminal notifications. */
 export type ClaudeTerminalMonitorOptions = ClaudeMonitorOptions;
 
-export type OwnedClaudeTerminalRequest = { runId: string; request: TerminalNotificationRequest };
+export type OwnedClaudeTerminalRequest = {
+	runId: string;
+	payload: TerminalNotificationPayload;
+	updatedAt: number;
+	attemptId?: string;
+};
 
 export function claudeInteractionOwner(options: ClaudeMonitorOptions & { sessionId: string }): UserInteractionOwner {
 	return { runsRoot: options.runsRoot, host: "claude", sessionId: options.sessionId, workDir: options.cwd };
@@ -69,17 +71,26 @@ export async function pendingOwnedClaudeTerminalRequests(
 			if (canonicalPath(meta.workDir) !== canonicalPath(options.cwd) || meta.originSessionId !== options.sessionId) {
 				continue;
 			}
-			await recoverStaleRunTerminalNotification(runId);
-			const request = await readDeliverableTerminalNotificationRequest(runId);
-			if (request === undefined || hasTerminalNotificationReceipt(runId, "claude", options.sessionId)) {
+			const status = await recoverStaleRunStatus(runId);
+			if (
+				status === undefined ||
+				(status.state !== "complete" && status.state !== "failed") ||
+				status.terminalNotification === undefined ||
+				hasTerminalPresented(status, "claude", options.sessionId)
+			) {
 				continue;
 			}
-			pending.push({ runId, request });
+			pending.push({
+				runId,
+				payload: status.terminalNotification,
+				updatedAt: status.updatedAt,
+				...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+			});
 		} catch {
 			// A concurrently-created or unrelated malformed run must not break monitor routing.
 		}
 	}
-	return pending.sort((left, right) => left.request.createdAt.localeCompare(right.request.createdAt));
+	return pending.sort((left, right) => left.updatedAt - right.updatedAt || left.runId.localeCompare(right.runId));
 }
 
 export async function activeOwnedClaudeUserInteraction(
@@ -161,7 +172,7 @@ export function claudeUserInteractionNotification(interaction: OwnedUserInteract
 	};
 }
 
-/** Emit each prompt as JSON so embedded newlines remain one physical stdout line, then receipt it. */
+/** Emit each terminal notification as JSON so embedded newlines remain one physical stdout line, then confirm it. */
 export async function emitPendingClaudeTerminalNotifications(options: ClaudeMonitorOptions): Promise<number> {
 	if (!hasMonitorStorageScope(options)) {
 		return withRunStorage(options.storage ?? { kind: "jsonl", rootDir: options.runsRoot, layout: "run-id" }, () =>
@@ -174,28 +185,34 @@ export async function emitPendingClaudeTerminalNotifications(options: ClaudeMoni
 	const writeLine = options.writeLine ?? writeStdoutLine;
 	let delivered = 0;
 	for (const pending of await pendingOwnedClaudeTerminalRequests(options)) {
-		if (!claimTerminalNotificationReceipt(pending.runId, pending.request.requestId, "claude", options.sessionId)) {
+		const current = await readRunStatus(pending.runId);
+		if (
+			current === undefined ||
+			(current.state !== "complete" && current.state !== "failed") ||
+			current.terminalNotification === undefined ||
+			hasTerminalPresented(current, "claude", options.sessionId)
+		) {
 			continue;
 		}
-		if ((await readDeliverableTerminalNotificationRequest(pending.runId))?.requestId !== pending.request.requestId) {
-			continue;
-		}
+		const payload = current.terminalNotification;
 		// Confirm only after stdout accepts the line. A crash between write and confirmation
 		// intentionally permits at-least-once redelivery.
 		await writeLine(
 			serializeMonitorEnvelope({
 				customType: "hyperchart-terminal",
-				requestId: pending.request.requestId,
-				content: `Hyperchart run ${pending.request.payload.runId} (${pending.request.payload.chartId}) reached ${pending.request.payload.outcome}. Open hyperchart_view for full results.`,
+				runId: payload.runId,
+				content: `Hyperchart run ${payload.runId} (${payload.chartId}) reached ${payload.outcome}. Open hyperchart_view for full results.`,
 				details: {
-					requestId: pending.request.requestId,
-					runId: pending.request.payload.runId,
-					chartId: pending.request.payload.chartId,
-					outcome: pending.request.payload.outcome,
+					runId: payload.runId,
+					chartId: payload.chartId,
+					outcome: payload.outcome,
+					...(current.attemptId === undefined ? {} : { attemptId: current.attemptId }),
 				},
 			}),
 		);
-		markTerminalNotificationReceipt(pending.runId, pending.request.requestId, "claude", options.sessionId);
+		await confirmTerminalNotificationPresented(pending.runId, "claude", options.sessionId, {
+			...(current.attemptId === undefined ? {} : { attemptId: current.attemptId }),
+		});
 		delivered++;
 	}
 	return delivered;

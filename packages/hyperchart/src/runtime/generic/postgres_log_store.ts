@@ -130,8 +130,13 @@ const RUN_STATUS_DDL = `CREATE TABLE IF NOT EXISTS ${RUN_STATUS_TABLE} (
   heartbeat_at bigint,
   exit_code integer,
   error text,
-  replay_warnings jsonb
+  replay_warnings jsonb,
+  terminal_notification jsonb,
+  terminal_presented jsonb
 )`;
+const RUN_STATUS_TERMINAL_MIGRATION_DDL = `ALTER TABLE ${RUN_STATUS_TABLE}
+  ADD COLUMN IF NOT EXISTS terminal_notification jsonb,
+  ADD COLUMN IF NOT EXISTS terminal_presented jsonb`;
 /** Runner control mailbox: requests and results share one table, keyed by role and id. */
 const CONTROL_DDL = `CREATE TABLE IF NOT EXISTS ${CONTROL_TABLE} (
   run_id text NOT NULL,
@@ -657,6 +662,10 @@ export class PostgresLogStore implements RunLogStore {
 			if (isUndefinedTable(error)) {
 				return undefined;
 			}
+			if (isUndefinedColumn(error)) {
+				await ensureSchema(this.journal.client);
+				return await readRunStatusDirect(this.journal.client, this.journal.runId);
+			}
 			throw error;
 		}
 	}
@@ -677,8 +686,8 @@ export class PostgresLogStore implements RunLogStore {
 					const previous = await readRunStatusDirect(client, runId, { forUpdate: true });
 					const next = applyRunStatusPatch(runId, previous, patch);
 					await client.query(
-						`INSERT INTO ${RUN_STATUS_TABLE} (run_id, chart_id, state, branch_ids, attempt_id, pid, started_at, updated_at, heartbeat_at, exit_code, error, replay_warnings)
-						 VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+						`INSERT INTO ${RUN_STATUS_TABLE} (run_id, chart_id, state, branch_ids, attempt_id, pid, started_at, updated_at, heartbeat_at, exit_code, error, replay_warnings, terminal_notification, terminal_presented)
+						 VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14::jsonb)
 						 ON CONFLICT (run_id) DO UPDATE SET
 						   chart_id = EXCLUDED.chart_id,
 						   state = EXCLUDED.state,
@@ -690,7 +699,9 @@ export class PostgresLogStore implements RunLogStore {
 						   heartbeat_at = EXCLUDED.heartbeat_at,
 						   exit_code = EXCLUDED.exit_code,
 						   error = EXCLUDED.error,
-						   replay_warnings = EXCLUDED.replay_warnings`,
+						   replay_warnings = EXCLUDED.replay_warnings,
+						   terminal_notification = EXCLUDED.terminal_notification,
+						   terminal_presented = EXCLUDED.terminal_presented`,
 						[
 							runId,
 							next.chartId,
@@ -704,6 +715,8 @@ export class PostgresLogStore implements RunLogStore {
 							next.exitCode ?? null,
 							next.error ?? null,
 							next.replayWarnings === undefined ? null : JSON.stringify(next.replayWarnings),
+							next.terminalNotification === undefined ? null : JSON.stringify(next.terminalNotification),
+							next.terminalPresented === undefined ? null : JSON.stringify(next.terminalPresented),
 						],
 					);
 					await client.query("SELECT pg_notify($1, $2)", [RUN_STATUS_CHANNEL, runId]);
@@ -722,7 +735,7 @@ export class PostgresLogStore implements RunLogStore {
 			} catch (error) {
 				// Read-access handles never create the schema up front; a host may publish
 				// "starting" before any writer has touched this database.
-				if (!isUndefinedTable(error)) {
+				if (!isUndefinedTable(error) && !isUndefinedColumn(error)) {
 					throw error;
 				}
 				await ensureSchema(client);
@@ -1592,6 +1605,16 @@ async function ensureSchema(client: PgClientLike): Promise<void> {
 		]) {
 			await client.query(ddl);
 		}
+		// Only take ACCESS EXCLUSIVE on hyperchart_run_status when upgrading an older table.
+		const columns = await client.query(
+			`SELECT column_name FROM information_schema.columns
+			 WHERE table_schema = current_schema() AND table_name = $1
+			   AND column_name IN ('terminal_notification', 'terminal_presented')`,
+			[RUN_STATUS_TABLE],
+		);
+		if (columns.rows.length < 2) {
+			await client.query(RUN_STATUS_TERMINAL_MIGRATION_DDL);
+		}
 		await client.query("COMMIT");
 	} catch (error) {
 		await client.query("ROLLBACK").catch(() => {});
@@ -1919,7 +1942,7 @@ async function readRunStatusDirect(
 	options: { forUpdate?: boolean } = {},
 ): Promise<HyperchartRunStatus | undefined> {
 	const result = await client.query(
-		`SELECT chart_id, state, branch_ids, attempt_id, pid, started_at, updated_at, heartbeat_at, exit_code, error, replay_warnings
+		`SELECT chart_id, state, branch_ids, attempt_id, pid, started_at, updated_at, heartbeat_at, exit_code, error, replay_warnings, terminal_notification, terminal_presented
 		 FROM ${RUN_STATUS_TABLE} WHERE run_id = $1${options.forUpdate === true ? " FOR UPDATE" : ""}`,
 		[runId],
 	);
@@ -1944,6 +1967,8 @@ async function readRunStatusDirect(
 			exitCode: optionalNumber(row.exit_code),
 			error: optionalString(row.error),
 			replayWarnings: row.replay_warnings ?? undefined,
+			terminalNotification: row.terminal_notification ?? undefined,
+			terminalPresented: row.terminal_presented ?? undefined,
 		},
 		runId,
 	);
@@ -1991,4 +2016,7 @@ function pgErrorConstraint(error: unknown): string | undefined {
 }
 function isUndefinedTable(error: unknown): boolean {
 	return pgErrorCode(error) === "42P01";
+}
+function isUndefinedColumn(error: unknown): boolean {
+	return pgErrorCode(error) === "42703";
 }

@@ -102,7 +102,13 @@ describe("user gate delivery", () => {
 		const peer = { send: (message: RunnerToHostMessage) => sent.push({ message, peer: true }) };
 		resendUserGates(state, transport, peer);
 		const hello = sent.slice(before);
-		expect(hello.map((entry) => [entry.message.gateSeqId, entry.message.attempt, entry.peer])).toEqual([
+		expect(
+			hello.map((entry) => [
+				entry.message.kind === "user_gate" ? entry.message.gateSeqId : undefined,
+				entry.message.attempt,
+				entry.peer,
+			]),
+		).toEqual([
 			[5, 1, true],
 			[9, 1, true],
 		]);

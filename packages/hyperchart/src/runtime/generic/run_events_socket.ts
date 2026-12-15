@@ -38,9 +38,15 @@ export function serveSocket(
 	// A stale socket file from a crashed runner would block listen(); the run has one live runner.
 	rmSync(path, { force: true });
 	const peers = new Set<Socket>();
+	const pendingWrites = new Set<Promise<void>>();
+	const enqueueWrite = (socket: Socket, message: unknown) => {
+		const write = writeLineTracked(socket, message);
+		pendingWrites.add(write);
+		void write.finally(() => pendingWrites.delete(write));
+	};
 	const server: Server = createServer((socket) => {
 		peers.add(socket);
-		const peer: RunEventPeer = { send: (message) => writeLine(socket, message) };
+		const peer: RunEventPeer = { send: (message) => enqueueWrite(socket, message) };
 		readLines(socket, (line) => {
 			const message = parseHostMessage(line);
 			if (message !== undefined && message.runId === runId) {
@@ -60,11 +66,17 @@ export function serveSocket(
 		ready,
 		broadcast(message) {
 			for (const socket of peers) {
-				writeLine(socket, message);
+				enqueueWrite(socket, message);
 			}
 		},
-		close: () =>
-			new Promise<void>((resolve) => {
+		close: async () => {
+			if (pendingWrites.size > 0) {
+				await Promise.race([
+					Promise.allSettled([...pendingWrites]),
+					new Promise<void>((resolve) => setTimeout(resolve, 100).unref()),
+				]);
+			}
+			await new Promise<void>((resolve) => {
 				for (const socket of peers) {
 					socket.destroy();
 				}
@@ -73,7 +85,8 @@ export function serveSocket(
 					rmSync(path, { force: true });
 					resolve();
 				});
-			}),
+			});
+		},
 	};
 }
 
@@ -104,7 +117,11 @@ export async function connectSocket(
 	socket.on("error", (error) => onWarn(`Hyperchart run events connection error: ${error.message}`));
 	return {
 		send: (message) => writeLine(socket, message),
-		close: () => socket.destroy(),
+		close: () => {
+			if (!socket.destroyed) {
+				socket.end();
+			}
+		},
 	};
 }
 
@@ -112,6 +129,15 @@ function writeLine(socket: Socket, message: unknown): void {
 	if (!socket.destroyed) {
 		socket.write(`${JSON.stringify(message)}\n`);
 	}
+}
+
+function writeLineTracked(socket: Socket, message: unknown): Promise<void> {
+	if (socket.destroyed) {
+		return Promise.resolve();
+	}
+	return new Promise<void>((resolve) => {
+		socket.write(`${JSON.stringify(message)}\n`, () => resolve());
+	});
 }
 
 function readLines(socket: Socket, onLine: (line: string) => void): void {

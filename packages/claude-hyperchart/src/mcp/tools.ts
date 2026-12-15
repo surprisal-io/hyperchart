@@ -14,13 +14,11 @@ import { z } from "zod";
 import { inspectChartAst, parseChartModuleSync } from "@surprisal/hyperchart";
 import {
 	assertChartPreflight,
-	claimTerminalNotificationReceipt,
 	createRun,
 	initializeRun,
 	listHyperchartFiles,
 	loadHostSettings,
 	loadRunMeta,
-	readDeliverableTerminalNotificationRequest,
 	saveRunMeta,
 	type RunMeta,
 } from "@surprisal/hyperchart/runtime";
@@ -286,7 +284,7 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 						if (boundary.kind === "user") {
 							return waitedUserInteractionResult(boundary.interaction, { runId, chartId: parsed.ast.id });
 						}
-						return waitedRunResult(runId, meta ?? (await loadRunMeta(runId)), deps.sessionId, {
+						return waitedRunResult({
 							runId,
 							chartId: parsed.ast.id,
 							status: compactRunStatus(boundary.status),
@@ -338,7 +336,7 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 					if (boundary.kind === "user") {
 						return waitedUserInteractionResult(boundary.interaction, { runId, chartId: parsed.ast.id });
 					}
-					return waitedRunResult(runId, await loadRunMeta(runId), deps.sessionId, {
+					return waitedRunResult({
 						runId,
 						chartId: parsed.ast.id,
 						status: compactRunStatus(boundary.status),
@@ -741,48 +739,11 @@ function waitedUserInteractionResult(
 	});
 }
 
-async function waitedRunResult(
-	runId: string,
-	meta: RunMeta,
-	sessionId: string | undefined,
-	value: Record<string, unknown>,
-): Promise<ToolResult> {
-	if (sessionId === undefined) {
-		return ok({
-			...value,
-			boundary: "terminal",
-			final: true,
-			limitation:
-				"CLAUDE_CODE_SESSION_ID is unavailable; wait=true cannot claim a per-session receipt and automatic routing is disabled.",
-		});
-	}
-	if (meta.originSessionId !== sessionId) {
-		return ok({
-			...value,
-			boundary: "terminal",
-			final: true,
-			limitation:
-				"This run is not owned by the current Claude session; its terminal notification was not receipted here.",
-		});
-	}
-	const request = await readDeliverableTerminalNotificationRequest(runId);
-	if (request === undefined) {
-		return ok({ ...value, boundary: "terminal", final: true });
-	}
-	if (!claimTerminalNotificationReceipt(runId, request.requestId, "claude", sessionId)) {
-		return ok({
-			...value,
-			boundary: "terminal",
-			final: true,
-			deliveryNotice: "Terminal notification delivery is already confirmed or in progress for this Claude session.",
-		});
-	}
+function waitedRunResult(value: Record<string, unknown>): ToolResult {
 	return ok({
 		...value,
 		boundary: "terminal",
 		final: true,
-		outcome: request.payload.outcome,
-		deliveryNotice: "Run reached a terminal boundary. Open hyperchart_view for full results.",
 	});
 }
 

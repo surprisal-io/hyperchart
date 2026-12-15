@@ -2,8 +2,10 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { renderJoin, renderRead, renderTemplate, type MachineState } from "../core/machine.js";
 import { nodeAt } from "../core/paths.js";
 import type { ArtifactPin, BranchId } from "../core/durable_events.js";
-import type { TerminalNotificationPayload } from "../runtime/generic/terminal_notifications.js";
+import type { TerminalNotificationPayload } from "../runtime/generic/run_status_model.js";
 import type { RunTerminalState } from "./run_outcome.js";
+
+export type { TerminalNotificationPayload };
 
 export function renderTerminalNotificationPayload(
 	state: MachineState,
