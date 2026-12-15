@@ -12,7 +12,13 @@ import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
 import type { ChartAst, ChartEvent } from "../core/types.js";
-import type { BranchHead, BranchId, BranchMetadata, DurableLogRecord } from "../core/durable_events.js";
+import type {
+	BranchHead,
+	BranchId,
+	BranchMetadata,
+	DurableLogRecord,
+	DurableRecordDraft,
+} from "../core/durable_events.js";
 import type { SchemaRegistry } from "../core/schema_registry.js";
 import { ChartRuntime } from "../runtime/generic/chart_runtime.js";
 import { ArtifactStore } from "../runtime/generic/artifact_store.js";
@@ -719,17 +725,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		fixedSnapshot?: Readonly<{ branchId: BranchId; headSeqId: number | null }>,
 	): Promise<PreparedUserResponse> {
 		const snapshot = fixedSnapshot ?? (await store.captureSnapshot(branchId));
-		const liveSemantic = this.live.get(branchId)?.semantic;
-		const semantic =
-			liveSemantic !== undefined && liveSemantic.headSeqId() === snapshot.headSeqId
-				? liveSemantic
-				: await BranchExecution.restore({
-						ast: this.ast,
-						branchId,
-						store,
-						saveCheckpoint: "never",
-						snapshot,
-					});
+		const semantic = await this.semanticAt(store, branchId, snapshot);
 		const existing = await store.findUserInteractionResponse({ headSeqId: snapshot.headSeqId, gateSeqId });
 		if (existing !== undefined) {
 			if (!isDeepStrictEqual(existing.event, event)) {
@@ -756,23 +752,74 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		event: ChartEvent,
 		source: string,
 	): Promise<UserInteractionResponseCommit> {
-		for (let attempt = 0; attempt < 3; attempt++) {
-			const prepared = await this.prepareUserInteractionCommit(store, branchId, gateSeqId, event);
+		let existing: UserInteractionResponseCommit["record"] | undefined;
+		const records = await this.commitAtBranchHead(store, branchId, `${source}:${gateSeqId}`, async (headSeqId) => {
+			const prepared = await this.prepareUserInteractionCommit(store, branchId, gateSeqId, event, {
+				branchId,
+				headSeqId,
+			});
 			if (prepared.existing !== undefined) {
-				return { record: prepared.existing, idempotent: true };
+				existing = prepared.existing;
+				return undefined;
+			}
+			return { semantic: prepared.semantic, drafts: prepared.input.drafts };
+		});
+		if (records === undefined) {
+			if (existing === undefined) {
+				throw new Error("User response prepared nothing to commit");
+			}
+			return { record: existing, idempotent: true };
+		}
+		return { record: records[0] as UserInteractionResponseCommit["record"], idempotent: false };
+	}
+
+	/** The live branch projection when it sits at the captured head, otherwise a restore at that head. */
+	private async semanticAt(
+		store: RunLogStore,
+		branchId: BranchId,
+		snapshot: Readonly<{ branchId: BranchId; headSeqId: number | null }>,
+	): Promise<BranchExecution> {
+		const live = this.live.get(branchId)?.semantic;
+		if (live !== undefined && live.headSeqId() === snapshot.headSeqId) {
+			return live;
+		}
+		return BranchExecution.restore({ ast: this.ast, branchId, store, saveCheckpoint: "never", snapshot });
+	}
+
+	/**
+	 * Append facts at the branch head and hand them to the live runtime, retrying when
+	 * the head moved underneath. `prepare` decides against the projection at the captured
+	 * head; returning undefined means there is nothing to write.
+	 */
+	private async commitAtBranchHead(
+		store: RunLogStore,
+		branchId: BranchId,
+		source: string,
+		prepare: (
+			headSeqId: number | null,
+		) => Promise<Readonly<{ semantic: BranchExecution; drafts: readonly DurableRecordDraft[] }> | undefined>,
+	): Promise<readonly DurableLogRecord[] | undefined> {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const snapshot = await store.captureSnapshot(branchId);
+			const prepared = await prepare(snapshot.headSeqId);
+			if (prepared === undefined) {
+				return undefined;
 			}
 			try {
-				const records = await store.appendDraftsAtHead(prepared.input, prepared.semantic.prepareStampedCommit);
-				const committed = { record: records[0] as UserInteractionResponseCommit["record"], idempotent: false };
-				this.acknowledgeUserInteraction(branchId, gateSeqId, committed, source, records);
-				return committed;
+				const records = await store.appendDraftsAtHead(
+					{ expectedHeadSeqId: snapshot.headSeqId, drafts: prepared.drafts },
+					prepared.semantic.prepareStampedCommit,
+				);
+				this.observeCommitted(branchId, records);
+				this.live.get(branchId)?.runtime?.acknowledgeCommittedRecords(records, `${source}:${records[0]?.seqId}`);
+				return records;
 			} catch (error) {
 				if (!isHeadMovedError(error) || attempt === 2) {
 					throw error;
 				}
 			}
 		}
-		throw new Error("Unreachable user response retry state");
+		throw new Error("Unreachable branch-head commit retry state");
 	}
 
 	private acknowledgeUserInteraction(
@@ -1668,9 +1715,8 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	 * delivery stops and survives restarts. Idempotent per host session; a gate that is
 	 * no longer open just drops its pending delivery.
 	 */
-	private async markPresented(message: HostPresented): Promise<void> {
+	private async markPresented({ branchId, gateSeqId, host, sessionId }: HostPresented): Promise<void> {
 		const operation = "confirm user gate presentation";
-		const { branchId, gateSeqId } = message;
 		if (this.phase !== "accepting" || this.sealedBranches.has(branchId)) {
 			return;
 		}
@@ -1679,59 +1725,23 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			settleUserGate(this.gateDelivery, branchId, gateSeqId);
 			return;
 		}
-		await this.trackBranchOperation([branchId], operation, async () => {
+		const records = await this.trackBranchOperation([branchId], operation, async () => {
 			await this.awaitLiveBranchReadiness(branchId, operation);
-			await this.mutateJournal([branchId], operation, async () => {
-				for (let attempt = 0; attempt < 3; attempt++) {
-					const store = entry.store;
-					const snapshot = await store.captureSnapshot(branchId);
-					const semantic =
-						entry.semantic !== undefined && entry.semantic.headSeqId() === snapshot.headSeqId
-							? entry.semantic
-							: await BranchExecution.restore({
-									ast: this.ast,
-									branchId,
-									store,
-									saveCheckpoint: "never",
-									snapshot,
-								});
-					const gate = semantic.openUserInteractionEntries().find((open) => open.opened.seqId === gateSeqId);
-					if (gate === undefined || gate.opened.type !== "user_interaction") {
-						settleUserGate(this.gateDelivery, branchId, gateSeqId);
-						return;
-					}
-					if (gate.presented?.some((p) => p.host === message.host && p.sessionId === message.sessionId)) {
-						settleUserGate(this.gateDelivery, branchId, gateSeqId);
-						return;
-					}
-					try {
-						const records = await store.appendDraftsAtHead(
-							{
-								expectedHeadSeqId: snapshot.headSeqId,
-								drafts: [
-									{
-										type: "user_interaction",
-										kind: "presented",
-										gateSeqId,
-										actionUid: gate.opened.actionUid,
-										host: message.host,
-										sessionId: message.sessionId,
-									},
-								],
-							},
-							semantic.prepareStampedCommit,
-						);
-						entry.runtime?.acknowledgeCommittedRecords(records, `presented:${gateSeqId}:${records[0]?.seqId}`);
-						this.observeCommitted(branchId, records);
-						return;
-					} catch (error) {
-						if (!isHeadMovedError(error) || attempt === 2) {
-							throw error;
-						}
-					}
-				}
-			});
+			return this.mutateJournal([branchId], operation, () =>
+				this.commitAtBranchHead(entry.store, branchId, `presented:${gateSeqId}`, async (headSeqId) =>
+					presentedDrafts(
+						await this.semanticAt(entry.store, branchId, { branchId, headSeqId }),
+						gateSeqId,
+						host,
+						sessionId,
+					),
+				),
+			);
 		});
+		if (records === undefined) {
+			// Already confirmed by this session, or no longer open: nothing left to deliver.
+			settleUserGate(this.gateDelivery, branchId, gateSeqId);
+		}
 	}
 
 	private publishLiveStatus(): void {
@@ -2167,6 +2177,28 @@ function runtimeFailure(error: unknown, message = errorMessage(error)): BranchFa
 		kind: "runtime",
 		...(code === undefined ? {} : { code }),
 		message,
+	};
+}
+
+/** The presented fact for an open user gate this host session has not confirmed yet; undefined otherwise. */
+function presentedDrafts(
+	semantic: BranchExecution,
+	gateSeqId: number,
+	host: string,
+	sessionId: string,
+): Readonly<{ semantic: BranchExecution; drafts: readonly DurableRecordDraft[] }> | undefined {
+	const gate = semantic.openUserInteractionEntries().find((open) => open.opened.seqId === gateSeqId);
+	if (gate === undefined || gate.opened.type !== "user_interaction") {
+		return undefined;
+	}
+	if (gate.presented?.some((entry) => entry.host === host && entry.sessionId === sessionId)) {
+		return undefined;
+	}
+	return {
+		semantic,
+		drafts: [
+			{ type: "user_interaction", kind: "presented", gateSeqId, actionUid: gate.opened.actionUid, host, sessionId },
+		],
 	};
 }
 
