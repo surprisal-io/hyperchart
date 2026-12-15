@@ -764,11 +764,16 @@ export interface LogStore extends RunHistoryStore {
 	appendDraftsAtHead(input: AppendAtHeadInput, prepare?: PrepareStampedCommit): Promise<readonly DurableLogRecord[]>;
 }
 
+export type WriteRunMetaOptions = Readonly<{
+	/** Allow updating mutable filesystem locations (`chartPath`, `workDir`) when immutable run identity matches. */
+	allowRelocate?: boolean;
+}>;
+
 /** Full run-journal handle: branch entries plus lifecycle, shared across branch handles. */
 export interface RunLogStore extends LogStore, CheckpointRepository {
 	forBranch(branchId: BranchId): RunLogStore;
 	readRunMeta(): Promise<RunMeta | undefined>;
-	writeRunMeta(meta: RunMeta): Promise<void>;
+	writeRunMeta(meta: RunMeta, options?: WriteRunMetaOptions): Promise<void>;
 	/** Operational runner status; never part of durable history. */
 	readRunStatus(): Promise<HyperchartRunStatus | undefined>;
 	/**
@@ -1180,7 +1185,7 @@ export class JsonlLogStore implements RunLogStore {
 		}
 		return JSON.parse(readFileSync(path, "utf8")) as RunMeta;
 	}
-	async writeRunMeta(meta: RunMeta): Promise<void> {
+	async writeRunMeta(meta: RunMeta, _options?: WriteRunMetaOptions): Promise<void> {
 		mkdirSync(dirname(this.journal.filePath), { recursive: true });
 		writeFileSync(join(dirname(this.journal.filePath), "meta.json"), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
 	}
