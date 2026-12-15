@@ -1,5 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { assertRunId, resolveRunPaths, listRunIds, parseRunLogStorage } from "@surprisal/hyperchart/runtime";
+import {
+	assertRunId,
+	resolveRunPaths,
+	listRunIds,
+	parseRunLogStorage,
+	connectRunEvents,
+	type RunEventClient,
+	type RunnerToHostMessage,
+} from "@surprisal/hyperchart/runtime";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -56,12 +64,10 @@ import {
 	type RunLogStore,
 } from "@surprisal/hyperchart/runtime";
 import {
-	USER_INTERACTION_WAIT_LEASE_MS,
 	acquireActiveUserInteraction,
-	claimUserInteractionReceipt,
+	confirmUserInteractionPresented,
 	forkHyperchartRun,
 	listHyperchartBranchPage,
-	markUserInteractionReceipt,
 	rewindHyperchartRun,
 	scanOwnedOpenUserInteractions,
 	validateAndPersistUserInteractionResponse,
@@ -479,34 +485,111 @@ type PiInteractionState = { key?: string; phase: PiInteractionPhase };
 
 class PiUserInteractionCoordinator {
 	private state: PiInteractionState = { phase: "pending" };
-	private timer: NodeJS.Timeout | undefined;
 	private scanning: Promise<void> | undefined;
+	/** Live event channels to this session's runners, keyed by run id. */
+	private readonly channels = new Map<string, RunEventClient>();
+	private readonly connecting = new Set<string>();
+	private readonly gateListeners = new Set<(message: RunnerToHostMessage) => void>();
+	private stopped = false;
 
 	constructor(
 		private readonly pi: ExtensionAPI,
 		private readonly currentContext: () => HyperchartContext | undefined,
 	) {}
 
+	/** Connect to every runner this session owns; the runner re-serves unconfirmed gates on hello. */
 	start(): void {
-		this.stopTimer();
-		const ctx = this.currentContext();
-		if (currentRunLogStorage()?.kind !== "jsonl") {
-			return;
-		}
-		// Real Pi contexts always expose isIdle. Minimal extension-test contexts may not;
-		// those still receive the immediate scan without leaking a process-wide timer.
-		if (ctx === undefined || typeof ctx.isIdle !== "function") {
-			return;
-		}
-		// Journal scans load and project every owned run. A short polling cadence is
-		// responsive without continuously occupying the Pi host while it is idle.
-		this.timer = setInterval(() => void this.scan(), 5_000);
-		this.timer.unref();
+		this.stopped = false;
+		void this.connectOwnedRuns().catch((error: unknown) => {
+			console.warn(`Hyperchart user gate channels: ${error instanceof Error ? error.message : String(error)}`);
+		});
 	}
 
 	stop(): void {
-		this.stopTimer();
+		this.stopped = true;
+		for (const client of this.channels.values()) {
+			client.close();
+		}
+		this.channels.clear();
+		this.connecting.clear();
 		this.state = { phase: "pending" };
+	}
+
+	/** Follow a run this session just started or attached to. A runner's socket appears after it boots. */
+	watch(runId: string): void {
+		void this.connect(runId, 240).catch((error: unknown) => {
+			console.warn(
+				`Hyperchart user gate channel for ${runId}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		});
+	}
+
+	/** Observe gate events for one waiting caller; returns the unsubscribe function. */
+	onGate(listener: (message: RunnerToHostMessage) => void): () => void {
+		this.gateListeners.add(listener);
+		return () => {
+			this.gateListeners.delete(listener);
+		};
+	}
+
+	private async connectOwnedRuns(): Promise<void> {
+		const ctx = this.currentContext();
+		if (ctx === undefined) {
+			return;
+		}
+		const owner = interactionOwner(ctx);
+		for (const runId of await listRunIds()) {
+			const meta = await loadRunMetaIfPresent(runId).catch(() => undefined);
+			if (
+				meta === undefined ||
+				meta.originSessionId !== owner.sessionId ||
+				canonicalHostPath(meta.workDir) !== canonicalHostPath(owner.workDir)
+			) {
+				continue;
+			}
+			await this.connect(runId, 1);
+		}
+	}
+
+	private async connect(runId: string, attempts: number): Promise<void> {
+		if (this.channels.has(runId) || this.connecting.has(runId)) {
+			return;
+		}
+		const ctx = this.currentContext();
+		const storage = currentRunLogStorage();
+		if (ctx === undefined || storage === undefined) {
+			return;
+		}
+		this.connecting.add(runId);
+		try {
+			for (let attempt = 0; attempt < attempts && !this.stopped; attempt++) {
+				const client = await connectRunEvents(runId, storage, {
+					onMessage: (message) => {
+						for (const listener of this.gateListeners) {
+							listener(message);
+						}
+						void this.scan();
+					},
+					onClose: () => {
+						this.channels.delete(runId);
+					},
+					onWarn: (message) => console.warn(message),
+				});
+				if (client !== undefined) {
+					if (this.stopped) {
+						client.close();
+						return;
+					}
+					this.channels.set(runId, client);
+					client.send({ kind: "hello", runId, host: "pi", sessionId: ctx.sessionManager.getSessionId() });
+					return;
+				}
+				// No runner is serving this run yet (JSONL socket absent); a spawned runner boots shortly.
+				await new Promise((resolve) => setTimeout(resolve, 250).unref());
+			}
+		} finally {
+			this.connecting.delete(runId);
+		}
 	}
 
 	async scan(): Promise<void> {
@@ -515,8 +598,8 @@ class PiUserInteractionCoordinator {
 		}
 		this.scanning = this.scanOnce()
 			.catch(() => {
-				// A resolution/close can land between arbitration and a receipt write. The loser
-				// must not crash the host; the next periodic scan converges on the new mailbox state.
+				// A resolution/close can land between arbitration and presentation. The loser
+				// must not crash the host; the next event or settle converges on journal state.
 			})
 			.finally(() => {
 				this.scanning = undefined;
@@ -526,7 +609,7 @@ class PiUserInteractionCoordinator {
 
 	async beforeAgentStart(_userPrompt: string) {
 		const ctx = this.currentContext();
-		if (ctx === undefined || currentRunLogStorage()?.kind !== "jsonl") {
+		if (ctx === undefined) {
 			return undefined;
 		}
 		const active = await acquireActiveUserInteraction(interactionOwner(ctx));
@@ -586,25 +669,16 @@ class PiUserInteractionCoordinator {
 			compactPiUserInteraction(active);
 		} catch (error) {
 			this.pi.sendMessage(undeliverablePiGateMessage(active, error), { deliverAs: "followUp" });
-			markUserInteractionReceipt(
-				active.runId,
-				active.request.branchId,
-				active.request.seqId,
-				"pi",
-				ctx.sessionManager.getSessionId(),
-			);
+			await this.confirm(ctx, active);
 			this.state = { key, phase: "awaiting-user" };
 			return;
 		}
 
 		if (piSessionContainsUserInteraction(ctx, "hyperchart-user-request", active)) {
-			markUserInteractionReceipt(
-				active.runId,
-				active.request.branchId,
-				active.request.seqId,
-				"pi",
-				ctx.sessionManager.getSessionId(),
-			);
+			// Already shown in this session (for example before a reload); make the journal agree.
+			if (active.presentation !== "confirmed") {
+				await this.confirm(ctx, active);
+			}
 			this.state = { key, phase: "awaiting-user" };
 			return;
 		}
@@ -617,18 +691,6 @@ class PiUserInteractionCoordinator {
 		if (!idle) {
 			if (this.state.phase === "yielding" || piSessionContainsUserInteraction(ctx, "hyperchart-yield", active)) {
 				this.state = { key, phase: "yielding" };
-				return;
-			}
-			if (
-				active.presentation === "pending" &&
-				!claimUserInteractionReceipt(
-					active.runId,
-					active.request.branchId,
-					active.request.seqId,
-					"pi",
-					ctx.sessionManager.getSessionId(),
-				)
-			) {
 				return;
 			}
 			if (!(await this.isStillActive(ctx, key))) {
@@ -647,18 +709,6 @@ class PiUserInteractionCoordinator {
 			return;
 		}
 
-		if (
-			active.presentation === "pending" &&
-			!claimUserInteractionReceipt(
-				active.runId,
-				active.request.branchId,
-				active.request.seqId,
-				"pi",
-				ctx.sessionManager.getSessionId(),
-			)
-		) {
-			return;
-		}
 		if (!(await this.isStillActive(ctx, key))) {
 			return;
 		}
@@ -671,14 +721,25 @@ class PiUserInteractionCoordinator {
 			}),
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
-		markUserInteractionReceipt(
-			active.runId,
-			active.request.branchId,
-			active.request.seqId,
-			"pi",
-			ctx.sessionManager.getSessionId(),
-		);
+		await this.confirm(ctx, active);
 		this.state = { key, phase: "awaiting-user" };
+	}
+
+	/** Tell the runner the gate was shown; without a live runner the next one re-delivers and the session log dedupes. */
+	private async confirm(ctx: HyperchartContext, active: OwnedUserInteraction): Promise<void> {
+		try {
+			await confirmUserInteractionPresented(
+				active.runId,
+				active.request.branchId,
+				active.request.seqId,
+				"pi",
+				ctx.sessionManager.getSessionId(),
+			);
+		} catch (error) {
+			console.warn(
+				`Hyperchart could not confirm gate presentation: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	private async isStillActive(ctx: HyperchartContext, expectedKey: string): Promise<boolean> {
@@ -688,13 +749,6 @@ class PiUserInteractionCoordinator {
 		}
 		this.state = current === undefined ? { phase: "pending" } : { key: interactionKey(current), phase: "pending" };
 		return false;
-	}
-
-	private stopTimer(): void {
-		if (this.timer !== undefined) {
-			clearInterval(this.timer);
-		}
-		this.timer = undefined;
 	}
 }
 
@@ -709,8 +763,8 @@ function canonicalHostPath(path: string): string {
 
 function interactionOwner(ctx: HyperchartContext): UserInteractionOwner {
 	const storage = currentRunLogStorage();
-	if (storage?.kind !== "jsonl") {
-		throw new Error("User interaction ownership requires JSONL run storage");
+	if (storage === undefined) {
+		throw new Error("User interaction ownership requires a run storage scope");
 	}
 	return {
 		runsRoot: storage.rootDir,
@@ -720,10 +774,8 @@ function interactionOwner(ctx: HyperchartContext): UserInteractionOwner {
 	};
 }
 
-// Pi's user-gate presentation is currently JSONL-only. Terminal notifications
-// and their receipts work with either backend and must not enter that adapter.
 async function activePiUserInteraction(ctx: HyperchartContext): Promise<OwnedUserInteraction | undefined> {
-	return currentRunLogStorage()?.kind === "jsonl" ? acquireActiveUserInteraction(interactionOwner(ctx)) : undefined;
+	return acquireActiveUserInteraction(interactionOwner(ctx));
 }
 
 function interactionKey(active: OwnedUserInteraction): string {
@@ -731,9 +783,6 @@ function interactionKey(active: OwnedUserInteraction): string {
 }
 
 async function inspectOwnedUserInteractions(ctx: HyperchartContext) {
-	if (currentRunLogStorage()?.kind !== "jsonl") {
-		return { active: undefined, queued: [] };
-	}
 	const interactions = await scanOwnedOpenUserInteractions(interactionOwner(ctx));
 	const active = await acquireActiveUserInteraction(interactionOwner(ctx));
 	const activeKey = active === undefined ? undefined : interactionKey(active);
@@ -1384,21 +1433,22 @@ function createHyperchartRunTool(delivery: PiTerminalDelivery) {
 				ctx,
 			);
 			if (params.wait === true) {
-				const boundary = await waitForPiRunBoundary(result, ctx);
+				const boundary = await waitForPiRunBoundary(result, ctx, delivery.interactions);
 				if (boundary.kind === "user") {
 					const details = safeToolDetails({
 						runId: boundary.interaction.request.runId,
+						branchId: boundary.interaction.request.branchId,
+						seqId: boundary.interaction.request.seqId,
 						chartId: boundary.interaction.request.actionUid.chart,
 						boundary: "user",
 						final: false,
-						interaction: compactPiUserInteraction(boundary.interaction),
 						waitedRun: { runId: result.runId, chartId: result.chartId },
 					});
 					return {
 						content: [
 							{
 								type: "text",
-								text: `Hyperchart is waiting for user input at (${details.runId}, ${details.interaction.seqId}); use the bounded preview and output hint to respond.`,
+								text: `Hyperchart is waiting for user input at (${details.runId}, ${details.branchId}, ${details.seqId}). The extension delivers the question to the user; answer it only through action="respond" once the user has replied.`,
 							},
 						],
 						details,
@@ -1755,9 +1805,12 @@ async function runCommand(tokens: string[], ctx: HyperchartContext, delivery: Pi
 		ctx,
 	);
 	if (wait === true) {
-		const boundary = await waitForPiRunBoundary(result, ctx);
+		const boundary = await waitForPiRunBoundary(result, ctx, delivery.interactions);
 		if (boundary.kind === "user") {
-			ctx.ui.notify(formatUserInteraction(boundary.interaction), "info");
+			ctx.ui.notify(
+				`Hyperchart is waiting for user input at (${boundary.interaction.request.runId}, ${boundary.interaction.request.branchId}, ${boundary.interaction.request.seqId}).`,
+				"info",
+			);
 			return;
 		}
 		const notification = await receiptWaitedPiTerminalNotification(result.runId, ctx);
@@ -1962,6 +2015,7 @@ async function startHyperchartRun(opts: RunStartOptions, ctx: HyperchartContext)
 			done,
 		};
 		currentRuns().add(active);
+		opts.delivery?.interactions?.watch(runId);
 		setRunWidget(ctx, active);
 		ctx.ui.notify(`Attached to live hyperchart run ${runId}`, "info");
 		void done
@@ -2042,6 +2096,7 @@ async function startHyperchartRun(opts: RunStartOptions, ctx: HyperchartContext)
 		done,
 	};
 	currentRuns().add(active);
+	opts.delivery?.interactions?.watch(runId);
 	setRunWidget(ctx, active);
 	ctx.ui.setStatus("hyperchart", `▶ ${currentRuns().active.size} run${currentRuns().active.size === 1 ? "" : "s"}`);
 	ctx.ui.notify(`Started hyperchart run ${runId} (pid ${pid})`, "info");
@@ -2158,55 +2213,34 @@ type PiRunBoundary =
 	| { kind: "terminal"; status: HyperchartRunStatus }
 	| { kind: "user"; interaction: OwnedUserInteraction };
 
-function waitForPiRunBoundary(result: RunStartResult, ctx: HyperchartContext): Promise<PiRunBoundary> {
+function waitForPiRunBoundary(
+	result: RunStartResult,
+	ctx: HyperchartContext,
+	interactions: PiUserInteractionCoordinator | undefined,
+): Promise<PiRunBoundary> {
 	return new Promise((resolveBoundary, rejectBoundary) => {
 		let settled = false;
+		let unsubscribe: (() => void) | undefined;
 		const finish = (boundary: PiRunBoundary) => {
 			if (settled) {
 				return;
 			}
 			settled = true;
-			clearInterval(timer);
+			unsubscribe?.();
 			resolveBoundary(boundary);
 		};
-		let inspecting = false;
-		const inspectInteraction = async () => {
-			if (inspecting || settled) {
-				return;
-			}
-			inspecting = true;
+		// The coordinator presents the gate; the waiting caller only learns its coordinate.
+		const check = async () => {
 			try {
 				const active = await activePiUserInteraction(ctx);
-				if (active === undefined) {
-					return;
+				if (active !== undefined) {
+					finish({ kind: "user", interaction: active });
 				}
-				if (active.presentation === "pending") {
-					// Claim pins this coordinate, but do not confirm it here: the tool result has not
-					// yet been persisted/delivered. The settled scanner performs the visible send
-					// and confirmation, so a crash in this wait-return window remains recoverable.
-					claimUserInteractionReceipt(
-						active.runId,
-						active.request.branchId,
-						active.request.seqId,
-						"pi",
-						ctx.sessionManager.getSessionId(),
-						{ source: "wait", leaseMs: USER_INTERACTION_WAIT_LEASE_MS },
-					);
-				}
-				const current = await activePiUserInteraction(ctx);
-				if (current === undefined || interactionKey(current) !== interactionKey(active)) {
-					return;
-				}
-				finish({ kind: "user", interaction: current });
 			} catch {
-				// A concurrently-created/malformed journal is isolated; retry until another
-				// valid gate or terminal run status becomes observable.
-			} finally {
-				inspecting = false;
+				// A concurrently-created/malformed journal is isolated; the next event retries.
 			}
 		};
-		const timer = setInterval(() => void inspectInteraction(), 100);
-		timer.unref();
+		unsubscribe = interactions?.onGate(() => void check());
 		result.done.then(
 			(status) => finish({ kind: "terminal", status }),
 			(error) => {
@@ -2214,11 +2248,12 @@ function waitForPiRunBoundary(result: RunStartResult, ctx: HyperchartContext): P
 					return;
 				}
 				settled = true;
-				clearInterval(timer);
+				unsubscribe?.();
 				rejectBoundary(error);
 			},
 		);
-		void inspectInteraction();
+		// A gate may already be open before this wait began.
+		void check();
 	});
 }
 

@@ -198,7 +198,23 @@ export type UserInteractionResolvedLog = {
 	event: ChartEvent;
 } & SessionParams;
 
-export type UserInteractionLog = UserInteractionOpenedLog | UserInteractionResolvedLog;
+/**
+ * Delivery fact: one host session confirmed that it showed the open user gate to a
+ * human. Written by the runner on the host's confirmation. Non-semantic: it never
+ * changes control flow, is not part of replay identity, and only tells the runner
+ * which open gates still need delivery after a host reconnects.
+ */
+export type UserInteractionPresentedLog = {
+	type: "user_interaction";
+	kind: "presented";
+	/** seqId of the exact UserInteractionOpenedLog that was shown. */
+	gateSeqId: number;
+	actionUid: ActionUID;
+	host: string;
+	sessionId: string;
+} & SessionParams;
+
+export type UserInteractionLog = UserInteractionOpenedLog | UserInteractionResolvedLog | UserInteractionPresentedLog;
 
 /** Accepted snapshot that one artifactOf() leaf of a gate payload was read from. */
 export type GatePayloadArtifactProvenance = Readonly<{

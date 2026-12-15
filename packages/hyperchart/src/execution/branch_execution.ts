@@ -34,7 +34,12 @@ import {
 	prepareUserInteractionResponseFromProjection,
 	type RespondToUserInteractionInput,
 } from "./user_interaction.js";
-import { type BranchFailure, createFailureProvenanceTracker, type RunTerminalState, terminalStateForFinalMachine } from "./run_outcome.js";
+import {
+	type BranchFailure,
+	createFailureProvenanceTracker,
+	type RunTerminalState,
+	terminalStateForFinalMachine,
+} from "./run_outcome.js";
 import { renderTerminalNotificationPayload } from "./terminal_notification.js";
 import type { TerminalNotificationPayload } from "../runtime/generic/terminal_notifications.js";
 
@@ -195,6 +200,10 @@ export class BranchExecution {
 	}
 	openUserInteractions(): readonly OpenedGateLog[] {
 		return Object.values(this.projection.openUserInteractions).map((entry) => entry.opened);
+	}
+	/** Open gates with their delivery state; user gates without `presented` still need a host. */
+	openUserInteractionEntries(): readonly BranchProjection["openUserInteractions"][number][] {
+		return Object.values(this.projection.openUserInteractions);
 	}
 	artifactPins(): Readonly<Record<string, ArtifactPin>> {
 		return structuredClone(this.projection.artifactPins);

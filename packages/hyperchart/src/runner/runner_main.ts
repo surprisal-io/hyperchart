@@ -12,11 +12,13 @@ import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
 import type { ChartAst, ChartEvent } from "../core/types.js";
+import type { UserGateEffect } from "../core/machine.js";
 import type {
 	BranchHead,
 	BranchId,
 	BranchMetadata,
 	DurableLogRecord,
+	DurableRecordDraft,
 } from "../core/durable_events.js";
 import type { SchemaRegistry } from "../core/schema_registry.js";
 import { ChartRuntime } from "../runtime/generic/chart_runtime.js";
@@ -39,6 +41,25 @@ import {
 	persistTerminalNotificationRequest,
 } from "../runtime/generic/terminal_notifications.js";
 import type { TerminalNotificationPayload } from "../runtime/generic/terminal_notifications.js";
+import {
+	serveRunEvents,
+	type HostPresented,
+	type HostToRunnerMessage,
+	type RunEventPeer,
+	type RunEventServer,
+} from "../runtime/generic/run_events.js";
+import {
+	closeUserGateDelivery,
+	createUserGateDeliveryState,
+	DEFAULT_USER_GATE_DELIVERY,
+	dropBranchUserGates,
+	resendUserGates,
+	settleUserGate,
+	trackUserGate,
+	type UserGateDeliveryPolicy,
+	type UserGateDeliveryState,
+	type UserGateTransport,
+} from "./user_gate_delivery.js";
 import { watchSessionSteering } from "../runtime/generic/session_steering.js";
 import { watchRunnerControl, type RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
 import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
@@ -62,6 +83,8 @@ export type RunnerCommonConfig = {
 	ignoreReplayWarnings?: boolean;
 	agentDir?: string;
 	storage?: RunLogStorage;
+	/** Retry and deadline policy for delivering open user() gates to host sessions. */
+	userGateDelivery?: Partial<UserGateDeliveryPolicy>;
 	/**
 	 * Services of this run that only the host has (a query engine, a database client, per-run state), handed as `context.hostServices` to every imported
 	 * guard and imported action the runner executes. In-process only: never journaled or serialized, and absent from
@@ -349,6 +372,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private heartbeat: NodeJS.Timeout | undefined;
 	private stopSteering: (() => void) | undefined;
 	private stopControl: (() => void) | undefined;
+	private readonly events: RunEventServer;
+	/** Open user gates awaiting a host's confirmation; see user_gate_delivery.ts. */
+	private readonly gateDelivery: UserGateDeliveryState = createUserGateDeliveryState();
+	private readonly gateTransport: UserGateTransport;
 	private shutdownSignal: NodeJS.Signals | undefined;
 	private readonly onSigterm = AsyncLocalStorage.bind(() => void this.close("SIGTERM"));
 	private readonly onSigint = AsyncLocalStorage.bind(() => void this.close("SIGINT"));
@@ -356,7 +383,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	constructor(
 		private readonly config: HyperchartRunnerConfig & { runDir: string },
 		private readonly initialBranchIds: readonly BranchId[],
-		private readonly attemptId: string,
+		attemptId: string,
 		private readonly ast: ChartAst,
 		private readonly schemaRegistry: SchemaRegistry,
 		private readonly rootStore: RunLogStore,
@@ -381,6 +408,25 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				? this.queueBranchMove(request.branchId, request.targetHeadSeqId)
 				: this.respondToUserInteraction(request.branchId, request.gateSeqId, request.event),
 		);
+		this.events = serveRunEvents(config.runId, resolveRunPaths(config.runId, config.storage).storage, {
+			onMessage: (message, peer) => this.handleHostMessage(message, peer),
+			onWarn: (message) => console.warn(message),
+		});
+		this.events.ready.catch((error: unknown) =>
+			console.warn(`Hyperchart run events transport unavailable: ${errorMessage(error)}`),
+		);
+		this.gateTransport = {
+			runId: config.runId,
+			policy: { ...DEFAULT_USER_GATE_DELIVERY, ...config.userGateDelivery },
+			send: (message, peer) => (peer === undefined ? this.events.broadcast(message) : peer.send(message)),
+			onGiveUp: (gate) =>
+				this.live
+					.get(gate.branchId)
+					?.runtime?.failUserGate(
+						gate.effectId,
+						`No host confirmed presentation of user gate ${gate.gateSeqId} after ${gate.attempts} attempts over ${Math.round(gate.elapsedMs / 1000)}s`,
+					),
+		};
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
 		process.on("SIGTERM", this.onSigterm);
@@ -683,17 +729,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		fixedSnapshot?: Readonly<{ branchId: BranchId; headSeqId: number | null }>,
 	): Promise<PreparedUserResponse> {
 		const snapshot = fixedSnapshot ?? (await store.captureSnapshot(branchId));
-		const liveSemantic = this.live.get(branchId)?.semantic;
-		const semantic =
-			liveSemantic !== undefined && liveSemantic.headSeqId() === snapshot.headSeqId
-				? liveSemantic
-				: await BranchExecution.restore({
-						ast: this.ast,
-						branchId,
-						store,
-						saveCheckpoint: "never",
-						snapshot,
-					});
+		const semantic = await this.semanticAt(store, branchId, snapshot);
 		const existing = await store.findUserInteractionResponse({ headSeqId: snapshot.headSeqId, gateSeqId });
 		if (existing !== undefined) {
 			if (!isDeepStrictEqual(existing.event, event)) {
@@ -720,23 +756,73 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		event: ChartEvent,
 		source: string,
 	): Promise<UserInteractionResponseCommit> {
-		for (let attempt = 0; attempt < 3; attempt++) {
-			const prepared = await this.prepareUserInteractionCommit(store, branchId, gateSeqId, event);
+		let existing: UserInteractionResponseCommit["record"] | undefined;
+		const records = await this.commitAtBranchHead(store, branchId, `${source}:${gateSeqId}`, async (headSeqId) => {
+			const prepared = await this.prepareUserInteractionCommit(store, branchId, gateSeqId, event, {
+				branchId,
+				headSeqId,
+			});
 			if (prepared.existing !== undefined) {
-				return { record: prepared.existing, idempotent: true };
+				existing = prepared.existing;
+				return undefined;
+			}
+			return { semantic: prepared.semantic, drafts: prepared.input.drafts };
+		});
+		if (records === undefined) {
+			if (existing === undefined) {
+				throw new Error("User response prepared nothing to commit");
+			}
+			return { record: existing, idempotent: true };
+		}
+		return { record: records[0] as UserInteractionResponseCommit["record"], idempotent: false };
+	}
+
+	/** The live branch projection when it sits at the captured head, otherwise a restore at that head. */
+	private async semanticAt(
+		store: RunLogStore,
+		branchId: BranchId,
+		snapshot: Readonly<{ branchId: BranchId; headSeqId: number | null }>,
+	): Promise<BranchExecution> {
+		const live = this.live.get(branchId)?.semantic;
+		if (live !== undefined && live.headSeqId() === snapshot.headSeqId) {
+			return live;
+		}
+		return BranchExecution.restore({ ast: this.ast, branchId, store, saveCheckpoint: "never", snapshot });
+	}
+
+	/**
+	 * Append facts at the branch head and hand them to the live runtime, retrying when
+	 * the head moved underneath. `prepare` decides against the projection at the captured
+	 * head; returning undefined means there is nothing to write.
+	 */
+	private async commitAtBranchHead(
+		store: RunLogStore,
+		branchId: BranchId,
+		source: string,
+		prepare: (
+			headSeqId: number | null,
+		) => Promise<Readonly<{ semantic: BranchExecution; drafts: readonly DurableRecordDraft[] }> | undefined>,
+	): Promise<readonly DurableLogRecord[] | undefined> {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const snapshot = await store.captureSnapshot(branchId);
+			const prepared = await prepare(snapshot.headSeqId);
+			if (prepared === undefined) {
+				return undefined;
 			}
 			try {
-				const records = await store.appendDraftsAtHead(prepared.input, prepared.semantic.prepareStampedCommit);
-				const committed = { record: records[0] as UserInteractionResponseCommit["record"], idempotent: false };
-				this.acknowledgeUserInteraction(branchId, gateSeqId, committed, source, records);
-				return committed;
+				const records = await store.appendDraftsAtHead(
+					{ expectedHeadSeqId: snapshot.headSeqId, drafts: prepared.drafts },
+					prepared.semantic.prepareStampedCommit,
+				);
+				this.live.get(branchId)?.runtime?.acknowledgeCommittedRecords(records, `${source}:${records[0]?.seqId}`);
+				return records;
 			} catch (error) {
 				if (!isHeadMovedError(error) || attempt === 2) {
 					throw error;
 				}
 			}
 		}
-		throw new Error("Unreachable user response retry state");
+		throw new Error("Unreachable branch-head commit retry state");
 	}
 
 	private acknowledgeUserInteraction(
@@ -1147,6 +1233,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 					schemaRegistry: this.schemaRegistry,
 					...(this.config.hostServices === undefined ? {} : { hostServices: this.config.hostServices }),
 					onWarn: (message) => console.warn(message),
+					onUserGate: (effect) => this.applyUserGateEffect(entry.branchId, effect),
 					prepareStampedCommit: gate.semantic!.prepareStampedCommit,
 					validateArtifactSnapshot: artifactSnapshotValidator(this.schemaRegistry),
 				});
@@ -1288,6 +1375,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				schemaRegistry: this.schemaRegistry,
 				...(this.config.hostServices === undefined ? {} : { hostServices: this.config.hostServices }),
 				onWarn: (message) => console.warn(message),
+				onUserGate: (effect) => this.applyUserGateEffect(entry.branchId, effect),
 				prepareStampedCommit: gate.semantic.prepareStampedCommit,
 				validateArtifactSnapshot: artifactSnapshotValidator(this.schemaRegistry),
 			});
@@ -1434,6 +1522,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private disposeEntry(entry: BranchEntry, saveCheckpoint = true): Promise<void> {
+		dropBranchUserGates(this.gateDelivery, entry.branchId);
 		entry.disposal ??= (async () => {
 			await entry.ready.promise;
 			try {
@@ -1583,6 +1672,65 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			.catch((error: unknown) => console.warn(`Hyperchart journal close failed: ${errorMessage(error)}`));
 		this.phase = "closed";
 		this.completion.resolve({ state, ...(error === undefined ? {} : { error }), branches: [...this.outcomes] });
+	}
+
+	/** The machine decides which user gates want delivery; the controller owns the hosts and timers. */
+	private applyUserGateEffect(branchId: BranchId, effect: UserGateEffect): void {
+		switch (effect.op) {
+			case "deliver":
+				trackUserGate(this.gateDelivery, this.gateTransport, branchId, effect.id, effect.opened);
+				return;
+			case "settle":
+				settleUserGate(this.gateDelivery, branchId, effect.gateSeqId);
+				return;
+		}
+	}
+
+	private handleHostMessage(message: HostToRunnerMessage, peer: RunEventPeer): void {
+		switch (message.kind) {
+			case "hello":
+				resendUserGates(this.gateDelivery, this.gateTransport, peer);
+				return;
+			case "presented":
+				void this.markPresented(message).catch((error: unknown) =>
+					console.warn(`Hyperchart user gate confirmation failed: ${errorMessage(error)}`),
+				);
+				return;
+		}
+	}
+
+	/**
+	 * A host showed the gate: record user_interaction/presented at the branch head so
+	 * delivery stops and survives restarts. Idempotent per host session; a gate that is
+	 * no longer open just drops its pending delivery.
+	 */
+	private async markPresented({ branchId, gateSeqId, host, sessionId }: HostPresented): Promise<void> {
+		const operation = "confirm user gate presentation";
+		if (this.phase !== "accepting" || this.sealedBranches.has(branchId)) {
+			return;
+		}
+		const entry = this.live.get(branchId);
+		if (entry === undefined || entry.draining) {
+			settleUserGate(this.gateDelivery, branchId, gateSeqId);
+			return;
+		}
+		const records = await this.trackBranchOperation([branchId], operation, async () => {
+			await this.awaitLiveBranchReadiness(branchId, operation);
+			return this.mutateJournal([branchId], operation, () =>
+				this.commitAtBranchHead(entry.store, branchId, `presented:${gateSeqId}`, async (headSeqId) =>
+					presentedDrafts(
+						await this.semanticAt(entry.store, branchId, { branchId, headSeqId }),
+						gateSeqId,
+						host,
+						sessionId,
+					),
+				),
+			);
+		});
+		if (records === undefined) {
+			// Already confirmed by this session, or no longer open: nothing left to deliver.
+			settleUserGate(this.gateDelivery, branchId, gateSeqId);
+		}
 	}
 
 	private publishLiveStatus(): void {
@@ -1763,6 +1911,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.stopSteering = undefined;
 		this.stopControl?.();
 		this.stopControl = undefined;
+		closeUserGateDelivery(this.gateDelivery);
+		void this.events
+			.close()
+			.catch((error: unknown) => console.warn(`Hyperchart run events close failed: ${errorMessage(error)}`));
 		process.off("SIGTERM", this.onSigterm);
 		process.off("SIGINT", this.onSigint);
 	}
@@ -1955,19 +2107,6 @@ function formatReplayWarningsError(runId: string, warnings: readonly string[]): 
 		`Resolve them by rewinding, or explicitly confirm continuing with: hyperchart action=run runId=${runId} ignoreReplayWarnings=true`,
 	].join("\n");
 }
-function formatReplayCompatibilityError(runId: string, explanation: ReplayExplanation): string {
-	const broken = explanation.broken;
-	if (broken === undefined) {
-		return "Replay compatibility check failed";
-	}
-	const target = broken.invokeSeqId ?? broken.seqId;
-	return [
-		`Replay over the current chart is incompatible at seqId ${broken.seqId}${broken.state === undefined ? "" : ` (${broken.state})`}.`,
-		`Original error: ${broken.error}`,
-		`Rewind to the compatible prefix explicitly before resuming: hyperchart action=rewind runId=${runId} seqId=${target} mode=before`,
-		`Or use: hyperchart action=rewind runId=${runId} to=compatible`,
-	].join("\n");
-}
 function formatReplayWarnings(explanation: ReplayExplanation): string[] {
 	const warnings: string[] = [];
 	if (explanation.skipped.length > 0) {
@@ -2002,6 +2141,28 @@ function runtimeFailure(error: unknown, message = errorMessage(error)): BranchFa
 		kind: "runtime",
 		...(code === undefined ? {} : { code }),
 		message,
+	};
+}
+
+/** The presented fact for an open user gate this host session has not confirmed yet; undefined otherwise. */
+function presentedDrafts(
+	semantic: BranchExecution,
+	gateSeqId: number,
+	host: string,
+	sessionId: string,
+): Readonly<{ semantic: BranchExecution; drafts: readonly DurableRecordDraft[] }> | undefined {
+	const gate = semantic.openUserInteractionEntries().find((open) => open.opened.seqId === gateSeqId);
+	if (gate === undefined || gate.opened.type !== "user_interaction") {
+		return undefined;
+	}
+	if (gate.presented?.some((entry) => entry.host === host && entry.sessionId === sessionId)) {
+		return undefined;
+	}
+	return {
+		semantic,
+		drafts: [
+			{ type: "user_interaction", kind: "presented", gateSeqId, actionUid: gate.opened.actionUid, host, sessionId },
+		],
 	};
 }
 

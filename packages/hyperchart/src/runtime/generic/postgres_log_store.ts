@@ -1324,9 +1324,13 @@ type PgNotification = { channel: string; payload?: string | undefined };
 type PgListenClientLike = PgClientLike & {
 	on(event: "notification", listener: (message: PgNotification) => void): unknown;
 };
+type ChannelSubscription = { channel: string; handler: (payload: string) => void };
 type Listener = {
 	client: Promise<PgListenClientLike>;
 	waiters: Set<(channel: string, runId: string) => void>;
+	/** Raw-payload subscriptions on extra channels, for run event transport. */
+	subscriptions: Set<ChannelSubscription>;
+	channels: Set<string>;
 	idleTimer: NodeJS.Timeout | undefined;
 	broken: boolean;
 };
@@ -1342,6 +1346,8 @@ function listenerFor(dsn: string, onWarn: (message: string) => void): Listener {
 	const listener: Listener = {
 		client: undefined as unknown as Promise<PgListenClientLike>,
 		waiters: new Set(),
+		subscriptions: new Set(),
+		channels: new Set(LISTEN_CHANNELS),
 		idleTimer: undefined,
 		broken: false,
 	};
@@ -1363,9 +1369,14 @@ function listenerFor(dsn: string, onWarn: (message: string) => void): Listener {
 			for (const waiter of listener.waiters) {
 				waiter(message.channel, message.payload);
 			}
+			for (const subscription of listener.subscriptions) {
+				if (subscription.channel === message.channel) {
+					subscription.handler(message.payload);
+				}
+			}
 		});
 		await client.connect();
-		for (const channel of LISTEN_CHANNELS) {
+		for (const channel of listener.channels) {
 			await client.query(`LISTEN ${channel}`);
 		}
 		return client;
@@ -1381,12 +1392,12 @@ function listenerFor(dsn: string, onWarn: (message: string) => void): Listener {
 }
 
 function releaseListener(dsn: string, listener: Listener): void {
-	if (listener.waiters.size > 0 || listener.idleTimer !== undefined) {
+	if (listener.waiters.size > 0 || listener.subscriptions.size > 0 || listener.idleTimer !== undefined) {
 		return;
 	}
 	listener.idleTimer = setTimeout(() => {
 		listener.idleTimer = undefined;
-		if (listener.waiters.size > 0) {
+		if (listener.waiters.size > 0 || listener.subscriptions.size > 0) {
 			return;
 		}
 		if (listeners.get(dsn) === listener) {
@@ -1396,6 +1407,64 @@ function releaseListener(dsn: string, listener: Listener): void {
 		listener.client.then((client) => client.end()).catch(() => {});
 	}, LISTENER_IDLE_MS);
 	listener.idleTimer.unref();
+}
+
+const CHANNEL_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
+
+/**
+ * Subscribe to raw NOTIFY payloads on one channel through the shared per-DSN
+ * listener. The returned function unsubscribes; its `ready` resolves once the
+ * channel is being listened to, so a sender may rely on delivery after that.
+ */
+export function subscribePostgresChannel(
+	dsn: string,
+	channel: string,
+	handler: (payload: string) => void,
+	onWarn: (message: string) => void,
+): (() => void) & { ready: Promise<void> } {
+	if (!CHANNEL_NAME.test(channel)) {
+		throw new Error(`Invalid PostgreSQL channel name '${channel}'`);
+	}
+	const listener = listenerFor(dsn, onWarn);
+	if (listener.idleTimer !== undefined) {
+		clearTimeout(listener.idleTimer);
+		listener.idleTimer = undefined;
+	}
+	const subscription: ChannelSubscription = { channel, handler };
+	listener.subscriptions.add(subscription);
+	const ready = (async () => {
+		const client = await listener.client;
+		if (!listener.channels.has(channel)) {
+			listener.channels.add(channel);
+			await client.query(`LISTEN ${channel}`);
+		}
+	})();
+	ready.catch((error: unknown) =>
+		onWarn(`Hyperchart Postgres subscribe failed: ${error instanceof Error ? error.message : String(error)}`),
+	);
+	const unsubscribe = () => {
+		listener.subscriptions.delete(subscription);
+		releaseListener(dsn, listener);
+	};
+	return Object.assign(unsubscribe, { ready });
+}
+
+/** Publish one NOTIFY through the shared read pool. */
+export async function notifyPostgresChannel(
+	dsn: string,
+	channel: string,
+	payload: string,
+	onWarn: (message: string) => void,
+): Promise<void> {
+	if (!CHANNEL_NAME.test(channel)) {
+		throw new Error(`Invalid PostgreSQL channel name '${channel}'`);
+	}
+	const client = await (await readPool(dsn, onWarn)).connect();
+	try {
+		await client.query("SELECT pg_notify($1, $2)", [channel, payload]);
+	} finally {
+		client.release();
+	}
 }
 
 function watchNotification(

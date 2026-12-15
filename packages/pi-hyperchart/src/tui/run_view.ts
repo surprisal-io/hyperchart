@@ -409,9 +409,15 @@ function recordText(record: DurableLogRecord): string {
 		case "actor_scope":
 			return `actor ${record.occurrence} ${record.kind}`;
 		case "user_interaction":
-			return record.kind === "opened"
-				? `user gate ${record.seqId} opened ${record.actionUid.state}`
-				: `user gate ${record.gateSeqId} resolved → ${record.event.type}`;
+			switch (record.kind) {
+				case "opened":
+					return `user gate ${record.seqId} opened ${record.actionUid.state}`;
+				case "resolved":
+					return `user gate ${record.gateSeqId} resolved → ${record.event.type}`;
+				case "presented":
+					return `user gate ${record.gateSeqId} presented to ${record.host}`;
+			}
+			break;
 		case "gate":
 			return record.kind === "opened"
 				? `gate ${record.seqId} opened ${record.event}`

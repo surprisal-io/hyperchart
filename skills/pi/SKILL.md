@@ -163,7 +163,7 @@ After editing this pattern, call `hyperchart` with `action: "inspect"`; do not r
 2. Verify every named agent definition is available.
 3. Call `hyperchart({ action: "run", chartPath, args })`. Supply concrete argument values explicitly: chart `default` metadata is a launch suggestion, not runtime injection.
 4. Use `wait: true` only when the current task must block. Otherwise retain the returned run id; Pi routes owned gates and the terminal prompt to that exact originating session/canonical working directory. Do not start a polling watcher.
-5. A waited call can return terminal status **or** `boundary: "user"` for the globally active owned gate, possibly from another run that sorts earlier. Handle the gate before waiting again.
+5. A waited call can return terminal status **or** `boundary: "user"` with only the coordinate of the globally active owned gate, possibly from another run that sorts earlier. The question itself arrives as a `hyperchart-user-request` message from the extension; wait for it and the user's answer, then respond before waiting again.
 6. Inspect the concrete result with `hyperchart({ action: "run_inspect", runId, branchId })` before reporting completion. `branchId` may be omitted only for a run with exactly one durable branch.
 
 A run's owning repository/project directory is not its action cwd. Each branch executes in `<runDir>/workspaces/<branchId>`, materialized from Hyperchart artifacts rather than checked out from the repository. Agent context and Inspector metadata expose both paths; scripts receive `HYPERCHART_PROJECT_DIR` and `HYPERCHART_BRANCH_WORKSPACE`. If work must touch the repository, use the explicit project path and treat those edits as outside branch isolation.
@@ -214,7 +214,7 @@ Read [Recovery and safety](../../docs/safety.md), then:
 ## Safety rules
 
 - Chart modules are executable TypeScript. Loading one can execute top-level code even when no workflow action is dispatched.
-- Never edit journal files or presentation receipt sidecars manually; answer gates only through `action="respond"`.
+- Never edit journal files manually; answer gates only through `action="respond"`.
 - Never rewind a live run.
 - Never treat a missing agent definition as an unrestricted default.
 - Stop, rewind, replay, and deletion do not undo arbitrary external effects.

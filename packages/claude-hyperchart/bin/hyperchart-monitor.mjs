@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { emitPendingClaudeNotifications } from "../dist/monitor.js";
+import { emitPendingClaudeNotifications, watchOwnedClaudeRunEvents } from "../dist/monitor.js";
 
 const configDir = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 const options = {
@@ -11,6 +11,10 @@ const options = {
 };
 const intervalMs = positiveInteger(process.env.HYPERCHART_MONITOR_INTERVAL_MS) ?? 1_000;
 
+// Runners push user gates over the run event channel the moment they open; each scan
+// also refreshes the channels so runs started later by the MCP server are followed.
+const events = watchOwnedClaudeRunEvents(options, () => void scan());
+
 let scanning = false;
 async function scan() {
 	if (scanning) {
@@ -18,6 +22,7 @@ async function scan() {
 	}
 	scanning = true;
 	try {
+		await events.refresh();
 		await emitPendingClaudeNotifications(options);
 	} catch (error) {
 		// stdout is reserved for one-line Claude monitor notifications.

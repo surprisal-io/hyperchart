@@ -3,6 +3,8 @@ import {
 	resolveRunPaths,
 	listRunIds,
 	withRunStorage,
+	connectRunEvents,
+	currentRunStorage,
 	type RunStorage,
 } from "@surprisal/hyperchart/runtime";
 import { randomUUID } from "node:crypto";
@@ -23,9 +25,7 @@ import {
 	type RunMeta,
 } from "@surprisal/hyperchart/runtime";
 import {
-	USER_INTERACTION_WAIT_LEASE_MS,
 	acquireActiveUserInteraction,
-	claimUserInteractionReceipt,
 	forkHyperchartRun,
 	listHyperchartBranchPage,
 	rewindHyperchartRun,
@@ -39,7 +39,6 @@ import {
 	hyperchartRunFromInspectResult,
 	summarizeChartInspect,
 	summarizeRunInspect,
-	summarizeUserGate,
 } from "@surprisal/hyperchart/host";
 import {
 	createRunInspectorDataSource,
@@ -672,55 +671,42 @@ function watchClaudeRunBoundary(runId: string, owner: UserInteractionOwner | und
 	if (owner === undefined) {
 		return watchRun(runId).then((status) => ({ kind: "terminal" as const, status }));
 	}
+	const storage = currentRunStorage();
 	return new Promise((resolveBoundary, rejectBoundary) => {
 		let settled = false;
+		let channel: Awaited<ReturnType<typeof connectRunEvents>>;
 		const finish = (boundary: ClaudeRunBoundary) => {
 			if (settled) {
 				return;
 			}
 			settled = true;
-			clearInterval(timer);
+			channel?.close();
 			resolveBoundary(boundary);
 		};
-		let inspecting = false;
-		const inspectInteraction = async () => {
-			if (inspecting || settled) {
-				return;
-			}
-			inspecting = true;
+		// The monitor presents the gate; this waiting call only learns its coordinate.
+		const check = async () => {
 			try {
 				const active = await acquireActiveUserInteraction(owner);
-				if (active === undefined) {
-					return;
+				if (active !== undefined) {
+					finish({ kind: "user", interaction: active });
 				}
-				if (active.presentation === "pending") {
-					// Pin only. The MCP tool result has not yet been delivered, so confirmation
-					// here would make a crash in the return window suppress recovery.
-					claimUserInteractionReceipt(
-						active.runId,
-						active.request.branchId,
-						active.request.seqId,
-						"claude",
-						owner.sessionId,
-						{
-							source: "wait",
-							leaseMs: USER_INTERACTION_WAIT_LEASE_MS,
-						},
-					);
-				}
-				const current = await acquireActiveUserInteraction(owner);
-				if (current === undefined || interactionCoordinateKey(current) !== interactionCoordinateKey(active)) {
-					return;
-				}
-				finish({ kind: "user", interaction: current });
 			} catch {
-				// Isolate malformed/concurrently-created journals and keep watching.
-			} finally {
-				inspecting = false;
+				// Isolate malformed/concurrently-created journals and keep waiting.
 			}
 		};
-		const timer = setInterval(() => void inspectInteraction(), 100);
-		timer.unref();
+		if (storage !== undefined) {
+			void connectRunEvents(runId, storage, { onMessage: () => void check() }).then((client) => {
+				if (client === undefined) {
+					return;
+				}
+				if (settled) {
+					client.close();
+					return;
+				}
+				channel = client;
+				client.send({ kind: "hello", runId, host: "claude", sessionId: owner.sessionId });
+			});
+		}
 		watchRun(runId).then(
 			(status) => finish({ kind: "terminal", status }),
 			(error) => {
@@ -728,41 +714,30 @@ function watchClaudeRunBoundary(runId: string, owner: UserInteractionOwner | und
 					return;
 				}
 				settled = true;
-				clearInterval(timer);
+				channel?.close();
 				rejectBoundary(error);
 			},
 		);
-		void inspectInteraction();
+		// A gate may already be open before this wait began.
+		void check();
 	});
-}
-
-function interactionCoordinateKey(interaction: OwnedUserInteraction): string {
-	return `${interaction.request.runId}\0${interaction.request.branchId}\0${interaction.request.seqId}`;
 }
 
 function waitedUserInteractionResult(
 	interaction: OwnedUserInteraction,
 	waitedRun: { runId: string; chartId: string },
 ): ToolResult {
-	let summary: ReturnType<typeof compactUserInteraction>;
-	try {
-		summary = compactUserInteraction(interaction);
-	} catch (error) {
-		return fail(
-			`Hyperchart cannot safely deliver this user gate through the model boundary. ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
 	return ok({
 		boundary: "user",
 		final: false,
 		runId: interaction.request.runId,
 		branchId: interaction.request.branchId,
+		seqId: interaction.request.seqId,
 		chartId: interaction.request.actionUid.chart,
-		interaction: summary,
 		instruction:
-			"Call AskUserQuestion once for this delivery attempt using the bounded preview and output hint, then call hyperchart_respond with this exact runId/branchId/seqId and an allowed event.",
+			"The Hyperchart monitor delivers this user gate as a hyperchart-user-request notification. Do not answer it yourself; once the human has answered, call hyperchart_respond with this exact runId/branchId/seqId and an allowed event.",
 		waitedRun,
-		presentation: interaction.presentation === "confirmed" ? "confirmed-recovery" : "claimed-not-confirmed",
+		presentation: interaction.presentation,
 	});
 }
 
@@ -824,10 +799,6 @@ function compactRunStatus(status: HyperchartRunStatus | undefined) {
 		...(status.error === undefined ? {} : { error: truncateToolText(status.error, 400) }),
 		...(status.replayWarnings === undefined ? {} : { replayWarningCount: status.replayWarnings.length }),
 	};
-}
-
-function compactUserInteraction(interaction: OwnedUserInteraction) {
-	return summarizeUserGate(interaction.request);
 }
 
 /** Entries are already bounded gate summaries; only the queue length still needs a cap. */

@@ -5,7 +5,7 @@ import {
 } from "../../packages/hyperchart/src/runtime/generic/run_paths.js";
 import { collectHistoryRecords } from "../helpers/history.js";
 import { commitUserInteractionResponse } from "../helpers/user_interaction_commit.js";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,13 +20,9 @@ import { patchRunStatus } from "../../packages/hyperchart/src/runtime/generic/ru
 import { watchRunnerUserResponses } from "../../packages/hyperchart/src/runtime/generic/runner_control.js";
 import {
 	acquireActiveUserInteraction,
-	claimUserInteractionReceipt,
-	hasUserInteractionReceipt,
-	markUserInteractionReceipt,
 	readUserInteractionResponse,
 	scanOpenUserInteractions,
 	scanOwnedOpenUserInteractions,
-	userInteractionDir,
 	validateAndPersistUserInteractionResponse,
 	type UserInteractionOwner,
 } from "../../packages/hyperchart/src/runner/user_interactions.js";
@@ -212,14 +208,6 @@ describe("journal-native user interactions", () => {
 			await collectHistoryRecords(f.store, "main"),
 		);
 		expect(Object.keys(projection.openUserInteractions)).toEqual([String(f.gateSeqId)]);
-		expect(
-			existsSync(
-				join(
-					withRunStorage(f.storage, () => userInteractionDir(f.runId, "main", f.gateSeqId)),
-					"request.json",
-				),
-			),
-		).toBe(false);
 	});
 
 	it("keeps host gates out of human interaction scans while allowing commit through the shared API", async () => {
@@ -309,14 +297,6 @@ describe("journal-native user interactions", () => {
 			await collectHistoryRecords(refreshed, "main"),
 		);
 		expect(projection.openUserInteractions).toEqual({});
-		expect(
-			existsSync(
-				join(
-					withRunStorage(f.storage, () => userInteractionDir(f.runId, "main", f.gateSeqId)),
-					"resolution.json",
-				),
-			),
-		).toBe(false);
 	});
 
 	it("reopens and reclassifies an identical stopped-JSONL head race", async () => {
@@ -528,19 +508,38 @@ describe("journal-native user interactions", () => {
 		expect(await withRunStorage(f.storage, () => scanOpenUserInteractions(f.runId, "main"))).toEqual([]);
 	});
 
-	it("keeps presentation receipts as sidecars without changing semantic openness", async () => {
+	it("reads presentation from the journal's presented facts per host session without changing openness", async () => {
 		const f = await fixture();
 		const owned = owner(f.runsRoot, f.workDir);
-		const active = await withRunStorage(f.storage, () => acquireActiveUserInteraction(owned));
-		expect(active?.request.seqId).toBe(f.gateSeqId);
-		expect(
-			withRunStorage(f.storage, () => claimUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a")),
-		).toBe(true);
-		withRunStorage(f.storage, () => markUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a"));
-		expect(
-			withRunStorage(f.storage, () => hasUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a")),
-		).toBe(true);
+		expect((await withRunStorage(f.storage, () => acquireActiveUserInteraction(owned)))?.presentation).toBe("pending");
+		const state = f.ast.states.ask;
+		if (state?.kind !== "state") {
+			throw new Error("bad fixture");
+		}
+		await f.store.appendDrafts([
+			{
+				type: "user_interaction",
+				kind: "presented",
+				gateSeqId: f.gateSeqId,
+				actionUid: state.action.uid,
+				host: "test",
+				sessionId: "session-a",
+			},
+		]);
 		const scanned = await withRunStorage(f.storage, () => scanOwnedOpenUserInteractions(owned));
-		expect(scanned[0]?.presentation).toBe("confirmed");
+		expect(scanned.map((entry) => [entry.request.seqId, entry.presentation])).toEqual([[f.gateSeqId, "confirmed"]]);
+		// Another host session has not shown it; the gate itself is still open for everyone.
+		const other = { ...owned, host: "other" };
+		await withRunStorage(f.storage, () =>
+			saveRunMeta(f.runId, {
+				chartPath: f.chartPath,
+				workDir: f.workDir,
+				chartId: "chart",
+				createdAt: new Date().toISOString(),
+				originSessionId: "session-a",
+			}),
+		);
+		expect((await withRunStorage(f.storage, () => acquireActiveUserInteraction(other)))?.presentation).toBe("pending");
+		expect(await withRunStorage(f.storage, () => scanOpenUserInteractions(f.runId, "main"))).toHaveLength(1);
 	});
 });

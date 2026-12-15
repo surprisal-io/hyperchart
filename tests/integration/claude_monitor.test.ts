@@ -25,10 +25,6 @@ import {
 	persistTerminalNotificationRequest,
 	readTerminalNotificationRequest,
 } from "../../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
-import {
-	claimUserInteractionReceipt,
-	hasUserInteractionReceipt,
-} from "../../packages/hyperchart/src/runner/user_interactions.js";
 
 const roots: string[] = [];
 afterEach(() => {

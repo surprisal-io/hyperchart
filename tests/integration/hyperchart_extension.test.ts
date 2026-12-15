@@ -36,7 +36,6 @@ import {
 	persistTerminalNotificationRequest,
 	removeTerminalNotificationOutbox,
 } from "../../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
-import { hasUserInteractionReceipt } from "../../packages/hyperchart/src/runner/user_interactions.js";
 import { patchRunStatus, readRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import {
 	readSessionProgress,
@@ -398,7 +397,9 @@ describe("hyperchart extension", () => {
 		const runId = "ambiguous-resume";
 		const { runDir } = createRun(runId, projectDir, writeChart("ambiguous-resume"));
 		writeTwoBranchV2Log(runDir);
-		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
+		await withRunStorage(testStorage(), () =>
+			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
+		);
 		await expect(
 			registeredTool("hyperchart").execute(
 				"ambiguous-resume",
@@ -414,7 +415,9 @@ describe("hyperchart extension", () => {
 		const runId = "ambiguous-command-resume";
 		const { runDir } = createRun(runId, projectDir, writeChart("ambiguous-command-resume"));
 		writeTwoBranchV2Log(runDir);
-		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
+		await withRunStorage(testStorage(), () =>
+			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
+		);
 		const { ctx, notifications } = commandContext(projectDir);
 
 		await registeredCommand().handler(`resume ${runId}`, ctx);
@@ -435,7 +438,9 @@ describe("hyperchart extension", () => {
 		);
 		const { runDir } = createRun(runId, projectDir, chartPath);
 		writeTwoBranchFinalLog(runDir);
-		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
+		await withRunStorage(testStorage(), () =>
+			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
+		);
 		const command = registeredCommand();
 		const { ctx, notifications } = commandContext(projectDir);
 
@@ -450,7 +455,8 @@ describe("hyperchart extension", () => {
 			branchIds: ["experiment"],
 		});
 		await vi.waitFor(
-			async () => expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "complete" }),
+			async () =>
+				expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "complete" }),
 			{ timeout: 60_000 },
 		);
 		await registeredTool("hyperchart").execute(
@@ -600,9 +606,8 @@ describe("hyperchart extension", () => {
 		if (opened === undefined) {
 			throw new Error("missing opened interaction");
 		}
-		expect(
-			withRunStorage(testStorage(), () => hasUserInteractionReceipt(runId, "main", opened.seqId, "pi", "session-a")),
-		).toBe(true);
+		// No runner serves this hand-written journal, so the presentation cannot be
+		// confirmed into it; the next runner re-delivers the gate and Pi's session log dedupes.
 	});
 
 	it("recovers terminal notifications only into the exact owning session and workDir", async () => {
@@ -1053,7 +1058,10 @@ describe("hyperchart extension", () => {
 			commandContext(projectDir).ctx,
 		);
 
-		expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "stopped", exitCode: 0 });
+		expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({
+			state: "stopped",
+			exitCode: 0,
+		});
 		expect((result as { content: Array<{ text: string }> }).content[0]?.text).toContain(
 			"stoppable-run (marked stopped)",
 		);
@@ -1405,7 +1413,9 @@ describe("hyperchart extension", () => {
 		const runId = "branch-aware-inspect";
 		const { runDir } = createRun(runId, projectDir, writeChart("branch-aware-inspect"));
 		writeTwoBranchV2Log(runDir);
-		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
+		await withRunStorage(testStorage(), () =>
+			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
+		);
 		const tool = registeredTool("hyperchart");
 		const ctx = commandContext(projectDir).ctx;
 

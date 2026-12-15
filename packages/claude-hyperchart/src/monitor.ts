@@ -1,4 +1,11 @@
-import { listRunIds, currentRunStorage, withRunStorage, type RunStorage } from "@surprisal/hyperchart/runtime";
+import {
+	listRunIds,
+	currentRunStorage,
+	withRunStorage,
+	connectRunEvents,
+	type RunEventClient,
+	type RunStorage,
+} from "@surprisal/hyperchart/runtime";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -11,11 +18,8 @@ import {
 	type TerminalNotificationRequest,
 } from "@surprisal/hyperchart/runtime";
 import {
-	USER_INTERACTION_WAIT_LEASE_MS,
 	acquireActiveUserInteraction,
-	claimUserInteractionReceipt,
-	markUserInteractionReceipt,
-	readUserInteractionReceipt,
+	confirmUserInteractionPresented,
 	scanOwnedOpenUserInteractions,
 	type OwnedUserInteraction,
 	type UserInteractionOwner,
@@ -211,48 +215,12 @@ export async function emitPendingClaudeUserInteraction(options: ClaudeMonitorOpt
 	if (active === undefined || active.presentation === "confirmed") {
 		return 0;
 	}
-	const existingClaim = readUserInteractionReceipt(
-		active.runId,
-		active.request.branchId,
-		active.request.seqId,
-		"claude",
-		options.sessionId,
-	);
-	// A waited MCP result is already the delivery path into this Claude turn. Do not
-	// re-notify it after the normal monitor lease while AskUserQuestion is still open;
-	// SessionStart recovery will re-surface it if that turn/session is interrupted.
-	if (existingClaim?.state === "claimed" && existingClaim.source === "wait") {
-		const leaseUntil = existingClaim.leaseUntil === undefined ? Number.NaN : Date.parse(existingClaim.leaseUntil);
-		const fallbackUntil =
-			existingClaim.claimedAt === undefined
-				? Number.NaN
-				: Date.parse(existingClaim.claimedAt) + USER_INTERACTION_WAIT_LEASE_MS;
-		if (
-			(Number.isFinite(leaseUntil) && Date.now() < leaseUntil) ||
-			(!Number.isFinite(leaseUntil) && Number.isFinite(fallbackUntil) && Date.now() < fallbackUntil)
-		) {
-			return 0;
-		}
-	}
 	// Defense in depth around the shared owner's canonical/session checks.
 	const meta = await loadRunMeta(active.runId);
 	if (meta.originSessionId !== options.sessionId || canonicalPath(meta.workDir) !== canonicalPath(options.cwd)) {
 		return 0;
 	}
-	if (
-		!claimUserInteractionReceipt(
-			active.runId,
-			active.request.branchId,
-			active.request.seqId,
-			"claude",
-			options.sessionId,
-			{ source: "monitor" },
-		)
-	) {
-		return 0;
-	}
-	// Claim and selection are separate filesystem operations. Re-arbitrate after the
-	// exclusive claim so a concurrently-created lower coordinate cannot be presented too.
+	// Re-arbitrate right before writing so a concurrently-created lower coordinate wins.
 	const current = await activeOwnedClaudeUserInteraction(options);
 	if (current === undefined || interactionKey(current) !== interactionKey(active)) {
 		return 0;
@@ -270,13 +238,14 @@ export async function emitPendingClaudeUserInteraction(options: ClaudeMonitorOpt
 		};
 	}
 	await writeLine(serializeMonitorEnvelope(notification));
-	markUserInteractionReceipt(
+	// The runner records the confirmation; without a live runner the next one re-delivers.
+	await confirmUserInteractionPresented(
 		current.runId,
 		current.request.branchId,
 		current.request.seqId,
 		"claude",
 		options.sessionId,
-	);
+	).catch(() => {});
 	return 1;
 }
 
@@ -346,4 +315,76 @@ function hasMonitorStorageScope(options: ClaudeMonitorOptions): boolean {
 		resolve(active.rootDir) === resolve(configured.rootDir) &&
 		(active.kind !== "postgres" || (configured.kind === "postgres" && active.dsn === configured.dsn))
 	);
+}
+
+/**
+ * Keep an event channel open to every live runner this Claude session owns, so a
+ * user gate is presented the moment the runner publishes it. Call `refresh()` from
+ * the monitor loop to pick up runs started later by the MCP server process.
+ */
+export function watchOwnedClaudeRunEvents(
+	options: ClaudeMonitorOptions,
+	onGate: () => void,
+): { refresh(): Promise<void>; close(): void } {
+	const storage: RunStorage = options.storage ?? { kind: "jsonl", rootDir: options.runsRoot, layout: "run-id" };
+	const channels = new Map<string, RunEventClient>();
+	const connecting = new Set<string>();
+	let closed = false;
+	const connect = async (runId: string) => {
+		if (closed || channels.has(runId) || connecting.has(runId) || options.sessionId === undefined) {
+			return;
+		}
+		connecting.add(runId);
+		try {
+			const client = await connectRunEvents(runId, storage, {
+				onMessage: () => onGate(),
+				onClose: () => channels.delete(runId),
+				persistent: true,
+			});
+			if (client === undefined) {
+				return;
+			}
+			if (closed) {
+				client.close();
+				return;
+			}
+			channels.set(runId, client);
+			client.send({ kind: "hello", runId, host: "claude", sessionId: options.sessionId });
+		} finally {
+			connecting.delete(runId);
+		}
+	};
+	return {
+		async refresh() {
+			if (closed || options.sessionId === undefined) {
+				return;
+			}
+			await withRunStorage(storage, async () => {
+				for (const runId of await listRunIds()) {
+					if (channels.has(runId)) {
+						continue;
+					}
+					try {
+						const meta = await loadRunMeta(runId);
+						if (
+							meta.originSessionId !== options.sessionId ||
+							canonicalPath(meta.workDir) !== canonicalPath(options.cwd)
+						) {
+							continue;
+						}
+					} catch {
+						continue;
+					}
+					await connect(runId);
+				}
+			});
+		},
+		close() {
+			closed = true;
+			for (const client of channels.values()) {
+				client.close();
+			}
+			channels.clear();
+		},
+	};
 }

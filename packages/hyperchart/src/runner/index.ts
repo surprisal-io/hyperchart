@@ -1,31 +1,17 @@
 export {
-	USER_INTERACTIONS_DIR,
-	USER_INTERACTION_ARBITER_DIR,
-	USER_INTERACTION_CLAIM_LEASE_MS,
-	USER_INTERACTION_WAIT_LEASE_MS,
 	acquireActiveUserInteraction,
-	claimUserInteractionReceipt,
-	hasUserInteractionReceipt,
-	markUserInteractionReceipt,
+	confirmUserInteractionPresented,
 	readActiveUserInteraction,
-	readUserInteractionReceipt,
 	readUserInteractionResponse,
-	releaseActiveUserInteraction,
-	removeUserInteractionReceipt,
 	scanOpenUserInteractions,
 	scanOwnedOpenUserInteractions,
-	userInteractionArbiterPath,
-	userInteractionDir,
-	userInteractionReceiptPath,
 	validateAndPersistUserInteractionResponse,
 } from "./user_interactions.js";
 export type {
 	OwnedUserInteraction,
 	PersistUserInteractionResponseOptions,
-	UserInteractionArbiterRecord,
 	UserInteractionCoordinate,
 	UserInteractionOwner,
-	UserInteractionReceipt,
 	UserInteractionRequest,
 	UserInteractionResponse,
 } from "./user_interactions.js";
@@ -47,6 +33,23 @@ export type {
 	RunRewindToSeqOptions,
 	RunRewindToSeqPlan,
 } from "./rewind.js";
+export {
+	closeUserGateDelivery,
+	createUserGateDeliveryState,
+	DEFAULT_USER_GATE_DELIVERY,
+	dropBranchUserGates,
+	pendingUserGates,
+	resendUserGates,
+	settleUserGate,
+	trackUserGate,
+} from "./user_gate_delivery.js";
+export type {
+	PendingUserGate,
+	UserGateDeliveryPolicy,
+	UserGateDeliveryState,
+	UserGateGiveUp,
+	UserGateTransport,
+} from "./user_gate_delivery.js";
 export {
 	requestLiveRunnerBranchMove,
 	requestLiveRunnerUserResponse,

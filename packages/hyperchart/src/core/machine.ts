@@ -50,6 +50,7 @@ import type {
 	DurableLogRecord,
 	DurableRecordDraft,
 	GatePayloadArtifactProvenance,
+	UserInteractionOpenedLog,
 } from "./durable_events.js";
 import {
 	actorContextForState,
@@ -383,6 +384,15 @@ export type TimerEffect =
 
 // The action lost to its deadline: the runtime must stop the agent. Purely a kill signal — the
 // chart has already moved on via the timer_fired fact.
+/**
+ * Deliver an open user() gate to host sessions, and stop once a host confirmed it or the
+ * gate closed. Desired while the gate is open with no `presented` fact, so a restarted
+ * machine delivers an unconfirmed gate again. Machine gate() actions never produce it.
+ */
+export type UserGateEffect =
+	| Readonly<{ kind: "user_gate"; op: "deliver"; id: EffectId; opened: UserInteractionOpenedLog }>
+	| Readonly<{ kind: "user_gate"; op: "settle"; id: EffectId; gateSeqId: number }>;
+
 export type CancelEffect = Readonly<{
 	kind: "cancel";
 	id: EffectId;
@@ -417,6 +427,7 @@ export type Effect =
 	| ValidateEffect
 	| TimerEffect
 	| CancelEffect
+	| UserGateEffect
 	| BorrowEffect
 	| RestoreEffect;
 
@@ -509,6 +520,13 @@ export type GatePayloadMachineEvent = Readonly<{
 		| Readonly<{ kind: "failed"; error: string; failureKind?: "validation" | "protocol" | "runtime"; code?: string }>;
 }>;
 
+/** No host confirmed a user() gate delivery before the controller's deadline. */
+export type UserGateMachineEvent = Readonly<{
+	kind: "user_gate";
+	effectId: EffectId;
+	error: string;
+}>;
+
 export type MachineStartEvent = Readonly<{
 	kind: "start";
 }>;
@@ -523,7 +541,8 @@ export type MachineEvent =
 	| TimerMachineEvent
 	| ActorEffectMachineEvent
 	| CompletionEffectMachineEvent
-	| GatePayloadMachineEvent;
+	| GatePayloadMachineEvent
+	| UserGateMachineEvent;
 
 export type MachineOutput = MachineOutputEffect | MachineOutputFinal | MachineOutputError;
 
@@ -562,6 +581,7 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 			effects: [
 				...responses.map((entry) => (entry.kind === "append" ? prepareAppend(state, entry) : entry)),
 				...state.projection.pendingActions.map((pending) => cancelEffect(pending, pendingEffectId(pending))),
+				...settleDispatchedUserGates(state),
 			],
 			result: undefined,
 		};
@@ -570,7 +590,10 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 		return {
 			kind: "final",
 			state,
-			effects: responses.map((entry) => (entry.kind === "append" ? prepareAppend(state, entry) : entry)),
+			effects: [
+				...responses.map((entry) => (entry.kind === "append" ? prepareAppend(state, entry) : entry)),
+				...settleDispatchedUserGates(state),
+			],
 			result: state.projection.results[state.projection.activeLeaves[0] ?? ""],
 		};
 	}
@@ -597,15 +620,22 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 					...dueActorBatchResolutions(state),
 					...dueActorScopeFacts(state),
 					...dueCompoundTimers(state),
+					...dueUserGateDeliveries(state),
 					...state.projection.pendingActions.flatMap((pending) => pendingEffects(state, pending)),
 				];
 
 	// Each desired entry is dispatched once per machine lifetime; markers of entries no longer
-	// desired are dropped, so re-entering the same state later dispatches again.
+	// desired are dropped, so re-entering the same state later dispatches again. A user gate
+	// delivery that stops being desired (confirmed or closed) is settled explicitly.
 	const desiredIds = new Set(desired.map((entry) => entry.id));
+	const settled: UserGateEffect[] = [];
 	for (const id of state.dispatched) {
 		if (!desiredIds.has(id)) {
 			state.dispatched.delete(id);
+			const gateSeqId = userGateDeliveryGateSeqId(id);
+			if (gateSeqId !== undefined) {
+				settled.push({ kind: "user_gate", op: "settle", id: userGateSettleEffectId(gateSeqId), gateSeqId });
+			}
 		}
 	}
 	const fresh = desired.filter((entry) => !state.dispatched.has(entry.id));
@@ -617,11 +647,59 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 	// starts together. No executor runs before its invocation group is durably acknowledged.
 	// Responses (including completion/emit units) retain their original commit boundaries.
 	// Appends remain unstamped until the selected branch writer commits them.
-	const effects = [...responses, ...batchInvocationAppends(fresh)].map((entry) =>
+	const effects = [...responses, ...settled, ...batchInvocationAppends(fresh)].map((entry) =>
 		entry.kind === "append" ? prepareAppend(state, entry) : entry,
 	);
 
 	return { kind: "effect", state, effects };
+}
+
+const USER_GATE_DELIVERY_PREFIX = "user_gate:deliver:";
+
+function userGateDeliveryEffectId(gateSeqId: number): EffectId {
+	return `${USER_GATE_DELIVERY_PREFIX}${gateSeqId}`;
+}
+
+function userGateSettleEffectId(gateSeqId: number): EffectId {
+	return `user_gate:settle:${gateSeqId}`;
+}
+
+function userGateDeliveryGateSeqId(effectId: EffectId): number | undefined {
+	if (!effectId.startsWith(USER_GATE_DELIVERY_PREFIX)) {
+		return undefined;
+	}
+	const gateSeqId = Number(effectId.slice(USER_GATE_DELIVERY_PREFIX.length));
+	return Number.isSafeInteger(gateSeqId) ? gateSeqId : undefined;
+}
+
+/** Every open user() gate without a presented fact wants delivery; machine gate() actions never do. */
+function dueUserGateDeliveries(state: MachineState): UserGateEffect[] {
+	const effects: UserGateEffect[] = [];
+	for (const entry of Object.values(state.projection.openUserInteractions)) {
+		if (entry.opened.type !== "user_interaction" || (entry.presented ?? []).length > 0) {
+			continue;
+		}
+		effects.push({
+			kind: "user_gate",
+			op: "deliver",
+			id: userGateDeliveryEffectId(entry.opened.seqId),
+			opened: entry.opened,
+		});
+	}
+	return effects;
+}
+
+/** On a terminal output every in-flight delivery stops; the markers are dropped with the machine. */
+function settleDispatchedUserGates(state: MachineState): UserGateEffect[] {
+	const effects: UserGateEffect[] = [];
+	for (const id of state.dispatched) {
+		const gateSeqId = userGateDeliveryGateSeqId(id);
+		if (gateSeqId !== undefined) {
+			state.dispatched.delete(id);
+			effects.push({ kind: "user_gate", op: "settle", id: userGateSettleEffectId(gateSeqId), gateSeqId });
+		}
+	}
+	return effects;
 }
 
 function prepareAppend(state: MachineState, append: RecordAppend): DurableRecordsEffect {
@@ -1571,6 +1649,30 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			);
 			assert(draft !== undefined, `Gate payload read for non-gate state ${pending.actionUid.state}`);
 			return createMachineOutput(state, [{ kind: "append", id: gateOpenEffectId(pending), records: [draft] }]);
+		}
+		case "user_gate": {
+			// Undelivered gate: fail the branch at the gate's state, like any other action failure.
+			// Stale once the gate was confirmed or closed.
+			const gateSeqId = userGateDeliveryGateSeqId(event.effectId);
+			const entry = gateSeqId === undefined ? undefined : state.projection.openUserInteractions[gateSeqId];
+			if (entry === undefined || entry.opened.type !== "user_interaction" || (entry.presented ?? []).length > 0) {
+				break;
+			}
+			return createMachineOutput(state, [
+				{
+					kind: "append",
+					id: `failure:${event.effectId}`,
+					records: [
+						{
+							type: "failure_intent",
+							origin: entry.opened.actionUid.state,
+							error: event.error,
+							failureKind: "runtime",
+							code: "USER_GATE_UNDELIVERED",
+						},
+					],
+				},
+			]);
 		}
 		case "completion_effect": {
 			const pending = state.projection.pendingActions.find(
