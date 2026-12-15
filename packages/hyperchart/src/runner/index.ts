@@ -33,8 +33,13 @@ export type {
 	RunRewindToSeqOptions,
 	RunRewindToSeqPlan,
 } from "./rewind.js";
-export { DEFAULT_USER_GATE_DELIVERY, UserGateDelivery } from "./user_gate_delivery.js";
-export type { UserGateDeliveryPolicy, UserGateGiveUp } from "./user_gate_delivery.js";
+export { createUserGateDelivery, DEFAULT_USER_GATE_DELIVERY } from "./user_gate_delivery.js";
+export type {
+	UserGateDelivery,
+	UserGateDeliveryOptions,
+	UserGateDeliveryPolicy,
+	UserGateGiveUp,
+} from "./user_gate_delivery.js";
 export {
 	requestLiveRunnerBranchMove,
 	requestLiveRunnerUserResponse,

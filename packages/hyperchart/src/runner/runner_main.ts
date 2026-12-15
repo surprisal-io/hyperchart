@@ -41,7 +41,12 @@ import {
 	type RunEventPeer,
 	type RunEventServer,
 } from "../runtime/generic/run_events.js";
-import { DEFAULT_USER_GATE_DELIVERY, UserGateDelivery, type UserGateDeliveryPolicy } from "./user_gate_delivery.js";
+import {
+	createUserGateDelivery,
+	DEFAULT_USER_GATE_DELIVERY,
+	type UserGateDelivery,
+	type UserGateDeliveryPolicy,
+} from "./user_gate_delivery.js";
 import { watchSessionSteering } from "../runtime/generic/session_steering.js";
 import { watchRunnerControl, type RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
 import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
@@ -395,7 +400,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.events.ready.catch((error: unknown) =>
 			console.warn(`Hyperchart run events transport unavailable: ${errorMessage(error)}`),
 		);
-		this.delivery = new UserGateDelivery({
+		this.delivery = createUserGateDelivery({
 			runId: config.runId,
 			policy: { ...DEFAULT_USER_GATE_DELIVERY, ...config.userGateDelivery },
 			send: (message, peer) => (peer === undefined ? this.events.broadcast(message) : peer.send(message)),

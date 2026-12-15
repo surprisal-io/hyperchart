@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserInteractionOpenedLog } from "../packages/hyperchart/src/core/durable_events.js";
 import type { RunnerToHostMessage } from "../packages/hyperchart/src/runtime/generic/run_events.js";
-import { UserGateDelivery, type UserGateGiveUp } from "../packages/hyperchart/src/runner/user_gate_delivery.js";
+import {
+	createUserGateDelivery,
+	type UserGateDelivery,
+	type UserGateGiveUp,
+} from "../packages/hyperchart/src/runner/user_gate_delivery.js";
 
 function opened(seqId: number): UserInteractionOpenedLog {
 	return {
@@ -19,7 +23,7 @@ function opened(seqId: number): UserInteractionOpenedLog {
 	} as UserInteractionOpenedLog;
 }
 
-describe("UserGateDelivery", () => {
+describe("user gate delivery", () => {
 	const sent: Array<{ message: RunnerToHostMessage; peer: boolean }> = [];
 	const gaveUp: UserGateGiveUp[] = [];
 	let delivery: UserGateDelivery;
@@ -28,7 +32,7 @@ describe("UserGateDelivery", () => {
 		vi.useFakeTimers();
 		sent.length = 0;
 		gaveUp.length = 0;
-		delivery = new UserGateDelivery({
+		delivery = createUserGateDelivery({
 			runId: "run",
 			policy: { initialDelayMs: 1_000, maxDelayMs: 4_000, deadlineMs: 20_000 },
 			send: (message, peer) => sent.push({ message, peer: peer !== undefined }),
