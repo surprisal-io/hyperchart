@@ -534,17 +534,11 @@ describe("journal-native user interactions", () => {
 		const active = await withRunStorage(f.storage, () => acquireActiveUserInteraction(owned));
 		expect(active?.request.seqId).toBe(f.gateSeqId);
 		expect(
-			await withRunStorage(f.storage, () =>
-				claimUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a"),
-			),
+			withRunStorage(f.storage, () => claimUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a")),
 		).toBe(true);
-		await withRunStorage(f.storage, () =>
-			markUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a"),
-		);
+		withRunStorage(f.storage, () => markUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a"));
 		expect(
-			await withRunStorage(f.storage, () =>
-				hasUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a"),
-			),
+			withRunStorage(f.storage, () => hasUserInteractionReceipt(f.runId, "main", f.gateSeqId, "test", "session-a")),
 		).toBe(true);
 		const scanned = await withRunStorage(f.storage, () => scanOwnedOpenUserInteractions(owned));
 		expect(scanned[0]?.presentation).toBe("confirmed");

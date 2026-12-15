@@ -319,7 +319,7 @@ ${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/hypercharts/runs/<run-id>/
 | `status.json` | Pi runner | JSONL-backend v2 process state, current live `branchIds`, pid, heartbeat, exit, aggregate error; absent for PostgreSQL-backed runs |
 | PostgreSQL `hyperchart_run_status` | Pi runner + host | PostgreSQL-backed operational status with the same fields, one row per run |
 | journal `user_interaction/*` | sole runtime writer | rendered gate and validated external response facts |
-| `user-interactions/<branchId>/<seqId>/receipts/` | host | JSONL-backend non-semantic presentation claims and confirmations; PostgreSQL uses `hyperchart_presentation_receipt` rows instead |
+| `user-interactions/<branchId>/<seqId>/receipts/` | host | non-semantic presentation claims and confirmations |
 | `runner-control/user-responses/` | host + runtime | JSONL-backend attempt-fenced non-semantic command/acknowledgement mailbox; only the runtime writes a live journal. PostgreSQL uses `hyperchart_control` rows instead |
 | `sessions/<sanitized-branch-prefix>-<hash>/...` | Pi executor | collision-resistant branch/invocation-scoped agent sessions (no migration from the former unscoped layout) |
 | `sessions/steering/` | host + runner | branch-addressed steering queue routed only to the selected branch executor |

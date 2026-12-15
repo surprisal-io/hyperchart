@@ -36,7 +36,6 @@ import {
 	RUN_META_TABLE,
 	RUN_STATUS_TABLE,
 	CONTROL_TABLE,
-	RECEIPT_TABLE,
 } from "../../packages/hyperchart/src/runtime/generic/postgres_log_store.js";
 import {
 	CONTROL_VERSION,
@@ -224,7 +223,6 @@ afterAll(async () => {
 	await client.query(`DELETE FROM ${RUN_META_TABLE} WHERE run_id = ANY($1)`, [usedRunIds]).catch(() => {});
 	await client.query(`DELETE FROM ${RUN_STATUS_TABLE} WHERE run_id = ANY($1)`, [usedRunIds]).catch(() => {});
 	await client.query(`DELETE FROM ${CONTROL_TABLE} WHERE run_id = ANY($1)`, [usedRunIds]).catch(() => {});
-	await client.query(`DELETE FROM ${RECEIPT_TABLE} WHERE run_id = ANY($1)`, [usedRunIds]).catch(() => {});
 	await client.query("DELETE FROM hyperchart_test_claims WHERE run_id = ANY($1)", [usedRunIds]).catch(() => {});
 	await client.end();
 });
@@ -281,49 +279,6 @@ describePg("PostgresLogStore", () => {
 		await host.discardControlResult("req-1");
 		expect(await runner.listControlRequests()).toEqual([]);
 		expect(await host.readControlResult("req-1")).toBeUndefined();
-	});
-
-	it("keeps presentation receipts in hyperchart_presentation_receipt with a total publication order", async () => {
-		const runId = newRunId();
-		const a = await openReader(runId);
-		const b = await openReader(runId);
-		const key = {
-			subject: { kind: "user_interaction" as const, branchId: "main", seqId: 3 },
-			host: "pi",
-			sessionId: "s",
-		};
-		expect(await a.readPresentationReceipt(key)).toEqual({});
-		// Two presenters of one session race for the lease; exactly one wins.
-		const outcomes = await Promise.all([
-			a.claimPresentationReceipt(key, { payload: { state: "claimed", by: "a" }, now: 1_000, leaseUntil: 60_000 }),
-			b.claimPresentationReceipt(key, { payload: { state: "claimed", by: "b" }, now: 1_000, leaseUntil: 60_000 }),
-		]);
-		expect(outcomes.filter(Boolean)).toHaveLength(1);
-		const claimed = (await a.readPresentationReceipt(key)).claimed;
-		expect(claimed?.state).toBe("claimed");
-		expect(typeof claimed?.order).toBe("bigint");
-		// An expired lease is replaced and gets a later order.
-		expect(
-			await b.claimPresentationReceipt(key, {
-				payload: { state: "claimed", by: "late" },
-				now: 70_000,
-				leaseUntil: 80_000,
-			}),
-		).toBe(true);
-		const replaced = (await a.readPresentationReceipt(key)).claimed;
-		expect(replaced?.payload).toMatchObject({ by: "late" });
-		expect((replaced?.order ?? 0n) > (claimed?.order ?? 0n)).toBe(true);
-		// Confirmation is write-once and blocks further claims; other sessions are unaffected.
-		const confirmed = await a.confirmPresentationReceipt(key, { state: "confirmed", deliveredAt: "t1" });
-		expect((await b.confirmPresentationReceipt(key, { state: "confirmed", deliveredAt: "t2" })).payload).toEqual(
-			confirmed.payload,
-		);
-		expect(
-			await b.claimPresentationReceipt(key, { payload: { state: "claimed" }, now: 90_000, leaseUntil: 99_000 }),
-		).toBe(false);
-		expect((await a.readPresentationReceipt({ ...key, sessionId: "other" })).confirmed).toBeUndefined();
-		await a.removePresentationReceipt(key);
-		expect(await b.readPresentationReceipt(key)).toEqual({});
 	});
 
 	it("keeps operational run status in hyperchart_run_status outside the writer claim", async () => {

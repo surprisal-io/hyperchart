@@ -28,7 +28,7 @@ The [API index](api/README.md) lists every supported package entry point and the
 ├── user-interactions/
 │   └── <branchId>/
 │       └── <seqId>/
-│           └── receipts/        # filesystem backend only; presentation only, gates and answers are journal facts
+│           └── receipts/        # presentation only; gates and answers are journal facts
 └── sessions/
     ├── progress.json
     ├── steering/

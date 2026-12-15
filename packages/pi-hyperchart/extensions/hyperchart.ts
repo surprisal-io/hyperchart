@@ -490,6 +490,9 @@ class PiUserInteractionCoordinator {
 	start(): void {
 		this.stopTimer();
 		const ctx = this.currentContext();
+		if (currentRunLogStorage()?.kind !== "jsonl") {
+			return;
+		}
 		// Real Pi contexts always expose isIdle. Minimal extension-test contexts may not;
 		// those still receive the immediate scan without leaking a process-wide timer.
 		if (ctx === undefined || typeof ctx.isIdle !== "function") {
@@ -523,7 +526,7 @@ class PiUserInteractionCoordinator {
 
 	async beforeAgentStart(_userPrompt: string) {
 		const ctx = this.currentContext();
-		if (ctx === undefined) {
+		if (ctx === undefined || currentRunLogStorage()?.kind !== "jsonl") {
 			return undefined;
 		}
 		const active = await acquireActiveUserInteraction(interactionOwner(ctx));
@@ -583,7 +586,7 @@ class PiUserInteractionCoordinator {
 			compactPiUserInteraction(active);
 		} catch (error) {
 			this.pi.sendMessage(undeliverablePiGateMessage(active, error), { deliverAs: "followUp" });
-			await markUserInteractionReceipt(
+			markUserInteractionReceipt(
 				active.runId,
 				active.request.branchId,
 				active.request.seqId,
@@ -595,7 +598,7 @@ class PiUserInteractionCoordinator {
 		}
 
 		if (piSessionContainsUserInteraction(ctx, "hyperchart-user-request", active)) {
-			await markUserInteractionReceipt(
+			markUserInteractionReceipt(
 				active.runId,
 				active.request.branchId,
 				active.request.seqId,
@@ -618,13 +621,13 @@ class PiUserInteractionCoordinator {
 			}
 			if (
 				active.presentation === "pending" &&
-				!(await claimUserInteractionReceipt(
+				!claimUserInteractionReceipt(
 					active.runId,
 					active.request.branchId,
 					active.request.seqId,
 					"pi",
 					ctx.sessionManager.getSessionId(),
-				))
+				)
 			) {
 				return;
 			}
@@ -646,13 +649,13 @@ class PiUserInteractionCoordinator {
 
 		if (
 			active.presentation === "pending" &&
-			!(await claimUserInteractionReceipt(
+			!claimUserInteractionReceipt(
 				active.runId,
 				active.request.branchId,
 				active.request.seqId,
 				"pi",
 				ctx.sessionManager.getSessionId(),
-			))
+			)
 		) {
 			return;
 		}
@@ -668,7 +671,7 @@ class PiUserInteractionCoordinator {
 			}),
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
-		await markUserInteractionReceipt(
+		markUserInteractionReceipt(
 			active.runId,
 			active.request.branchId,
 			active.request.seqId,
@@ -706,8 +709,8 @@ function canonicalHostPath(path: string): string {
 
 function interactionOwner(ctx: HyperchartContext): UserInteractionOwner {
 	const storage = currentRunLogStorage();
-	if (storage === undefined) {
-		throw new Error("User interaction ownership requires a run storage scope");
+	if (storage?.kind !== "jsonl") {
+		throw new Error("User interaction ownership requires JSONL run storage");
 	}
 	return {
 		runsRoot: storage.rootDir,
@@ -717,8 +720,10 @@ function interactionOwner(ctx: HyperchartContext): UserInteractionOwner {
 	};
 }
 
+// Pi's user-gate presentation is currently JSONL-only. Terminal notifications
+// and their receipts work with either backend and must not enter that adapter.
 async function activePiUserInteraction(ctx: HyperchartContext): Promise<OwnedUserInteraction | undefined> {
-	return acquireActiveUserInteraction(interactionOwner(ctx));
+	return currentRunLogStorage()?.kind === "jsonl" ? acquireActiveUserInteraction(interactionOwner(ctx)) : undefined;
 }
 
 function interactionKey(active: OwnedUserInteraction): string {
@@ -726,6 +731,9 @@ function interactionKey(active: OwnedUserInteraction): string {
 }
 
 async function inspectOwnedUserInteractions(ctx: HyperchartContext) {
+	if (currentRunLogStorage()?.kind !== "jsonl") {
+		return { active: undefined, queued: [] };
+	}
 	const interactions = await scanOwnedOpenUserInteractions(interactionOwner(ctx));
 	const active = await acquireActiveUserInteraction(interactionOwner(ctx));
 	const activeKey = active === undefined ? undefined : interactionKey(active);
@@ -2176,7 +2184,7 @@ function waitForPiRunBoundary(result: RunStartResult, ctx: HyperchartContext): P
 					// Claim pins this coordinate, but do not confirm it here: the tool result has not
 					// yet been persisted/delivered. The settled scanner performs the visible send
 					// and confirmation, so a crash in this wait-return window remains recoverable.
-					await claimUserInteractionReceipt(
+					claimUserInteractionReceipt(
 						active.runId,
 						active.request.branchId,
 						active.request.seqId,

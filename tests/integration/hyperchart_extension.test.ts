@@ -398,9 +398,7 @@ describe("hyperchart extension", () => {
 		const runId = "ambiguous-resume";
 		const { runDir } = createRun(runId, projectDir, writeChart("ambiguous-resume"));
 		writeTwoBranchV2Log(runDir);
-		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
-		);
+		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
 		await expect(
 			registeredTool("hyperchart").execute(
 				"ambiguous-resume",
@@ -416,9 +414,7 @@ describe("hyperchart extension", () => {
 		const runId = "ambiguous-command-resume";
 		const { runDir } = createRun(runId, projectDir, writeChart("ambiguous-command-resume"));
 		writeTwoBranchV2Log(runDir);
-		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
-		);
+		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
 		const { ctx, notifications } = commandContext(projectDir);
 
 		await registeredCommand().handler(`resume ${runId}`, ctx);
@@ -439,9 +435,7 @@ describe("hyperchart extension", () => {
 		);
 		const { runDir } = createRun(runId, projectDir, chartPath);
 		writeTwoBranchFinalLog(runDir);
-		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
-		);
+		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
 		const command = registeredCommand();
 		const { ctx, notifications } = commandContext(projectDir);
 
@@ -456,8 +450,7 @@ describe("hyperchart extension", () => {
 			branchIds: ["experiment"],
 		});
 		await vi.waitFor(
-			async () =>
-				expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "complete" }),
+			async () => expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "complete" }),
 			{ timeout: 60_000 },
 		);
 		await registeredTool("hyperchart").execute(
@@ -608,9 +601,7 @@ describe("hyperchart extension", () => {
 			throw new Error("missing opened interaction");
 		}
 		expect(
-			await withRunStorage(testStorage(), () =>
-				hasUserInteractionReceipt(runId, "main", opened.seqId, "pi", "session-a"),
-			),
+			withRunStorage(testStorage(), () => hasUserInteractionReceipt(runId, "main", opened.seqId, "pi", "session-a")),
 		).toBe(true);
 	});
 
@@ -1062,10 +1053,7 @@ describe("hyperchart extension", () => {
 			commandContext(projectDir).ctx,
 		);
 
-		expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({
-			state: "stopped",
-			exitCode: 0,
-		});
+		expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "stopped", exitCode: 0 });
 		expect((result as { content: Array<{ text: string }> }).content[0]?.text).toContain(
 			"stoppable-run (marked stopped)",
 		);
@@ -1417,9 +1405,7 @@ describe("hyperchart extension", () => {
 		const runId = "branch-aware-inspect";
 		const { runDir } = createRun(runId, projectDir, writeChart("branch-aware-inspect"));
 		writeTwoBranchV2Log(runDir);
-		await withRunStorage(testStorage(), () =>
-			patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }),
-		);
+		await withRunStorage(testStorage(), () => patchRunStatus(runId, { branchIds: [], chartId: "demo", state: "stopped" }));
 		const tool = registeredTool("hyperchart");
 		const ctx = commandContext(projectDir).ctx;
 

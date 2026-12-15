@@ -696,7 +696,7 @@ function watchClaudeRunBoundary(runId: string, owner: UserInteractionOwner | und
 				if (active.presentation === "pending") {
 					// Pin only. The MCP tool result has not yet been delivered, so confirmation
 					// here would make a crash in the return window suppress recovery.
-					await claimUserInteractionReceipt(
+					claimUserInteractionReceipt(
 						active.runId,
 						active.request.branchId,
 						active.request.seqId,

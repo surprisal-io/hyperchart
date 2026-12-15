@@ -176,8 +176,8 @@ The Pi package adds files that are useful but not semantic history:
 | journal `gate/opened` | fully rendered host request event/payload/reply contract plus informational state input; `artifactOf()` payload leaves carry content read once from their accepted pins, recorded in `payloadArtifacts`; its record seqId is the external interaction identity |
 | journal `gate/resolved` | validated external input that directly completes the host gate |
 | journal `emit` | inert ordered domain event and resolved JSON payload appended with accepted completion |
-| `user-interactions/<branchId>/<seqId>/receipts/*.json` | non-semantic per-host/session presentation claims and confirmations (JSONL backend; PostgreSQL keeps them in `hyperchart_presentation_receipt`) |
-| `user-interactions/<branchId>/<seqId>/receipts/*.published` | internal immutable publication-order markers used only for cross-process presentation arbitration (JSONL backend; PostgreSQL uses the row's `publication_order`) |
+| `user-interactions/<branchId>/<seqId>/receipts/*.json` | non-semantic per-host/session presentation claims and confirmations |
+| `user-interactions/<branchId>/<seqId>/receipts/*.published` | internal immutable publication-order markers used only for cross-process presentation arbitration |
 | `runner-control/user-responses/{requests,results}/*.json` | attempt-fenced, non-semantic command/ack transport to the sole live runtime writer; journal facts remain authoritative. PostgreSQL keeps the same mailbox in `hyperchart_control` |
 | `sessions/progress.json` | optional branch-tagged agent progress summaries |
 | `sessions/<sanitized-branch-prefix>-<hash>/<actionUid>/<invocation>/` | collision-resistant branch-separated host conversation state and usage; there is no legacy-directory migration |
