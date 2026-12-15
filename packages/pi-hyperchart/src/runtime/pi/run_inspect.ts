@@ -5,7 +5,7 @@ import {
 	type SessionTranscriptReader,
 } from "@surprisal/hyperchart/inspect";
 import type { HyperchartRunInfo } from "@surprisal/hyperchart/host";
-import { readSessionProgress } from "@surprisal/hyperchart/sessions";
+import { readRunSessionProgress } from "@surprisal/hyperchart/sessions";
 import { resolve } from "node:path";
 import { readSessionTranscript } from "./session_transcript.js";
 
@@ -22,7 +22,7 @@ export function hyperchartRunFromRunId(
 export function createPiFileTranscriptReader(runId: string): SessionTranscriptReader {
 	const sessionsDir = resolve(resolveRunPaths(runId).runDir, "sessions");
 	return async (binding) => {
-		const session = Object.values(readSessionProgress(sessionsDir).sessions).find(
+		const session = Object.values((await readRunSessionProgress(runId)).sessions).find(
 			(candidate) => candidate.sessionId === binding.sessionId,
 		);
 		return readSessionTranscript(sessionsDir, session?.sessionFile, { limit: false });

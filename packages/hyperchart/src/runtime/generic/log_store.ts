@@ -14,7 +14,17 @@ import {
 } from "../../core/durable_events.js";
 import { actionUidKey } from "../../core/action_uid.js";
 import { actorLogicalOccurrencePath } from "../../core/actors.js";
-import type { StatePath } from "../../core/types.js";
+import type { ActionUID, StatePath } from "../../core/types.js";
+import {
+	applySessionProgressPatch,
+	readSessionProgressFile,
+	sessionProgressKey,
+	sessionProgressPath,
+	writeSessionProgressFile,
+	type HyperchartSessionProgress,
+	type HyperchartSessionProgressFile,
+	type SessionProgressPatch,
+} from "./session_progress.js";
 import {
 	applyRunStatusPatch,
 	readRunStatusFile,
@@ -767,6 +777,18 @@ export interface RunLogStore extends LogStore, CheckpointRepository {
 	 * journal writer claim, so status is deliberately outside that claim.
 	 */
 	patchRunStatus(patch: RunStatusPatch): Promise<HyperchartRunStatus>;
+	/** Operational per-session live progress; never part of durable history. */
+	readSessionProgress(): Promise<HyperchartSessionProgressFile>;
+	/**
+	 * Merge one session progress patch by (branchId, actionUid, effectId).
+	 * Operational state outside the journal writer claim.
+	 */
+	patchSessionProgress(
+		actionUid: ActionUID,
+		effectId: string,
+		patch: SessionProgressPatch,
+		branchId?: BranchId,
+	): Promise<HyperchartSessionProgress>;
 	/**
 	 * Runner control mailbox: attempt-fenced commands from hosts to the live runtime
 	 * and its acknowledgements. Transport only; journal facts stay authoritative.
@@ -1173,6 +1195,24 @@ export class JsonlLogStore implements RunLogStore {
 		writeRunStatusFile(path, next);
 		return next;
 	}
+	async readSessionProgress(): Promise<HyperchartSessionProgressFile> {
+		return readSessionProgressFile(this.sessionProgressFilePath());
+	}
+	async patchSessionProgress(
+		actionUid: ActionUID,
+		effectId: string,
+		patch: SessionProgressPatch,
+		branchId: BranchId = this.branchId,
+	): Promise<HyperchartSessionProgress> {
+		const path = this.sessionProgressFilePath();
+		const file = readSessionProgressFile(path);
+		const key = sessionProgressKey(actionUid, effectId, branchId);
+		const { next } = applySessionProgressPatch(actionUid, effectId, branchId, file.sessions[key], patch);
+		file.sessions[key] = next;
+		file.updatedAt = next.lastActivityAt;
+		writeSessionProgressFile(path, file);
+		return next;
+	}
 	async publishControlRequest(request: RunnerControlRequest): Promise<void> {
 		publishJsonExclusive(this.controlPath("requests", request.id), request);
 	}
@@ -1265,6 +1305,9 @@ export class JsonlLogStore implements RunLogStore {
 	}
 	private statusPath(): string {
 		return runStatusFilePath(dirname(this.journal.filePath));
+	}
+	private sessionProgressFilePath(): string {
+		return sessionProgressPath(join(dirname(this.journal.filePath), "sessions"));
 	}
 	private controlDir(): string {
 		return join(dirname(this.journal.filePath), "runner-control", "user-responses");

@@ -9,6 +9,8 @@ export type {
 	HyperchartSessionProgress,
 	HyperchartSessionProgressFile,
 	HyperchartSessionStatus,
+	SessionProgressPatch,
+	SessionProgressSink,
 } from "../runtime/generic/session_progress.js";
 export { createThrottledProgressWriter } from "../runtime/generic/session_progress.js";
 export type { StreamingProgressWriter } from "../runtime/generic/session_progress.js";
@@ -21,6 +23,7 @@ export {
 	isTerminalRunState,
 	markRunHeartbeat,
 	patchRunStatus,
+	readRunSessionProgress,
 	readRunStatus,
 	recoverStaleRunStatus,
 	runStatusPath,

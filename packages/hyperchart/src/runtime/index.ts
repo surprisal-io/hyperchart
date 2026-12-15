@@ -48,6 +48,8 @@ export {
 	JOURNAL_CHANNEL,
 	JOURNAL_TABLE,
 	PostgresLogStore,
+	SESSION_PROGRESS_CHANNEL,
+	SESSION_PROGRESS_TABLE,
 	readPostgresJournalPage,
 	decodePostgresJournalRow,
 	supportsSqlTransactions,

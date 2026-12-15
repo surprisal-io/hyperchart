@@ -1,7 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { resolveRunPaths, openRunLogStore, withRunStorage, type RunStorage } from "@surprisal/hyperchart/runtime";
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { openRunLogStore, withRunStorage, type RunStorage } from "@surprisal/hyperchart/runtime";
 import { getSelectListTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import {
 	SelectList,
@@ -14,11 +12,7 @@ import {
 import type { ChartAst } from "@surprisal/hyperchart/internal/core/types";
 import { JsonlLogStore, type RunHistoryStore } from "@surprisal/hyperchart/runtime";
 import { readBranchExecutionOverview } from "@surprisal/hyperchart/inspect";
-import {
-	readSessionProgress,
-	sessionProgressPath,
-	type HyperchartSessionProgress,
-} from "@surprisal/hyperchart/sessions";
+import type { HyperchartSessionProgress } from "@surprisal/hyperchart/sessions";
 import { hyperchartRunFromRunId } from "../runtime/pi/run_inspect.js";
 import { summarizeHyperchartProgress } from "@surprisal/hyperchart/host";
 import { buildRunView, type GraphRow, type RunView } from "./run_view.js";
@@ -161,17 +155,15 @@ export class RunWidget implements Component {
 	private progressPercent = 0;
 	private refreshError: string | undefined;
 	private disposed = false;
-	private lastStat = "";
-	private readonly timer: NodeJS.Timeout;
+	private lastVersion = "";
+	private readonly abort = new AbortController();
 
 	constructor(
 		private readonly tui: TUI,
 		private readonly theme: Theme,
 		private readonly opts: RunComponentOptions,
 	) {
-		this.timer = setInterval(() => void this.refresh().catch((cause) => this.handleRefreshError(cause)), 300);
-		this.timer.unref();
-		void this.refresh().catch((cause) => this.handleRefreshError(cause));
+		void this.watchLoop().catch((cause) => this.handleRefreshError(cause));
 	}
 
 	invalidate(): void {}
@@ -236,59 +228,76 @@ export class RunWidget implements Component {
 
 	dispose(): void {
 		this.disposed = true;
-		clearInterval(this.timer);
+		this.abort.abort();
 	}
 
-	private readonly refresh = AsyncLocalStorage.bind(async (): Promise<void> => {
-		if (this.disposed) {
-			return;
-		}
-		const progressPath = sessionProgressPath(
-			resolve(resolveRunPaths(this.opts.runId, this.opts.storage).runDir, "sessions"),
-		);
+	private readonly watchLoop = AsyncLocalStorage.bind(async (): Promise<void> => {
 		const branchId = this.opts.branchId ?? "main";
 		const store = await openRunLogStore(this.opts.runId, {
 			branchId,
+			access: "read",
 			...(this.opts.storage === undefined ? {} : { storage: this.opts.storage }),
 		});
 		try {
-			const status = await store.readRunStatus();
-			const stat = `${status?.updatedAt ?? 0}:${statKeyFor(progressPath)}`;
-			if (stat === this.lastStat && this.view !== undefined) {
-				return;
+			while (!this.disposed && !this.abort.signal.aborted) {
+				const wait = store.watchRunChange(["status", "sessions"], {
+					timeoutMs: 1_000,
+					signal: this.abort.signal,
+				});
+				try {
+					await this.refresh(store, branchId);
+				} catch (cause) {
+					this.handleRefreshError(cause);
+				}
+				try {
+					await wait.changed;
+				} catch {
+					if (this.disposed || this.abort.signal.aborted) {
+						return;
+					}
+				}
 			}
-			this.lastStat = stat;
-			const snapshot = await store.captureSnapshot(branchId);
-			const [execution, recordChunk, branches, recordCount] = await Promise.all([
-				readBranchExecutionOverview(this.opts.ast, branchId, store, snapshot),
-				store.readRecords({ snapshot }),
-				readRunWidgetBranchOverview(store),
-				store.countRecords(),
-			]);
-			const records = [...recordChunk.items].reverse();
-			const run = await (this.opts.storage === undefined
-				? hyperchartRunFromRunId(this.opts.runId, { ast: this.opts.ast, branchId })
-				: withRunStorage(this.opts.storage, () =>
-						hyperchartRunFromRunId(this.opts.runId, { ast: this.opts.ast, branchId }),
-					));
-			this.view = buildRunView(this.opts.ast, records, Date.now(), {
-				branchId,
-				...(run.runnerBranchIds === undefined ? {} : { runnerBranchIds: run.runnerBranchIds }),
-				branches: branches.items.map((branch) => ({ branchId: branch.branchId, headSeqId: branch.headSeqId })),
-				branchCount: branches.totalCount,
-				recordCount,
-				execution,
-			});
-			this.progress = readSessionProgress(
-				resolve(resolveRunPaths(this.opts.runId, this.opts.storage).runDir, "sessions"),
-			).sessions;
-			this.progressPercent = summarizeHyperchartProgress(run).pct;
-			this.refreshError = undefined;
-			this.tui.requestRender();
 		} finally {
 			await store.close();
 		}
 	});
+
+	private async refresh(store: Awaited<ReturnType<typeof openRunLogStore>>, branchId: string): Promise<void> {
+		if (this.disposed) {
+			return;
+		}
+		const [status, progressFile] = await Promise.all([store.readRunStatus(), store.readSessionProgress()]);
+		const version = `${status?.updatedAt ?? 0}:${progressFile.updatedAt}`;
+		if (version === this.lastVersion && this.view !== undefined) {
+			return;
+		}
+		this.lastVersion = version;
+		const snapshot = await store.captureSnapshot(branchId);
+		const [execution, recordChunk, branches, recordCount] = await Promise.all([
+			readBranchExecutionOverview(this.opts.ast, branchId, store, snapshot),
+			store.readRecords({ snapshot }),
+			readRunWidgetBranchOverview(store),
+			store.countRecords(),
+		]);
+		const records = [...recordChunk.items].reverse();
+		const run = await (this.opts.storage === undefined
+			? hyperchartRunFromRunId(this.opts.runId, { ast: this.opts.ast, branchId })
+			: withRunStorage(this.opts.storage, () =>
+					hyperchartRunFromRunId(this.opts.runId, { ast: this.opts.ast, branchId }),
+				));
+		this.view = buildRunView(this.opts.ast, records, Date.now(), {
+			branchId,
+			...(run.runnerBranchIds === undefined ? {} : { runnerBranchIds: run.runnerBranchIds }),
+			branches: branches.items.map((branch) => ({ branchId: branch.branchId, headSeqId: branch.headSeqId })),
+			branchCount: branches.totalCount,
+			recordCount,
+			execution,
+		});
+		this.progress = progressFile.sessions;
+		this.progressPercent = summarizeHyperchartProgress(run).pct;
+		this.refreshError = undefined;
+		this.tui.requestRender();
+	}
 
 	private handleRefreshError(cause: unknown): void {
 		if (this.disposed) {
@@ -416,15 +425,6 @@ function formatDuration(ms: number): string {
 		return `${Math.floor(ms / 1_000)}s`;
 	}
 	return `${Math.floor(ms / 60_000)}m${Math.floor((ms % 60_000) / 1_000)}s`;
-}
-
-function statKeyFor(path: string): string {
-	try {
-		const stat = statSync(path);
-		return `${stat.mtimeMs}:${stat.size}`;
-	} catch {
-		return "missing";
-	}
 }
 
 function joinParts(parts: Array<string | undefined>): string {

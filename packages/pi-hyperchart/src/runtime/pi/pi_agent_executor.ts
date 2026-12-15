@@ -38,7 +38,11 @@ import { loadAgentDefinition, resolvePiSubagentDefinitionDirs, type AgentDefinit
 import { createFinishTool, type CompletionSink, stopAfterRejectedFinish, validateFinishParams } from "./finish_tool.js";
 import { samplingParamsExtension } from "./sampling_params.js";
 import { strictFinishExtension } from "./strict_finish.js";
-import { createThrottledProgressWriter, updateSessionProgress } from "@surprisal/hyperchart/sessions";
+import {
+	createThrottledProgressWriter,
+	updateSessionProgress,
+	type SessionProgressSink,
+} from "@surprisal/hyperchart/sessions";
 
 export { buildSessionPlan, shouldRecoverRestoredFinish, validateDeclaredReadPaths };
 export type { SessionPlan };
@@ -101,6 +105,7 @@ type PiExecutorOptionsBase = {
 	extensionPolicy?: PiExtensionPolicy;
 	definitionDirs?: string[];
 	sessionsDir: string;
+	sessionProgress?: SessionProgressSink;
 	branchId: string;
 	modelRuntime: ModelRuntime;
 	defaultModel?: string;
@@ -666,7 +671,7 @@ export class PiAgentExecutor implements AgentExecutor {
 		let toolCount = 0;
 		let tokenCount = 0;
 		const stream = createThrottledProgressWriter(
-			this.options.sessionsDir,
+			this.options.sessionProgress ?? this.options.sessionsDir,
 			effect.actionUid,
 			definition.name,
 			effect.id,
@@ -750,6 +755,12 @@ export class PiAgentExecutor implements AgentExecutor {
 	}
 
 	private updateProgress(effect: AgentEffect, patch: Parameters<typeof updateSessionProgress>[2]): void {
+		if (this.options.sessionProgress !== undefined) {
+			void this.options.sessionProgress
+				.patchSessionProgress(effect.actionUid, effect.id, patch, this.options.branchId)
+				.catch(() => {});
+			return;
+		}
 		updateSessionProgress(this.options.sessionsDir, effect.actionUid, patch, effect.id, this.options.branchId);
 	}
 

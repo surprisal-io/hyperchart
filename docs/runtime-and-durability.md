@@ -176,7 +176,7 @@ The Pi package adds files that are useful but not semantic history:
 | journal `gate/resolved` | validated external input that directly completes the host gate |
 | journal `emit` | inert ordered domain event and resolved JSON payload appended with accepted completion |
 | `runner-control/user-responses/{requests,results}/*.json` | attempt-fenced, non-semantic command/ack transport to the sole live runtime writer; journal facts remain authoritative. PostgreSQL keeps the same mailbox in `hyperchart_control` |
-| `sessions/progress.json` | optional branch-tagged agent progress summaries |
+| `sessions/progress.json` (or `hyperchart_session_progress` in PostgreSQL) | operational per-invocation agent progress summaries written atomically (temp+rename on JSONL, UPSERT + NOTIFY on PostgreSQL) and read through `RunLogStore` |
 | `sessions/<sanitized-branch-prefix>-<hash>/<actionUid>/<invocation>/` | collision-resistant branch-separated host conversation state and usage; there is no legacy-directory migration |
 | `control/` (or `hyperchart_control` in PostgreSQL) | attempt-fenced runner control mailbox for user-gate responses, live branch moves, and live session steering |
 

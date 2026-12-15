@@ -29,7 +29,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 	if (agentDir === undefined) {
 		throw new Error(`Invalid hyperchart runner config: ${configPath} (agentDir is required)`);
 	}
-	await runHyperchartRunner(config, async ({ config: runnerConfig, schemaRegistry, sessionsDir }) => {
+	await runHyperchartRunner(config, async ({ config: runnerConfig, schemaRegistry, sessionsDir, sessionProgress }) => {
 		const modelRuntime = await createModelRuntime(agentDir);
 		return new PiAgentExecutor({
 			workDir: runnerConfig.workDir,
@@ -38,6 +38,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 			definitionDirs: resolvePiSubagentDefinitionDirs(runnerConfig.projectDir, agentDir, runnerConfig.chartPath),
 			modelRuntime,
 			sessionsDir,
+			sessionProgress,
 			branchId: runnerConfig.branchId,
 			...(runnerConfig.defaultModel === undefined ? {} : { defaultModel: runnerConfig.defaultModel }),
 			...(runnerConfig.modelRoles === undefined ? {} : { modelRoles: runnerConfig.modelRoles }),
