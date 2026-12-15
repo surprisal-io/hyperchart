@@ -50,8 +50,8 @@ import {
 	isPidAlive,
 	isRunLive,
 	patchRunStatus,
+	readRunSessionProgress,
 	readRunStatus,
-	readSessionProgress,
 	type HyperchartRunStatus,
 } from "@surprisal/hyperchart/sessions";
 import { claudeHostPaths, claudeRunsRoot, claudeUserChartsDir } from "../claude/paths.js";
@@ -86,9 +86,9 @@ const cwdField = {
 	cwd: z.string().optional().describe("Working directory override; defaults to the session working directory"),
 };
 
-function fileTranscriptReader(sessionsDir: string): SessionTranscriptReader {
+function fileTranscriptReader(runId: string, sessionsDir: string): SessionTranscriptReader {
 	return async (binding) => {
-		const session = Object.values(readSessionProgress(sessionsDir).sessions).find(
+		const session = Object.values((await readRunSessionProgress(runId)).sessions).find(
 			(candidate) => candidate.sessionId === binding.sessionId,
 		);
 		return readNeutralSessionTranscript(sessionsDir, session?.sessionFile, { limit: false });
@@ -625,7 +625,7 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 				const meta = await loadRunMeta(runId);
 				const sessionsDir = resolve(resolveRunPaths(runId).runDir, "sessions");
 				const agentDefaults = createClaudeAgentDefaultsResolver(meta.workDir, meta.chartPath);
-				const readTranscript = fileTranscriptReader(sessionsDir);
+				const readTranscript = fileTranscriptReader(runId, sessionsDir);
 				const { url } = await openRunInspector({
 					runId: runId,
 					historyDataSource: await createRunInspectorDataSource(runId, { readTranscript }),

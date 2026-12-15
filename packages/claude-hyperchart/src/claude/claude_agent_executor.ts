@@ -47,6 +47,7 @@ import {
 	readSessionProgress,
 	sessionProgressKey,
 	updateSessionProgress,
+	type SessionProgressSink,
 } from "@surprisal/hyperchart/sessions";
 import { createNeutralTranscriptWriter, type NeutralTranscriptWriter } from "./transcript_writer.js";
 import { resolveClaudeSubagentDefinitionDirs } from "./agent_definitions.js";
@@ -65,6 +66,7 @@ export type ClaudeExecutorOptions = {
 	/** Repository/project directory that owns the run. */
 	projectDir?: string;
 	sessionsDir: string;
+	sessionProgress?: SessionProgressSink;
 	branchId: string;
 	definitionDirs?: string[];
 	defaultModel?: string;
@@ -275,9 +277,12 @@ export class ClaudeAgentExecutor implements AgentExecutor {
 		if (this.isStopped(key, generation)) {
 			return;
 		}
-		const previousProgress = readSessionProgress(this.options.sessionsDir).sessions[
-			sessionProgressKey(effect.actionUid, effect.id, this.options.branchId)
-		];
+		const progressFile =
+			this.options.sessionProgress !== undefined
+				? await this.options.sessionProgress.readSessionProgress()
+				: readSessionProgress(this.options.sessionsDir);
+		const previousProgress =
+			progressFile.sessions[sessionProgressKey(effect.actionUid, effect.id, this.options.branchId)];
 		this.updateProgress(effect, {
 			actionName: effect.action.name,
 			status: "starting",
@@ -368,6 +373,7 @@ export class ClaudeAgentExecutor implements AgentExecutor {
 			workDir: this.options.workDir,
 			projectDir: this.options.projectDir ?? this.options.workDir,
 			sessionsDir: this.options.sessionsDir,
+			...(this.options.sessionProgress === undefined ? {} : { sessionProgress: this.options.sessionProgress }),
 			branchId: this.options.branchId,
 			sessionDir: dir,
 			...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
@@ -442,6 +448,12 @@ export class ClaudeAgentExecutor implements AgentExecutor {
 	}
 
 	private updateProgress(effect: AgentEffect, patch: Parameters<typeof updateSessionProgress>[2]): void {
+		if (this.options.sessionProgress !== undefined) {
+			void this.options.sessionProgress
+				.patchSessionProgress(effect.actionUid, effect.id, patch, this.options.branchId)
+				.catch(() => {});
+			return;
+		}
 		updateSessionProgress(this.options.sessionsDir, effect.actionUid, patch, effect.id, this.options.branchId);
 	}
 
@@ -529,6 +541,7 @@ type ClaudeSessionOptions = {
 	workDir: string;
 	projectDir: string;
 	sessionsDir: string;
+	sessionProgress?: SessionProgressSink;
 	branchId: string;
 	sessionDir: string;
 	schemaRegistry?: SchemaRegistry;
@@ -559,7 +572,7 @@ class ClaudeSession {
 
 	constructor(private readonly options: ClaudeSessionOptions) {
 		this.stream = createThrottledProgressWriter(
-			options.sessionsDir,
+			options.sessionProgress ?? options.sessionsDir,
 			options.effect.actionUid,
 			options.definition.name,
 			options.effect.id,
@@ -870,6 +883,12 @@ class ClaudeSession {
 
 	private updateProgress(patch: Parameters<typeof updateSessionProgress>[2]): void {
 		if (this.muted) {
+			return;
+		}
+		if (this.options.sessionProgress !== undefined) {
+			void this.options.sessionProgress
+				.patchSessionProgress(this.options.effect.actionUid, this.options.effect.id, patch, this.options.branchId)
+				.catch(() => {});
 			return;
 		}
 		updateSessionProgress(

@@ -1316,6 +1316,48 @@ describePg("PostgresLogStore", () => {
 		await listener.end();
 		expect(received).toEqual([`${runId}:1`, `${runId}:2`]);
 	});
+
+	it("stores session progress in hyperchart_session_progress, wakes watchRunChange(['sessions']) via NOTIFY, and cleans up on deleteRunData", async () => {
+		const runId = newRunId();
+		const writer = await openWriter(runId);
+		const reader = await openReader(runId);
+		await writer.initializeRootBranch();
+
+		expect(await reader.readSessionProgress()).toEqual({ version: 1, updatedAt: 0, sessions: {} });
+
+		const actionUid = { chart: "chart", state: "work", action: "agent" };
+		const effectId = "chart:work:agent:1:2";
+		const wait = reader.watchRunChange(["sessions"], { timeoutMs: 5_000 });
+		const startedAt = Date.now();
+		await writer.patchSessionProgress(
+			actionUid,
+			effectId,
+			{ actionName: "worker", status: "running", turnCount: 1, currentTool: "read" },
+			"main",
+		);
+		await wait.changed;
+		expect(Date.now() - startedAt).toBeLessThan(4_000);
+
+		await writer.patchSessionProgress(
+			actionUid,
+			effectId,
+			{ currentTool: undefined, toolCount: 1, status: "completed", completedAt: Date.now() },
+			"main",
+		);
+		const progress = await reader.readSessionProgress();
+		const entry = progress.sessions["main:chart:work:agent:invoke:2"];
+		expect(entry).toMatchObject({
+			actionName: "worker",
+			status: "completed",
+			turnCount: 1,
+			toolCount: 1,
+		});
+		expect(entry?.currentTool).toBeUndefined();
+		expect(progress.updatedAt).toBeGreaterThan(0);
+
+		await writer.deleteRunData();
+		expect(await reader.readSessionProgress()).toEqual({ version: 1, updatedAt: 0, sessions: {} });
+	});
 });
 
 describePg("PostgresLogStore schema creation", () => {

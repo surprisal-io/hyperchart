@@ -66,6 +66,7 @@ import {
 } from "../runtime/generic/runner_control.js";
 import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
 import type { AgentExecutor } from "../runtime/generic/agent_executor.js";
+import type { SessionProgressSink } from "../runtime/generic/session_progress.js";
 import { errorMessage, extractErrorCode } from "../utils/errors.js";
 
 import type { BranchFailure, BranchFailureKind } from "../execution/run_outcome.js";
@@ -116,6 +117,8 @@ export type ExecutorContext = {
 	ast: ChartAst;
 	schemaRegistry: SchemaRegistry;
 	sessionsDir: string;
+	/** Operational session-progress store backed by the run's configured storage. */
+	sessionProgress: SessionProgressSink;
 };
 
 export type RunnerBranchOutcome = Readonly<{
@@ -1189,6 +1192,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				ast: this.ast,
 				schemaRegistry: this.schemaRegistry,
 				sessionsDir: this.sessionsDir,
+				sessionProgress: this.rootStore,
 			});
 		} catch (error) {
 			entry.ready.resolve();
@@ -1339,6 +1343,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				ast: this.ast,
 				schemaRegistry: this.schemaRegistry,
 				sessionsDir: this.sessionsDir,
+				sessionProgress: this.rootStore,
 			});
 		} catch (error) {
 			entry.ready.resolve();

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { actionUidKey } from "../../core/action_uid.js";
 import type { ActionUID } from "../../core/types.js";
 import type { BranchId } from "../../core/durable_events.js";
@@ -55,7 +55,10 @@ export function sessionProgressPath(sessionsDir: string): string {
 }
 
 export function readSessionProgress(sessionsDir: string): HyperchartSessionProgressFile {
-	const file = sessionProgressPath(sessionsDir);
+	return readSessionProgressFile(sessionProgressPath(sessionsDir));
+}
+
+export function readSessionProgressFile(file: string): HyperchartSessionProgressFile {
 	if (!existsSync(file)) {
 		return emptyProgress();
 	}
@@ -71,11 +74,28 @@ export function readSessionProgress(sessionsDir: string): HyperchartSessionProgr
 	}
 }
 
-type SessionProgressPatch = {
+export function writeSessionProgressFile(file: string, progress: HyperchartSessionProgressFile): void {
+	mkdirSync(dirname(file), { recursive: true });
+	const temp = join(dirname(file), `.progress.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`);
+	writeFileSync(temp, `${JSON.stringify(progress, null, 2)}\n`, "utf8");
+	renameSync(temp, file);
+}
+
+export type SessionProgressPatch = {
 	[K in keyof Omit<HyperchartSessionProgress, "actionKey" | "actionUid">]?:
 		| Omit<HyperchartSessionProgress, "actionKey" | "actionUid">[K]
 		| undefined;
 };
+
+export type SessionProgressSink = Readonly<{
+	readSessionProgress(): Promise<HyperchartSessionProgressFile>;
+	patchSessionProgress(
+		actionUid: ActionUID,
+		effectId: string,
+		patch: SessionProgressPatch,
+		branchId?: BranchId,
+	): Promise<HyperchartSessionProgress>;
+}>;
 
 export function sessionProgressKey(actionUid: ActionUID, effectId: string, branchId: BranchId = "main"): string {
 	const actionKey = actionUidKey(actionUid);
@@ -86,23 +106,21 @@ export function sessionProgressKey(actionUid: ActionUID, effectId: string, branc
 	return `${branchId}:${actionKey}:invoke:${invokeSeqId}`;
 }
 
-export function updateSessionProgress(
-	sessionsDir: string,
+export function applySessionProgressPatch(
 	actionUid: ActionUID,
-	patch: SessionProgressPatch,
 	effectId: string,
-	branchId: BranchId = "main",
-): void {
+	branchId: BranchId,
+	previous: HyperchartSessionProgress | undefined,
+	patch: SessionProgressPatch,
+	now = Date.now(),
+): { key: string; next: HyperchartSessionProgress } {
 	const actionKey = actionUidKey(actionUid);
 	const visit = visitFromEffectId(actionKey, effectId);
 	const invokeSeqId = seqIdFromEffectId(actionKey, effectId);
 	if (visit === undefined || invokeSeqId === undefined) {
 		throw new Error(`Invalid durable agent effect id: ${effectId}`);
 	}
-	const progressKey = sessionProgressKey(actionUid, effectId, branchId);
-	const file = readSessionProgress(sessionsDir);
-	const now = Date.now();
-	const previous = file.sessions[progressKey];
+	const key = sessionProgressKey(actionUid, effectId, branchId);
 	const completedAt = valueFor("completedAt", patch, previous);
 	const sessionFile = valueFor("sessionFile", patch, previous);
 	const sessionId = valueFor("sessionId", patch, previous);
@@ -150,60 +168,82 @@ export function updateSessionProgress(
 		...(lastMessage === undefined ? {} : { lastMessage }),
 		...(error === undefined ? {} : { error }),
 	};
-	file.sessions[progressKey] = next;
-	file.updatedAt = now;
-	writeFileSync(sessionProgressPath(sessionsDir), `${JSON.stringify(file, null, 2)}\n`, "utf8");
+	return { key, next };
+}
+
+export function updateSessionProgress(
+	sessionsDir: string,
+	actionUid: ActionUID,
+	patch: SessionProgressPatch,
+	effectId: string,
+	branchId: BranchId = "main",
+): void {
+	const path = sessionProgressPath(sessionsDir);
+	const file = readSessionProgressFile(path);
+	const key = sessionProgressKey(actionUid, effectId, branchId);
+	const { next } = applySessionProgressPatch(actionUid, effectId, branchId, file.sessions[key], patch);
+	file.sessions[key] = next;
+	file.updatedAt = next.lastActivityAt;
+	writeSessionProgressFile(path, file);
+}
+
+export function emptySessionProgress(): HyperchartSessionProgressFile {
+	return { version: 1, updatedAt: 0, sessions: {} };
 }
 
 function emptyProgress(): HyperchartSessionProgressFile {
-	return { version: 1, updatedAt: 0, sessions: {} };
+	return emptySessionProgress();
+}
+
+export function normalizeSessionProgressEntry(entry: unknown): HyperchartSessionProgress | undefined {
+	if (!isRecord(entry) || !isActionUid(entry.actionUid)) {
+		return undefined;
+	}
+	const status = parseStatus(entry.status);
+	const invokeSeqId = positiveInteger(entry.invokeSeqId);
+	const visit = positiveInteger(entry.visit);
+	if (status === undefined || invokeSeqId === undefined || visit === undefined) {
+		return undefined;
+	}
+	return {
+		actionKey: typeof entry.actionKey === "string" ? entry.actionKey : actionUidKey(entry.actionUid),
+		actionUid: entry.actionUid,
+		branchId: typeof entry.branchId === "string" ? entry.branchId : "main",
+		invokeSeqId,
+		visit,
+		actionName: typeof entry.actionName === "string" ? entry.actionName : entry.actionUid.action,
+		status,
+		startedAt: typeof entry.startedAt === "number" ? entry.startedAt : 0,
+		lastActivityAt: typeof entry.lastActivityAt === "number" ? entry.lastActivityAt : 0,
+		...(typeof entry.completedAt === "number" ? { completedAt: entry.completedAt } : {}),
+		...(typeof entry.sessionFile === "string" ? { sessionFile: entry.sessionFile } : {}),
+		...(typeof entry.sessionId === "string" ? { sessionId: entry.sessionId } : {}),
+		...(typeof entry.sessionAttempt === "number" ? { sessionAttempt: entry.sessionAttempt } : {}),
+		...(typeof entry.role === "string" ? { role: entry.role } : {}),
+		...(typeof entry.model === "string" ? { model: entry.model } : {}),
+		...(typeof entry.thinking === "string" ? { thinking: entry.thinking } : {}),
+		...(typeof entry.toolset === "string" ? { toolset: entry.toolset } : {}),
+		...(isStringArray(entry.tools) ? { tools: entry.tools } : {}),
+		turnCount: typeof entry.turnCount === "number" ? entry.turnCount : 0,
+		toolCount: typeof entry.toolCount === "number" ? entry.toolCount : 0,
+		...(typeof entry.tokenCount === "number" ? { tokenCount: entry.tokenCount } : {}),
+		...(typeof entry.currentTool === "string" ? { currentTool: entry.currentTool } : {}),
+		...(typeof entry.currentToolArgs === "string" ? { currentToolArgs: entry.currentToolArgs } : {}),
+		...(typeof entry.currentToolStartedAt === "number" ? { currentToolStartedAt: entry.currentToolStartedAt } : {}),
+		...(typeof entry.currentText === "string" ? { currentText: entry.currentText } : {}),
+		...(typeof entry.currentReasoning === "string" ? { currentReasoning: entry.currentReasoning } : {}),
+		...(typeof entry.lastMessage === "string" ? { lastMessage: entry.lastMessage } : {}),
+		...(typeof entry.error === "string" ? { error: entry.error } : {}),
+	};
 }
 
 function normalizeSessions(value: Record<string, unknown>): Record<string, HyperchartSessionProgress> {
 	const out: Record<string, HyperchartSessionProgress> = {};
 	for (const [key, entry] of Object.entries(value)) {
-		if (!isRecord(entry)) {
-			continue;
+		const normalized = normalizeSessionProgressEntry(entry);
+		if (normalized !== undefined) {
+			out[key] = normalized;
 		}
-		if (!isActionUid(entry.actionUid)) {
-			continue;
-		}
-		const status = parseStatus(entry.status);
-		const invokeSeqId = positiveInteger(entry.invokeSeqId);
-		const visit = positiveInteger(entry.visit);
-		if (status === undefined || invokeSeqId === undefined || visit === undefined) {
-			continue;
-		}
-		out[key] = {
-			actionKey: typeof entry.actionKey === "string" ? entry.actionKey : actionUidKey(entry.actionUid),
-			actionUid: entry.actionUid,
-			branchId: typeof entry.branchId === "string" ? entry.branchId : "main",
-			invokeSeqId,
-			visit,
-			actionName: typeof entry.actionName === "string" ? entry.actionName : entry.actionUid.action,
-			status,
-			startedAt: typeof entry.startedAt === "number" ? entry.startedAt : 0,
-			lastActivityAt: typeof entry.lastActivityAt === "number" ? entry.lastActivityAt : 0,
-			...(typeof entry.completedAt === "number" ? { completedAt: entry.completedAt } : {}),
-			...(typeof entry.sessionFile === "string" ? { sessionFile: entry.sessionFile } : {}),
-			...(typeof entry.sessionId === "string" ? { sessionId: entry.sessionId } : {}),
-			...(typeof entry.sessionAttempt === "number" ? { sessionAttempt: entry.sessionAttempt } : {}),
-			...(typeof entry.role === "string" ? { role: entry.role } : {}),
-			...(typeof entry.model === "string" ? { model: entry.model } : {}),
-			...(typeof entry.thinking === "string" ? { thinking: entry.thinking } : {}),
-			...(typeof entry.toolset === "string" ? { toolset: entry.toolset } : {}),
-			...(isStringArray(entry.tools) ? { tools: entry.tools } : {}),
-			turnCount: typeof entry.turnCount === "number" ? entry.turnCount : 0,
-			toolCount: typeof entry.toolCount === "number" ? entry.toolCount : 0,
-			...(typeof entry.tokenCount === "number" ? { tokenCount: entry.tokenCount } : {}),
-			...(typeof entry.currentTool === "string" ? { currentTool: entry.currentTool } : {}),
-			...(typeof entry.currentToolArgs === "string" ? { currentToolArgs: entry.currentToolArgs } : {}),
-			...(typeof entry.currentToolStartedAt === "number" ? { currentToolStartedAt: entry.currentToolStartedAt } : {}),
-			...(typeof entry.currentText === "string" ? { currentText: entry.currentText } : {}),
-			...(typeof entry.currentReasoning === "string" ? { currentReasoning: entry.currentReasoning } : {}),
-			...(typeof entry.lastMessage === "string" ? { lastMessage: entry.lastMessage } : {}),
-			...(typeof entry.error === "string" ? { error: entry.error } : {}),
-		};
 	}
 	return out;
 }
@@ -276,7 +316,7 @@ export type StreamingProgressWriter = {
  * most every 250ms, so live views stay fresh without a write per token.
  */
 export function createThrottledProgressWriter(
-	sessionsDir: string,
+	target: string | SessionProgressSink,
 	actionUid: ActionUID,
 	actionName: string,
 	effectId: string,
@@ -295,18 +335,17 @@ export function createThrottledProgressWriter(
 	const publish = () => {
 		clearTimer();
 		lastWrite = Date.now();
-		updateSessionProgress(
-			sessionsDir,
-			actionUid,
-			{
-				actionName,
-				status: "running",
-				currentText: currentText.length === 0 ? undefined : currentText.slice(-32_000),
-				currentReasoning: currentReasoning.length === 0 ? undefined : currentReasoning.slice(-32_000),
-			},
-			effectId,
-			branchId,
-		);
+		const patch: SessionProgressPatch = {
+			actionName,
+			status: "running",
+			currentText: currentText.length === 0 ? undefined : currentText.slice(-32_000),
+			currentReasoning: currentReasoning.length === 0 ? undefined : currentReasoning.slice(-32_000),
+		};
+		if (typeof target === "string") {
+			updateSessionProgress(target, actionUid, patch, effectId, branchId);
+		} else {
+			void target.patchSessionProgress(actionUid, effectId, patch, branchId).catch(() => {});
+		}
 	};
 	const schedule = () => {
 		const wait = 250 - (Date.now() - lastWrite);

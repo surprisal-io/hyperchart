@@ -113,7 +113,7 @@ export class RunnerControlUnavailableError extends Error {
 }
 
 /** Operational run facts a waiter can be woken for. */
-export type RunChangeTopic = "status" | "control";
+export type RunChangeTopic = "status" | "control" | "sessions";
 
 export type WaitForRunChangeOptions = Readonly<{
 	/** Fallback wake-up when no change notification arrives; never trust notifications alone. */

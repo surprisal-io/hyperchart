@@ -1,5 +1,6 @@
 import { openRunLogStore } from "./log_store_factory.js";
 import { resolveRunPaths, type RunStorage } from "./run_paths.js";
+import type { HyperchartSessionProgressFile } from "./session_progress.js";
 import {
 	defaultFailedTerminalNotificationPayload,
 	isRunLive,
@@ -37,6 +38,19 @@ export async function readRunStatus(runId: string, storage?: RunStorage): Promis
 	const store = await openRunLogStore(runId, { access: "read", ...(storage === undefined ? {} : { storage }) });
 	try {
 		return await store.readRunStatus();
+	} finally {
+		await store.close();
+	}
+}
+
+/** Read operational per-session progress through the configured storage backend. */
+export async function readRunSessionProgress(
+	runId: string,
+	storage?: RunStorage,
+): Promise<HyperchartSessionProgressFile> {
+	const store = await openRunLogStore(runId, { access: "read", ...(storage === undefined ? {} : { storage }) });
+	try {
+		return await store.readSessionProgress();
 	} finally {
 		await store.close();
 	}

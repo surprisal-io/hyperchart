@@ -19,7 +19,7 @@ import { BranchExecution, type BranchExecutionOverview } from "../execution/bran
 import { loadRunMeta, type RunMeta } from "../runtime/generic/run_dir.js";
 import { readRunStatus } from "../runtime/generic/run_status.js";
 import { readRunnerConfig } from "../runner/runner_main.js";
-import { readSessionProgress, sessionProgressKey } from "../runtime/generic/session_progress.js";
+import { sessionProgressKey, type HyperchartSessionProgressFile } from "../runtime/generic/session_progress.js";
 
 export type InvocationTranscriptBinding = Readonly<{ sessionId: string }>;
 
@@ -93,6 +93,7 @@ export async function hyperchartRunFromRunId(
 	let projection: BranchProjection | undefined;
 	let broken: ReplayBrokenRecord | undefined;
 	const replayWarnings: string[] = [];
+	let rawSessionProgress: HyperchartSessionProgressFile;
 	const store = await openRunLogStore(runId, {
 		access: "read",
 		branchId,
@@ -124,20 +125,20 @@ export async function hyperchartRunFromRunId(
 				throw error;
 			}
 		}
-		const [recordChunk, branchChunk] = await Promise.all([
+		const [recordChunk, branchChunk, progressFile] = await Promise.all([
 			syntheticEmptyBranch
 				? Promise.resolve({ snapshot, items: [] as readonly DurableLogRecord[] })
 				: store.readRecords({ snapshot }),
 			store.listBranches(),
+			store.readSessionProgress(),
 		]);
 		records = [...recordChunk.items].reverse();
 		initialBranches = branchChunk;
 		branches = branchChunk.items;
+		rawSessionProgress = progressFile;
 	} finally {
 		await store.close();
 	}
-	const sessionsDir = resolve(absoluteRunDir, "sessions");
-	const rawSessionProgress = readSessionProgress(sessionsDir);
 	const branchSessionProgress = {
 		...rawSessionProgress,
 		sessions: Object.fromEntries(
@@ -240,9 +241,9 @@ export async function hyperchartRunOverviewFromRunId(
 }
 
 function currentSessionProgress(
-	progress: ReturnType<typeof readSessionProgress>,
+	progress: HyperchartSessionProgressFile,
 	projection: BranchProjection,
-): ReturnType<typeof readSessionProgress> {
+): HyperchartSessionProgressFile {
 	const pendingInvokes = new Set(projection.pendingActions.map((pending) => pending.invokeSeqId));
 	const retainedSessionIds = new Set(Object.values(projection.sessions));
 	const latestByAction = new Map<string, number>();
@@ -382,7 +383,7 @@ function withoutMessages(session: NonNullable<HyperchartRunInfo["states"][number
 
 async function sessionProgressWithVisitTranscripts(
 	records: readonly DurableLogRecord[],
-	progress: ReturnType<typeof readSessionProgress>,
+	progress: HyperchartSessionProgressFile,
 	readTranscript: SessionTranscriptReader,
 ) {
 	const invocations = agentInvocationsByAction(records);

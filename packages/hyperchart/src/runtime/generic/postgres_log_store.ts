@@ -41,7 +41,16 @@ import {
 	type OpaqueCheckpointEnvelope,
 	registerReplayPageReader,
 } from "./log_store.js";
-import type { StatePath } from "../../core/types.js";
+import type { ActionUID, StatePath } from "../../core/types.js";
+import {
+	applySessionProgressPatch,
+	emptySessionProgress,
+	normalizeSessionProgressEntry,
+	sessionProgressKey,
+	type HyperchartSessionProgress,
+	type HyperchartSessionProgressFile,
+	type SessionProgressPatch,
+} from "./session_progress.js";
 import {
 	applyRunStatusPatch,
 	normalizeRunStatus,
@@ -66,6 +75,8 @@ export const RUN_STATUS_TABLE = "hyperchart_run_status";
 export const RUN_STATUS_CHANNEL = "hyperchart_run_status";
 export const CONTROL_TABLE = "hyperchart_control";
 export const CONTROL_CHANNEL = "hyperchart_control";
+export const SESSION_PROGRESS_TABLE = "hyperchart_session_progress";
+export const SESSION_PROGRESS_CHANNEL = "hyperchart_session_progress";
 const JOURNAL_DDL = `CREATE TABLE IF NOT EXISTS ${JOURNAL_TABLE} (
   run_id text NOT NULL,
   seq bigint NOT NULL,
@@ -146,6 +157,14 @@ const CONTROL_DDL = `CREATE TABLE IF NOT EXISTS ${CONTROL_TABLE} (
   payload jsonb NOT NULL,
   created_at bigint NOT NULL,
   PRIMARY KEY (run_id, role, id)
+)`;
+/** Operational per-session live progress: one row per invocation, outside the journal writer claim. */
+const SESSION_PROGRESS_DDL = `CREATE TABLE IF NOT EXISTS ${SESSION_PROGRESS_TABLE} (
+  run_id text NOT NULL,
+  progress_key text NOT NULL,
+  payload jsonb NOT NULL,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (run_id, progress_key)
 )`;
 const CHECKPOINT_IDENTITY_DDL = `CREATE UNIQUE INDEX IF NOT EXISTS hyperchart_checkpoint_identity_idx
   ON ${CHECKPOINT_TABLE}(run_id, COALESCE(head_seq_id, -1), selector_key)`;
@@ -838,8 +857,84 @@ export class PostgresLogStore implements RunLogStore {
 			]);
 		});
 	}
+	async readSessionProgress(): Promise<HyperchartSessionProgressFile> {
+		if (this.journal.closed) {
+			throw new Error("Postgres Hyperchart journal is closed");
+		}
+		try {
+			const result = await this.journal.client.query(
+				`SELECT progress_key, payload, updated_at FROM ${SESSION_PROGRESS_TABLE} WHERE run_id = $1`,
+				[this.journal.runId],
+			);
+			let updatedAt = 0;
+			const sessions: Record<string, HyperchartSessionProgress> = {};
+			for (const row of result.rows) {
+				const key = row.progress_key;
+				const entry = normalizeSessionProgressEntry(row.payload);
+				if (typeof key !== "string" || entry === undefined) {
+					continue;
+				}
+				sessions[key] = entry;
+				const rowUpdatedAt = pgNumber(row.updated_at);
+				if (rowUpdatedAt > updatedAt) {
+					updatedAt = rowUpdatedAt;
+				}
+			}
+			return { version: 1, updatedAt, sessions };
+		} catch (error) {
+			if (isUndefinedTable(error)) {
+				return emptySessionProgress();
+			}
+			throw error;
+		}
+	}
+	patchSessionProgress(
+		actionUid: ActionUID,
+		effectId: string,
+		patch: SessionProgressPatch,
+		branchId: BranchId = this.branchId,
+	): Promise<HyperchartSessionProgress> {
+		const progressKey = sessionProgressKey(actionUid, effectId, branchId);
+		return this.controlWrite(async (client, runId) => {
+			try {
+				await client.query("BEGIN");
+				const existing = await client.query(
+					`SELECT payload FROM ${SESSION_PROGRESS_TABLE} WHERE run_id = $1 AND progress_key = $2 FOR UPDATE`,
+					[runId, progressKey],
+				);
+				const previous =
+					existing.rows[0] === undefined ? undefined : normalizeSessionProgressEntry(existing.rows[0].payload);
+				const { next } = applySessionProgressPatch(actionUid, effectId, branchId, previous, patch);
+				await client.query(
+					`INSERT INTO ${SESSION_PROGRESS_TABLE} (run_id, progress_key, payload, updated_at)
+					 VALUES ($1, $2, $3::jsonb, $4)
+					 ON CONFLICT (run_id, progress_key) DO UPDATE SET
+					   payload = EXCLUDED.payload,
+					   updated_at = EXCLUDED.updated_at`,
+					[runId, progressKey, JSON.stringify(next), next.lastActivityAt],
+				);
+				await client.query("SELECT pg_notify($1, $2)", [SESSION_PROGRESS_CHANNEL, runId]);
+				await client.query("COMMIT");
+				return next;
+			} catch (error) {
+				await client.query("ROLLBACK").catch(() => {
+					this.journal.poisoned = true;
+				});
+				throw error;
+			}
+		});
+	}
 	watchRunChange(topics: readonly RunChangeTopic[], options: WaitForRunChangeOptions): RunChangeWait {
-		const channels = topics.map((topic) => (topic === "status" ? RUN_STATUS_CHANNEL : CONTROL_CHANNEL));
+		const channels = topics.map((topic) => {
+			switch (topic) {
+				case "status":
+					return RUN_STATUS_CHANNEL;
+				case "control":
+					return CONTROL_CHANNEL;
+				case "sessions":
+					return SESSION_PROGRESS_CHANNEL;
+			}
+		});
 		return watchNotification(this.journal.dsn, this.journal.onWarn, this.journal.runId, channels, options);
 	}
 	/**
@@ -878,6 +973,7 @@ export class PostgresLogStore implements RunLogStore {
 				await client.query("BEGIN");
 				await client.query(`DELETE FROM ${CHECKPOINT_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${CONTROL_TABLE} WHERE run_id = $1`, [runId]);
+				await client.query(`DELETE FROM ${SESSION_PROGRESS_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${RUN_STATUS_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${RUN_META_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${JOURNAL_TABLE} WHERE run_id = $1`, [runId]);
@@ -1349,7 +1445,7 @@ type Listener = {
 };
 const listeners = new Map<string, Listener>();
 const LISTENER_IDLE_MS = 10_000;
-const LISTEN_CHANNELS = [RUN_STATUS_CHANNEL, CONTROL_CHANNEL];
+const LISTEN_CHANNELS = [RUN_STATUS_CHANNEL, CONTROL_CHANNEL, SESSION_PROGRESS_CHANNEL];
 
 function listenerFor(dsn: string, onWarn: (message: string) => void): Listener {
 	const existing = listeners.get(dsn);
@@ -1602,6 +1698,7 @@ async function ensureSchema(client: PgClientLike): Promise<void> {
 			CHECKPOINT_IDENTITY_DDL,
 			RUN_STATUS_DDL,
 			CONTROL_DDL,
+			SESSION_PROGRESS_DDL,
 		]) {
 			await client.query(ddl);
 		}

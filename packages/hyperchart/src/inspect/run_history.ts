@@ -30,7 +30,7 @@ import type {
 	StateVisitHistoryItem,
 } from "../runtime/generic/log_store.js";
 import { loadRunMeta } from "../runtime/generic/run_dir.js";
-import { readSessionProgress } from "../runtime/generic/session_progress.js";
+import type { HyperchartSessionProgress } from "../runtime/generic/session_progress.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { SessionTranscriptReader } from "./run_inspect.js";
 import {
@@ -50,7 +50,7 @@ export async function createRunInspectorDataSource(
 		readTranscript?: SessionTranscriptReader;
 	} = {},
 ): Promise<HyperchartInspectorDataSource> {
-	const { runDir: absoluteRunDir, storage } = resolveRunPaths(runId);
+	const { storage } = resolveRunPaths(runId);
 	const meta = await loadRunMeta(runId);
 	const parsed =
 		options.ast === undefined
@@ -211,7 +211,7 @@ export async function createRunInspectorDataSource(
 					(candidate) =>
 						isActionInvoke(candidate) && candidate.seqId > invokeSeqId && candidate.sessionId === record.sessionId,
 				);
-				const progress = readSessionProgress(resolve(absoluteRunDir, "sessions"));
+				const progress = await store.readSessionProgress();
 				const match = Object.values(progress.sessions)
 					.filter(
 						(session) =>
@@ -599,9 +599,7 @@ function mapChunk<A, B>(chunk: HistoryChunk<A>, map: (item: A, index: number) =>
 	};
 }
 
-function sessionFromProgress(
-	session: ReturnType<typeof readSessionProgress>["sessions"][string],
-): HyperchartAgentSessionInfo {
+function sessionFromProgress(session: HyperchartSessionProgress): HyperchartAgentSessionInfo {
 	return {
 		actionKey: session.actionKey,
 		status: session.status,
