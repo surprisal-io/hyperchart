@@ -2130,19 +2130,6 @@ function formatReplayWarningsError(runId: string, warnings: readonly string[]): 
 		`Resolve them by rewinding, or explicitly confirm continuing with: hyperchart action=run runId=${runId} ignoreReplayWarnings=true`,
 	].join("\n");
 }
-function formatReplayCompatibilityError(runId: string, explanation: ReplayExplanation): string {
-	const broken = explanation.broken;
-	if (broken === undefined) {
-		return "Replay compatibility check failed";
-	}
-	const target = broken.invokeSeqId ?? broken.seqId;
-	return [
-		`Replay over the current chart is incompatible at seqId ${broken.seqId}${broken.state === undefined ? "" : ` (${broken.state})`}.`,
-		`Original error: ${broken.error}`,
-		`Rewind to the compatible prefix explicitly before resuming: hyperchart action=rewind runId=${runId} seqId=${target} mode=before`,
-		`Or use: hyperchart action=rewind runId=${runId} to=compatible`,
-	].join("\n");
-}
 function formatReplayWarnings(explanation: ReplayExplanation): string[] {
 	const warnings: string[] = [];
 	if (explanation.skipped.length > 0) {
