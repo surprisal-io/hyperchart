@@ -44,7 +44,7 @@ it("unloads and readmits real journal-native gates repeatedly, preserving active
 					emissions.delete(config.branchId);
 				},
 				async steer() {
-					return false;
+					return undefined;
 				},
 			};
 		},

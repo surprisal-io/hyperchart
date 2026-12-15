@@ -216,16 +216,17 @@ export class PiAgentExecutor implements AgentExecutor {
 		);
 	}
 
-	async steer(actionKey: string, invokeSeqId: number, message: string): Promise<boolean> {
+	async steer(actionKey: string, message: string): Promise<{ actionName: string; invokeSeqId: number } | undefined> {
 		if (this.disposed) {
-			return false;
+			return undefined;
 		}
 		const live = this.live.get(actionKey);
-		if (live === undefined || effectInvokeSeqId(live.effect.id) !== invokeSeqId) {
-			return false;
+		const invokeSeqId = live === undefined ? undefined : effectInvokeSeqId(live.effect.id);
+		if (live === undefined || invokeSeqId === undefined) {
+			return undefined;
 		}
 		await live.session.steer(message);
-		return true;
+		return { actionName: live.effect.action.name, invokeSeqId };
 	}
 
 	cancel(actionUid: ActionUID): Promise<void> {

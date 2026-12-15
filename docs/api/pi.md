@@ -364,7 +364,7 @@ For both run and static views, result details are exactly URL-only:
 { url: string }
 ```
 
-The run coordinate must identify a run belonging to the current working directory. `open` defaults to `true`; set it to `false` to return the URL without opening the system browser. The inspector polls current run/session data and its composer writes to the same run-scoped steering queue as the human command.
+The run coordinate must identify a run belonging to the current working directory. `open` defaults to `true`; set it to `false` to return the URL without opening the system browser. The inspector polls current run/session data and its composer sends steering commands through the same runner control mailbox as the human command.
 
 ```json
 {

@@ -81,7 +81,7 @@ describe("host services for imported functions", () => {
 				async cancel() {},
 				async dispose() {},
 				async steer() {
-					return false;
+					return undefined;
 				},
 			}),
 		);

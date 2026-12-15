@@ -54,7 +54,7 @@ async function run(f: ReturnType<typeof fixture>, answer: () => ChartEvent | Err
 			async cancel() {},
 			async dispose() {},
 			async steer() {
-				return false;
+				return undefined;
 			},
 		}),
 	);

@@ -10,6 +10,7 @@ import type { BranchId, ResolvedGateLog } from "../../core/durable_events.js";
  * validation rules here are backend-independent.
  */
 export const CONTROL_VERSION = 1;
+export const MAX_STEERING_MESSAGE_LENGTH = 12_000;
 
 type RunnerControlBase = Readonly<{
 	version: 1;
@@ -32,7 +33,14 @@ export type RunnerMoveBranchRequest = RunnerControlBase &
 		targetHeadSeqId: number | null;
 	}>;
 
-export type RunnerControlRequest = RunnerUserResponseRequest | RunnerMoveBranchRequest;
+export type RunnerSteerSessionRequest = RunnerControlBase &
+	Readonly<{
+		kind: "steer_session";
+		actionKey: string;
+		message: string;
+	}>;
+
+export type RunnerControlRequest = RunnerUserResponseRequest | RunnerMoveBranchRequest | RunnerSteerSessionRequest;
 
 export type RunnerControlFailure = Readonly<{
 	version: 1;
@@ -77,7 +85,25 @@ export type RunnerMoveBranchResult =
 	  }>
 	| RunnerControlFailure;
 
-export type RunnerControlResult = RunnerUserResponseResult | RunnerMoveBranchResult;
+export type RunnerSteerSessionCommit = Readonly<{
+	actionName: string;
+	invokeSeqId: number;
+}>;
+
+export type RunnerSteerSessionResult =
+	| Readonly<{
+			version: 1;
+			kind: "steer_session";
+			requestId: string;
+			attemptId: string;
+			ok: true;
+			actionName: string;
+			invokeSeqId: number;
+			completedAt: number;
+	  }>
+	| RunnerControlFailure;
+
+export type RunnerControlResult = RunnerUserResponseResult | RunnerMoveBranchResult | RunnerSteerSessionResult;
 
 export class RunnerControlUnavailableError extends Error {
 	constructor(message: string) {
@@ -123,16 +149,31 @@ export function parseControlRequest(value: unknown): RunnerControlRequest | unde
 	) {
 		return undefined;
 	}
-	if (value.kind === "move_branch") {
-		if (value.targetHeadSeqId !== null && !isPositiveInteger(value.targetHeadSeqId)) {
+	switch (value.kind) {
+		case "move_branch":
+			if (value.targetHeadSeqId !== null && !isPositiveInteger(value.targetHeadSeqId)) {
+				return undefined;
+			}
+			return value as unknown as RunnerMoveBranchRequest;
+		case "respond_user_interaction":
+			if (!isPositiveInteger(value.gateSeqId) || !isChartEvent(value.event)) {
+				return undefined;
+			}
+			return value as unknown as RunnerUserResponseRequest;
+		case "steer_session":
+			if (
+				typeof value.actionKey !== "string" ||
+				value.actionKey.length === 0 ||
+				typeof value.message !== "string" ||
+				value.message.trim().length === 0 ||
+				value.message.trim().length > MAX_STEERING_MESSAGE_LENGTH
+			) {
+				return undefined;
+			}
+			return value as unknown as RunnerSteerSessionRequest;
+		default:
 			return undefined;
-		}
-		return value as unknown as RunnerMoveBranchRequest;
 	}
-	if (value.kind !== "respond_user_interaction" || !isPositiveInteger(value.gateSeqId) || !isChartEvent(value.event)) {
-		return undefined;
-	}
-	return value as unknown as RunnerUserResponseRequest;
 }
 
 /** Validate an untrusted persisted result. */
@@ -142,7 +183,7 @@ export function parseControlResult(value: unknown): RunnerControlResult | undefi
 	}
 	if (
 		value.version !== CONTROL_VERSION ||
-		(value.kind !== "respond_user_interaction" && value.kind !== "move_branch") ||
+		(value.kind !== "respond_user_interaction" && value.kind !== "move_branch" && value.kind !== "steer_session") ||
 		typeof value.requestId !== "string" ||
 		typeof value.attemptId !== "string" ||
 		typeof value.ok !== "boolean" ||
@@ -153,24 +194,31 @@ export function parseControlResult(value: unknown): RunnerControlResult | undefi
 	if (!value.ok) {
 		return typeof value.error === "string" ? (value as unknown as RunnerControlFailure) : undefined;
 	}
-	if (value.kind === "move_branch") {
-		return isPositiveInteger(value.moveSeqId) &&
-			(value.previousHeadSeqId === null || isPositiveInteger(value.previousHeadSeqId)) &&
-			isNonNegativeInteger(value.preservedRecords)
-			? (value as unknown as RunnerMoveBranchResult)
-			: undefined;
+	switch (value.kind) {
+		case "move_branch":
+			return isPositiveInteger(value.moveSeqId) &&
+				(value.previousHeadSeqId === null || isPositiveInteger(value.previousHeadSeqId)) &&
+				isNonNegativeInteger(value.preservedRecords)
+				? (value as unknown as RunnerMoveBranchResult)
+				: undefined;
+		case "steer_session":
+			return typeof value.actionName === "string" && isPositiveInteger(value.invokeSeqId)
+				? (value as unknown as RunnerSteerSessionResult)
+				: undefined;
+		case "respond_user_interaction": {
+			const record = value.record as Partial<ResolvedGateLog> | undefined;
+			if (
+				typeof value.idempotent !== "boolean" ||
+				(record?.type !== "user_interaction" && record?.type !== "gate") ||
+				record.kind !== "resolved" ||
+				!isPositiveInteger(record.seqId) ||
+				!isPositiveInteger(record.gateSeqId)
+			) {
+				return undefined;
+			}
+			return value as unknown as RunnerUserResponseResult;
+		}
 	}
-	const record = value.record as Partial<ResolvedGateLog> | undefined;
-	if (
-		typeof value.idempotent !== "boolean" ||
-		(record?.type !== "user_interaction" && record?.type !== "gate") ||
-		record.kind !== "resolved" ||
-		!isPositiveInteger(record.seqId) ||
-		!isPositiveInteger(record.gateSeqId)
-	) {
-		return undefined;
-	}
-	return value as unknown as RunnerUserResponseResult;
 }
 
 export function isMoveCommit(value: unknown): value is RunnerMoveBranchCommit {
@@ -180,6 +228,10 @@ export function isMoveCommit(value: unknown): value is RunnerMoveBranchCommit {
 		(value.previousHeadSeqId === null || isPositiveInteger(value.previousHeadSeqId)) &&
 		isNonNegativeInteger(value.preservedRecords)
 	);
+}
+
+export function isSteerCommit(value: unknown): value is RunnerSteerSessionCommit {
+	return isRecord(value) && typeof value.actionName === "string" && isPositiveInteger(value.invokeSeqId);
 }
 
 function isChartEvent(value: unknown): value is ChartEvent {

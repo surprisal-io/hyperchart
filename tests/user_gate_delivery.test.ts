@@ -54,7 +54,7 @@ describe("user gate delivery", () => {
 
 	it("sends immediately, retries with doubling delay capped at the maximum, and stops on confirmation", () => {
 		trackUserGate(state, transport, "main", "user_gate:deliver:5", opened(5));
-		expect(sent.map((entry) => entry.message.attempt)).toEqual([1]);
+		expect(sent.map((entry) => (entry.message.kind === "user_gate" ? entry.message.attempt : undefined))).toEqual([1]);
 		expect(sent[0]?.message).toMatchObject({ kind: "user_gate", runId: "run", gateSeqId: 5, prompt: "Approve?" });
 
 		vi.advanceTimersByTime(999);
@@ -105,7 +105,7 @@ describe("user gate delivery", () => {
 		expect(
 			hello.map((entry) => [
 				entry.message.kind === "user_gate" ? entry.message.gateSeqId : undefined,
-				entry.message.attempt,
+				entry.message.kind === "user_gate" ? entry.message.attempt : undefined,
 				entry.peer,
 			]),
 		).toEqual([

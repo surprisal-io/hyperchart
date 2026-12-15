@@ -26,6 +26,7 @@ import {
 	acquireActiveUserInteraction,
 	forkHyperchartRun,
 	listHyperchartBranchPage,
+	requestLiveRunnerSteerSession,
 	rewindHyperchartRun,
 	validateAndPersistUserInteractionResponse,
 	type HyperchartRunnerConfig,
@@ -49,7 +50,6 @@ import {
 	isPidAlive,
 	isRunLive,
 	patchRunStatus,
-	queueLiveSessionSteering,
 	readRunStatus,
 	readSessionProgress,
 	type HyperchartRunStatus,
@@ -561,18 +561,16 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 			handler: async (args) => {
 				const cwd = cwdOf(args);
 				const runId = resolveRunIdArg(args.runId as string, cwd);
-				const sessionsDir = resolve(resolveRunPaths(runId).runDir, "sessions");
 				try {
-					const { request, session } = queueLiveSessionSteering(
-						sessionsDir,
-						args.branchId as string,
-						args.actionKey as string,
-						args.message as string,
-					);
+					const steered = await requestLiveRunnerSteerSession(runId, {
+						branchId: args.branchId as string,
+						actionKey: args.actionKey as string,
+						message: args.message as string,
+					});
 					return ok({
-						queued: true,
-						requestId: truncateToolText(request.id),
-						actionName: truncateToolText(session.actionName),
+						steered: true,
+						actionName: truncateToolText(steered.actionName),
+						invokeSeqId: steered.invokeSeqId,
 					});
 				} catch (error) {
 					return fail(error instanceof Error ? error.message : String(error));
@@ -637,8 +635,8 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 							agentDefaults,
 							includeTranscripts: false,
 						}),
-					steerSession: (branchId, actionKey, message) => {
-						queueLiveSessionSteering(sessionsDir, branchId, actionKey, message);
+					steerSession: async (branchId, actionKey, message) => {
+						await requestLiveRunnerSteerSession(runId, { branchId, actionKey, message });
 					},
 					...openBrowser,
 				});

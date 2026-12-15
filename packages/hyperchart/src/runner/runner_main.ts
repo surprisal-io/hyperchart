@@ -59,8 +59,11 @@ import {
 	type UserGateDeliveryState,
 	type UserGateTransport,
 } from "./user_gate_delivery.js";
-import { watchSessionSteering } from "../runtime/generic/session_steering.js";
-import { watchRunnerControl, type RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
+import {
+	watchRunnerControl,
+	type RunnerMoveBranchCommit,
+	type RunnerSteerSessionCommit,
+} from "../runtime/generic/runner_control.js";
 import { assertChartPreflight } from "../runtime/generic/chart_typecheck.js";
 import type { AgentExecutor } from "../runtime/generic/agent_executor.js";
 import { errorMessage, extractErrorCode } from "../utils/errors.js";
@@ -105,7 +108,7 @@ export type BranchHyperchartRunnerConfig = RunnerCommonConfig & {
 };
 
 export type SteerableAgentExecutor = AgentExecutor & {
-	steer(actionKey: string, invokeSeqId: number, message: string): Promise<boolean>;
+	steer(actionKey: string, message: string): Promise<RunnerSteerSessionCommit | undefined>;
 };
 export type ExecutorContext = {
 	/** Branch-scoped config; hosts must construct one executor from each callback. */
@@ -369,7 +372,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private holdCount = 0;
 	private started = false;
 	private heartbeat: NodeJS.Timeout | undefined;
-	private stopSteering: (() => void) | undefined;
 	private stopControl: (() => void) | undefined;
 	private readonly events: RunEventServer;
 	/** Open user gates awaiting a host's confirmation; see user_gate_delivery.ts. */
@@ -397,16 +399,16 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		for (const branchId of initialBranchIds) {
 			this.reserve(branchId);
 		}
-		this.stopSteering = watchSessionSteering(
-			sessionsDir,
-			(request) =>
-				this.executors.get(request.branchId)?.steer(request.actionKey, request.invokeSeqId, request.message) ?? false,
-		);
-		this.stopControl = watchRunnerControl(config.runId, attemptId, (request) =>
-			request.kind === "move_branch"
-				? this.queueBranchMove(request.branchId, request.targetHeadSeqId)
-				: this.respondToUserInteraction(request.branchId, request.gateSeqId, request.event),
-		);
+		this.stopControl = watchRunnerControl(config.runId, attemptId, (request) => {
+			switch (request.kind) {
+				case "move_branch":
+					return this.queueBranchMove(request.branchId, request.targetHeadSeqId);
+				case "respond_user_interaction":
+					return this.respondToUserInteraction(request.branchId, request.gateSeqId, request.event);
+				case "steer_session":
+					return this.steerSession(request.branchId, request.actionKey, request.message);
+			}
+		});
 		this.events = serveRunEvents(config.runId, resolveRunPaths(config.runId, config.storage).storage, {
 			onMessage: (message, peer) => this.handleHostMessage(message, peer),
 			onWarn: (message) => console.warn(message),
@@ -1915,13 +1917,27 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		}
 	}
 
+	private async steerSession(
+		branchId: BranchId,
+		actionKey: string,
+		message: string,
+	): Promise<RunnerSteerSessionCommit> {
+		const executor = this.executors.get(branchId);
+		if (executor === undefined) {
+			throw new Error(`No live runner branch '${branchId}' to steer`);
+		}
+		const steered = await executor.steer(actionKey, message);
+		if (steered === undefined) {
+			throw new Error(`No live agent session '${actionKey}' on branch '${branchId}'`);
+		}
+		return steered;
+	}
+
 	private stopOperationalResources(): void {
 		if (this.heartbeat !== undefined) {
 			clearInterval(this.heartbeat);
 		}
 		this.heartbeat = undefined;
-		this.stopSteering?.();
-		this.stopSteering = undefined;
 		this.stopControl?.();
 		this.stopControl = undefined;
 		process.off("SIGTERM", this.onSigterm);

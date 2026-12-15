@@ -13,13 +13,6 @@ export type {
 export { createThrottledProgressWriter } from "../runtime/generic/session_progress.js";
 export type { StreamingProgressWriter } from "../runtime/generic/session_progress.js";
 export {
-	queueLiveSessionSteering,
-	queueSessionSteering,
-	resolveLiveSessionForSteering,
-	watchSessionSteering,
-} from "../runtime/generic/session_steering.js";
-export type { SessionSteeringRequest } from "../runtime/generic/session_steering.js";
-export {
 	confirmTerminalNotificationPresented,
 	defaultFailedTerminalNotificationPayload,
 	hasTerminalPresented,

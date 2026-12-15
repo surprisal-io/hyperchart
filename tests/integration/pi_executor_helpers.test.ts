@@ -110,8 +110,11 @@ describe("PiAgentExecutor live delivery", () => {
 			effect: target,
 		});
 
-		expect(await executor.steer(actionUidKey(target.actionUid), 1, "stale visit")).toBe(false);
-		expect(await executor.steer(actionUidKey(target.actionUid), 2, "current visit")).toBe(true);
+		expect(await executor.steer("unknown:key", "missing")).toBeUndefined();
+		expect(await executor.steer(actionUidKey(target.actionUid), "current visit")).toEqual({
+			actionName: target.action.name,
+			invokeSeqId: 2,
+		});
 		expect(steered).toEqual(["current visit"]);
 	});
 });

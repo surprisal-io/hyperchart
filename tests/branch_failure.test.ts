@@ -50,8 +50,8 @@ class ControlledExecutor implements SteerableAgentExecutor {
 			throw this.disposeError;
 		}
 	}
-	async steer(): Promise<boolean> {
-		return true;
+	async steer() {
+		return undefined;
 	}
 	respond(outcome: AgentOutcome): void {
 		this.emit?.(outcome);

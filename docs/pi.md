@@ -321,7 +321,7 @@ ${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/hypercharts/runs/<run-id>/
 | journal `user_interaction/*` | sole runtime writer | rendered gate and validated external response facts |
 | `runner-control/user-responses/` | host + runtime | JSONL-backend attempt-fenced non-semantic command/acknowledgement mailbox; only the runtime writes a live journal. PostgreSQL uses `hyperchart_control` rows instead |
 | `sessions/<sanitized-branch-prefix>-<hash>/...` | Pi executor | collision-resistant branch/invocation-scoped agent sessions (no migration from the former unscoped layout) |
-| `sessions/steering/` | host + runner | branch-addressed steering queue routed only to the selected branch executor |
+| `control/` (or `hyperchart_control` in PostgreSQL) | host + runner | attempt-fenced runner control mailbox for user-gate responses, branch moves, and live session steering |
 | `artifact_store/objects/` | core runtime | content-addressable snapshots of accepted deliverables, referenced by completion-fact pins |
 
 Only `log.jsonl` defines durable record history and named heads. Selected UI/view branch remains non-durable. A live JSONL runner also serves a unix socket outside the run directory, under the OS temp directory as `hyperchart-events/<digest>.sock`, through which it pushes open user gates to Pi and receives presentation confirmations; it disappears with the runner.

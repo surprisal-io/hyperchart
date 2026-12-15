@@ -65,6 +65,7 @@ import {
 	confirmUserInteractionPresented,
 	forkHyperchartRun,
 	listHyperchartBranchPage,
+	requestLiveRunnerSteerSession,
 	rewindHyperchartRun,
 	scanOwnedOpenUserInteractions,
 	validateAndPersistUserInteractionResponse,
@@ -86,7 +87,6 @@ import {
 	isRunLive,
 	isTerminalRunState,
 	patchRunStatus,
-	queueLiveSessionSteering,
 	readRunStatus,
 	type HyperchartRunStatus,
 } from "@surprisal/hyperchart/sessions";
@@ -1649,8 +1649,8 @@ function createHyperchartViewTool(delivery: PiTerminalDelivery) {
 						...((branchId ?? inspector.branchId) === undefined ? {} : { branchId: branchId ?? inspector.branchId }),
 						includeTranscripts: false,
 					}),
-				steerSession: (branchId, actionKey, message) => {
-					queueLiveSessionSteering(join(resolveRunPaths(runId).runDir, "sessions"), branchId, actionKey, message);
+				steerSession: async (branchId, actionKey, message) => {
+					await requestLiveRunnerSteerSession(runId, { branchId, actionKey, message });
 				},
 				...(params.open === false ? { openBrowser: () => undefined } : {}),
 			});
@@ -1868,9 +1868,8 @@ async function steerCommand(tokens: string[], ctx: HyperchartContext): Promise<v
 	if (resolve(meta.workDir) !== resolve(ctx.cwd)) {
 		throw new Error(`Run '${runId}' belongs to ${meta.workDir}; open that directory first`);
 	}
-	const sessionsDir = resolve(resolveRunPaths(runId).runDir, "sessions");
-	const { session } = queueLiveSessionSteering(sessionsDir, branchId, actionKey, message);
-	ctx.ui.notify(`Steering queued for @${session.actionName} on branch ${branchId}`, "info");
+	const steered = await requestLiveRunnerSteerSession(runId, { branchId, actionKey, message });
+	ctx.ui.notify(`Steered @${steered.actionName} on branch ${branchId}`, "info");
 }
 
 async function restartCommand(tokens: string[], ctx: HyperchartContext, delivery: PiTerminalDelivery): Promise<void> {
@@ -2564,8 +2563,8 @@ async function viewCommand(tokens: string[], ctx: HyperchartContext, delivery: P
 				...(branchId === undefined ? {} : { branchId }),
 				includeTranscripts: false,
 			}),
-		steerSession: (branchId, actionKey, message) => {
-			queueLiveSessionSteering(join(resolveRunPaths(run.runId).runDir, "sessions"), branchId, actionKey, message);
+		steerSession: async (branchId, actionKey, message) => {
+			await requestLiveRunnerSteerSession(run.runId, { branchId, actionKey, message });
 		},
 	});
 	ctx.ui.notify(`Opened Hyperchart inspector for ${run.runId}: ${url}`, "info");
