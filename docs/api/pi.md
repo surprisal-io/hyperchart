@@ -226,7 +226,7 @@ Rules:
 - `wait` defaults to `false`.
 - `ignoreReplayWarnings` defaults to `false` and only bypasses stale/skipped replay warnings; it is not a structural repair.
 
-Terminal notifications support both JSONL and PostgreSQL storage. Pi's automatic user-gate presentation remains JSONL-only; terminal delivery and waited terminal receipts do not invoke that adapter for PostgreSQL. Background completion errors (including delivery or widget cleanup failures) are caught and logged instead of escaping as unhandled rejections in Pi. Undelivered outbox requests remain recoverable on session startup or `agent_settled`.
+Terminal notifications and automatic user-gate presentation support both JSONL and PostgreSQL storage; presentation receipts live in the run log store, so the same arbiter runs against either backend. Background completion errors (including delivery or widget cleanup failures) are caught and logged instead of escaping as unhandled rejections in Pi. Undelivered outbox requests remain recoverable on session startup or `agent_settled`.
 
 Without `wait`, result details contain only the bounded startup result below. The owned terminal boundary is later injected as a compact model-facing follow-up only into the originating session/workDir and is receipted by request id; its durable full prompt payload is not copied into session JSONL. If an owned user gate is active, that gate wins: terminal delivery remains unclaimed in its durable outbox and is retried after the gate resolves and Pi settles.
 

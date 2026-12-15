@@ -1,6 +1,17 @@
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	existsSync,
+	linkSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { mkdir, open, stat } from "node:fs/promises";
 import {
 	isDurableRecordEntry,
@@ -32,6 +43,12 @@ import {
 	type RunnerControlResult,
 	type WaitForRunChangeOptions,
 } from "./runner_control_model.js";
+import type {
+	ClaimPresentationReceiptInput,
+	PresentationReceiptKey,
+	PresentationReceiptView,
+	StoredPresentationReceipt,
+} from "./presentation_receipt_model.js";
 
 export const DEFAULT_BRANCH_ID: BranchId = "main";
 /** Interval between JSONL change re-checks; see JsonlLogStore.watchRunChange. */
@@ -786,7 +803,17 @@ export interface RunLogStore extends LogStore, CheckpointRepository {
 	 * before reading, so a change during the read is not lost.
 	 */
 	watchRunChange(topics: readonly RunChangeTopic[], options: WaitForRunChangeOptions): RunChangeWait;
-	/** Remove run identity, journal, operational status, and the control mailbox. */
+	/**
+	 * Presentation receipts: per host-session claims and confirmations that a durable
+	 * fact was shown to a human. Never semantic. A claim succeeds only when no
+	 * confirmation exists and no unexpired claim exists; it replaces an expired one.
+	 * A confirmation is written once; a repeat returns the stored one.
+	 */
+	readPresentationReceipt(key: PresentationReceiptKey): Promise<PresentationReceiptView>;
+	claimPresentationReceipt(key: PresentationReceiptKey, input: ClaimPresentationReceiptInput): Promise<boolean>;
+	confirmPresentationReceipt(key: PresentationReceiptKey, payload: unknown): Promise<StoredPresentationReceipt>;
+	removePresentationReceipt(key: PresentationReceiptKey): Promise<void>;
+	/** Remove run identity, journal, operational status, control mailbox, and receipts. */
 	deleteRunData(): Promise<void>;
 	initializeRootBranch(metadata?: BranchMetadata, options?: BranchMutationOptions): Promise<BranchHead>;
 	createBranch(
@@ -814,6 +841,51 @@ function publishJsonExclusive(path: string, value: unknown): void {
 	} catch (error) {
 		rmSync(temporary, { force: true });
 		throw error;
+	}
+}
+
+/** JSONL presentation-receipt directory beside the journal. */
+export const USER_INTERACTIONS_DIR = "user-interactions";
+
+function readReceiptFile(path: string, state: "claimed" | "confirmed"): StoredPresentationReceipt | undefined {
+	const payload = readJsonIfPresent(path);
+	if (typeof payload !== "object" || payload === null || (payload as { state?: unknown }).state !== state) {
+		return undefined;
+	}
+	let order: bigint | undefined;
+	try {
+		order = statSync(`${path}.published`, { bigint: true }).ctimeNs;
+	} catch {
+		order = undefined;
+	}
+	return { state, payload, ...(order === undefined ? {} : { order }) };
+}
+
+function receiptLeaseUntil(payload: unknown): number | undefined {
+	const value = (payload as { leaseUntil?: unknown } | null)?.leaseUntil;
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	const parsed = Date.parse(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Immutable publication-order marker; its creation time orders presentations across hosts. */
+function writePublicationMarker(path: string): void {
+	try {
+		writeFileSync(`${path}.published`, "", { flag: "wx" });
+	} catch {}
+}
+
+/** Exclusive create through a hard link: the first writer wins even on filesystems with weak rename semantics. */
+function writeJsonExclusiveLink(path: string, value: unknown): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+	writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx" });
+	try {
+		linkSync(temp, path);
+	} finally {
+		rmSync(temp, { force: true });
 	}
 }
 
@@ -1257,11 +1329,87 @@ export class JsonlLogStore implements RunLogStore {
 		});
 		return { changed, cancel: () => cancel() };
 	}
+	async readPresentationReceipt(key: PresentationReceiptKey): Promise<PresentationReceiptView> {
+		const claimed = readReceiptFile(this.receiptPath(key, "claimed"), "claimed");
+		const confirmed = readReceiptFile(this.receiptPath(key, "confirmed"), "confirmed");
+		return { ...(claimed === undefined ? {} : { claimed }), ...(confirmed === undefined ? {} : { confirmed }) };
+	}
+	async claimPresentationReceipt(key: PresentationReceiptKey, input: ClaimPresentationReceiptInput): Promise<boolean> {
+		const confirmedPath = this.receiptPath(key, "confirmed");
+		if (readReceiptFile(confirmedPath, "confirmed") !== undefined) {
+			// Older confirmations may predate publication markers; backfill so ordering stays total.
+			writePublicationMarker(confirmedPath);
+			return false;
+		}
+		const path = this.receiptPath(key, "claimed");
+		const existing = readReceiptFile(path, "claimed");
+		if (existing !== undefined) {
+			const leaseUntil = receiptLeaseUntil(existing.payload);
+			if (leaseUntil !== undefined && input.now < leaseUntil) {
+				writePublicationMarker(path);
+				return false;
+			}
+			rmSync(path, { force: true });
+			rmSync(`${path}.published`, { force: true });
+		}
+		try {
+			writeJsonExclusiveLink(path, input.payload);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+				return false;
+			}
+			throw error;
+		}
+		writePublicationMarker(path);
+		return true;
+	}
+	async confirmPresentationReceipt(key: PresentationReceiptKey, payload: unknown): Promise<StoredPresentationReceipt> {
+		const path = this.receiptPath(key, "confirmed");
+		const existing = readReceiptFile(path, "confirmed");
+		if (existing !== undefined) {
+			return existing;
+		}
+		try {
+			writeJsonExclusiveLink(path, payload);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+				throw error;
+			}
+			const raced = readReceiptFile(path, "confirmed");
+			if (raced === undefined) {
+				throw error;
+			}
+			return raced;
+		}
+		writePublicationMarker(path);
+		return readReceiptFile(path, "confirmed") ?? { state: "confirmed", payload };
+	}
+	async removePresentationReceipt(key: PresentationReceiptKey): Promise<void> {
+		for (const path of [this.receiptPath(key, "claimed"), this.receiptPath(key, "confirmed")]) {
+			rmSync(path, { force: true });
+			rmSync(`${path}.published`, { force: true });
+		}
+	}
 	async deleteRunData(): Promise<void> {
 		rmSync(join(dirname(this.journal.filePath), "meta.json"), { force: true });
 		rmSync(this.statusPath(), { force: true });
 		rmSync(this.controlDir(), { recursive: true, force: true });
+		rmSync(join(dirname(this.journal.filePath), USER_INTERACTIONS_DIR), { recursive: true, force: true });
 		rmSync(this.journal.filePath, { force: true });
+	}
+	/** `user-interactions/<branchId>/<seqId>/receipts/<sha256(host, session)>.{claim,confirmed}.json` */
+	private receiptPath(key: PresentationReceiptKey, state: "claimed" | "confirmed"): string {
+		const { subject } = key;
+		const owner = createHash("sha256").update(`${key.host}\0${key.sessionId}`).digest("hex");
+		const suffix = state === "claimed" ? "claim" : "confirmed";
+		return join(
+			dirname(this.journal.filePath),
+			USER_INTERACTIONS_DIR,
+			subject.branchId,
+			String(subject.seqId),
+			"receipts",
+			`${owner}.${suffix}.json`,
+		);
 	}
 	private statusPath(): string {
 		return runStatusFilePath(dirname(this.journal.filePath));

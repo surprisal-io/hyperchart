@@ -211,7 +211,7 @@ export async function emitPendingClaudeUserInteraction(options: ClaudeMonitorOpt
 	if (active === undefined || active.presentation === "confirmed") {
 		return 0;
 	}
-	const existingClaim = readUserInteractionReceipt(
+	const existingClaim = await readUserInteractionReceipt(
 		active.runId,
 		active.request.branchId,
 		active.request.seqId,
@@ -240,14 +240,14 @@ export async function emitPendingClaudeUserInteraction(options: ClaudeMonitorOpt
 		return 0;
 	}
 	if (
-		!claimUserInteractionReceipt(
+		!(await claimUserInteractionReceipt(
 			active.runId,
 			active.request.branchId,
 			active.request.seqId,
 			"claude",
 			options.sessionId,
 			{ source: "monitor" },
-		)
+		))
 	) {
 		return 0;
 	}
@@ -270,7 +270,7 @@ export async function emitPendingClaudeUserInteraction(options: ClaudeMonitorOpt
 		};
 	}
 	await writeLine(serializeMonitorEnvelope(notification));
-	markUserInteractionReceipt(
+	await markUserInteractionReceipt(
 		current.runId,
 		current.request.branchId,
 		current.request.seqId,

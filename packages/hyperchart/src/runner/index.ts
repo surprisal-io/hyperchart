@@ -1,6 +1,5 @@
 export {
 	USER_INTERACTIONS_DIR,
-	USER_INTERACTION_ARBITER_DIR,
 	USER_INTERACTION_CLAIM_LEASE_MS,
 	USER_INTERACTION_WAIT_LEASE_MS,
 	acquireActiveUserInteraction,
@@ -14,15 +13,12 @@ export {
 	removeUserInteractionReceipt,
 	scanOpenUserInteractions,
 	scanOwnedOpenUserInteractions,
-	userInteractionArbiterPath,
 	userInteractionDir,
-	userInteractionReceiptPath,
 	validateAndPersistUserInteractionResponse,
 } from "./user_interactions.js";
 export type {
 	OwnedUserInteraction,
 	PersistUserInteractionResponseOptions,
-	UserInteractionArbiterRecord,
 	UserInteractionCoordinate,
 	UserInteractionOwner,
 	UserInteractionReceipt,

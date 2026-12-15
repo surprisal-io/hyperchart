@@ -57,6 +57,13 @@ import {
 	type RunnerControlResult,
 	type WaitForRunChangeOptions,
 } from "./runner_control_model.js";
+import {
+	presentationSubjectKey,
+	type ClaimPresentationReceiptInput,
+	type PresentationReceiptKey,
+	type PresentationReceiptView,
+	type StoredPresentationReceipt,
+} from "./presentation_receipt_model.js";
 
 export const JOURNAL_TABLE = "hyperchart_journal";
 export const JOURNAL_CHANNEL = "hyperchart_journal";
@@ -66,6 +73,7 @@ export const RUN_STATUS_TABLE = "hyperchart_run_status";
 export const RUN_STATUS_CHANNEL = "hyperchart_run_status";
 export const CONTROL_TABLE = "hyperchart_control";
 export const CONTROL_CHANNEL = "hyperchart_control";
+export const RECEIPT_TABLE = "hyperchart_presentation_receipt";
 const JOURNAL_DDL = `CREATE TABLE IF NOT EXISTS ${JOURNAL_TABLE} (
   run_id text NOT NULL,
   seq bigint NOT NULL,
@@ -133,6 +141,18 @@ const RUN_STATUS_DDL = `CREATE TABLE IF NOT EXISTS ${RUN_STATUS_TABLE} (
   replay_warnings jsonb
 )`;
 /** Runner control mailbox: requests and results share one table, keyed by role and id. */
+/** Per host-session presentation claims and confirmations; publication_order replaces file ctime. */
+const RECEIPT_DDL = `CREATE TABLE IF NOT EXISTS ${RECEIPT_TABLE} (
+  run_id text NOT NULL,
+  subject text NOT NULL,
+  host text NOT NULL,
+  session_id text NOT NULL,
+  state text NOT NULL CHECK (state IN ('claimed', 'confirmed')),
+  lease_until bigint,
+  payload jsonb NOT NULL,
+  publication_order bigserial NOT NULL,
+  PRIMARY KEY (run_id, subject, host, session_id, state)
+)`;
 const CONTROL_DDL = `CREATE TABLE IF NOT EXISTS ${CONTROL_TABLE} (
   run_id text NOT NULL,
   role text NOT NULL CHECK (role IN ('request', 'result')),
@@ -738,7 +758,7 @@ export class PostgresLogStore implements RunLogStore {
 	}
 
 	publishControlRequest(request: RunnerControlRequest): Promise<void> {
-		return this.controlWrite(async (client, runId) => {
+		return this.operationalWrite(async (client, runId) => {
 			const inserted = await client.query(
 				`INSERT INTO ${CONTROL_TABLE} (run_id, role, id, attempt_id, payload, created_at)
 				 VALUES ($1, 'request', $2, $3, $4::jsonb, $5)
@@ -780,7 +800,7 @@ export class PostgresLogStore implements RunLogStore {
 		return requests;
 	}
 	discardControlRequest(requestId: string): Promise<void> {
-		return this.controlWrite(async (client, runId) => {
+		return this.operationalWrite(async (client, runId) => {
 			await client.query(`DELETE FROM ${CONTROL_TABLE} WHERE run_id = $1 AND role = 'request' AND id = $2`, [
 				runId,
 				requestId,
@@ -788,7 +808,7 @@ export class PostgresLogStore implements RunLogStore {
 		});
 	}
 	publishControlResult(result: RunnerControlResult): Promise<boolean> {
-		return this.controlWrite(async (client, runId) => {
+		return this.operationalWrite(async (client, runId) => {
 			const inserted = await client.query(
 				`INSERT INTO ${CONTROL_TABLE} (run_id, role, id, attempt_id, payload, created_at)
 				 VALUES ($1, 'result', $2, $3, $4::jsonb, $5)
@@ -818,11 +838,87 @@ export class PostgresLogStore implements RunLogStore {
 		}
 	}
 	discardControlResult(requestId: string): Promise<void> {
-		return this.controlWrite(async (client, runId) => {
+		return this.operationalWrite(async (client, runId) => {
 			await client.query(`DELETE FROM ${CONTROL_TABLE} WHERE run_id = $1 AND role = 'result' AND id = $2`, [
 				runId,
 				requestId,
 			]);
+		});
+	}
+	async readPresentationReceipt(key: PresentationReceiptKey): Promise<PresentationReceiptView> {
+		await this.awaitReadable();
+		try {
+			const rows = await readReceiptRows(this.journal.client, this.journal.runId, key);
+			return receiptView(rows);
+		} catch (error) {
+			if (isUndefinedTable(error)) {
+				return {};
+			}
+			throw error;
+		}
+	}
+	claimPresentationReceipt(key: PresentationReceiptKey, input: ClaimPresentationReceiptInput): Promise<boolean> {
+		return this.operationalWrite(async (client, runId) => {
+			const subject = presentationSubjectKey(key.subject);
+			try {
+				await client.query("BEGIN");
+				const existing = receiptView(await readReceiptRows(client, runId, key, { forUpdate: true }));
+				if (existing.confirmed !== undefined) {
+					await client.query("ROLLBACK");
+					return false;
+				}
+				if (existing.claimed !== undefined) {
+					const leaseUntil = existing.claimed.leaseUntil;
+					if (leaseUntil !== undefined && input.now < leaseUntil) {
+						await client.query("ROLLBACK");
+						return false;
+					}
+					await client.query(
+						`DELETE FROM ${RECEIPT_TABLE} WHERE run_id = $1 AND subject = $2 AND host = $3 AND session_id = $4 AND state = 'claimed'`,
+						[runId, subject, key.host, key.sessionId],
+					);
+				}
+				const inserted = await client.query(
+					`INSERT INTO ${RECEIPT_TABLE} (run_id, subject, host, session_id, state, lease_until, payload)
+					 VALUES ($1, $2, $3, $4, 'claimed', $5, $6::jsonb)
+					 ON CONFLICT DO NOTHING RETURNING publication_order`,
+					[runId, subject, key.host, key.sessionId, input.leaseUntil, JSON.stringify(input.payload)],
+				);
+				await client.query("COMMIT");
+				return inserted.rows.length === 1;
+			} catch (error) {
+				await client.query("ROLLBACK").catch(() => {
+					this.journal.poisoned = true;
+				});
+				throw error;
+			}
+		});
+	}
+	confirmPresentationReceipt(key: PresentationReceiptKey, payload: unknown): Promise<StoredPresentationReceipt> {
+		return this.operationalWrite(async (client, runId) => {
+			const subject = presentationSubjectKey(key.subject);
+			const inserted = await client.query(
+				`INSERT INTO ${RECEIPT_TABLE} (run_id, subject, host, session_id, state, payload)
+				 VALUES ($1, $2, $3, $4, 'confirmed', $5::jsonb)
+				 ON CONFLICT DO NOTHING RETURNING publication_order`,
+				[runId, subject, key.host, key.sessionId, JSON.stringify(payload)],
+			);
+			if (inserted.rows[0] !== undefined) {
+				return { state: "confirmed", payload, order: BigInt(String(inserted.rows[0].publication_order)) };
+			}
+			const existing = receiptView(await readReceiptRows(client, runId, key)).confirmed;
+			if (existing === undefined) {
+				throw new Error(`Presentation receipt for Hyperchart run '${runId}' vanished during confirmation`);
+			}
+			return existing;
+		});
+	}
+	removePresentationReceipt(key: PresentationReceiptKey): Promise<void> {
+		return this.operationalWrite(async (client, runId) => {
+			await client.query(
+				`DELETE FROM ${RECEIPT_TABLE} WHERE run_id = $1 AND subject = $2 AND host = $3 AND session_id = $4`,
+				[runId, presentationSubjectKey(key.subject), key.host, key.sessionId],
+			);
 		});
 	}
 	watchRunChange(topics: readonly RunChangeTopic[], options: WaitForRunChangeOptions): RunChangeWait {
@@ -834,7 +930,7 @@ export class PostgresLogStore implements RunLogStore {
 	 * schema is created lazily, and each statement is chained behind journal
 	 * transactions because it shares their connection.
 	 */
-	private controlWrite<T>(task: (client: PgClientLike, runId: string) => Promise<T>): Promise<T> {
+	private operationalWrite<T>(task: (client: PgClientLike, runId: string) => Promise<T>): Promise<T> {
 		if (this.journal.closed) {
 			return Promise.reject(new Error("Postgres Hyperchart journal is closed"));
 		}
@@ -865,6 +961,7 @@ export class PostgresLogStore implements RunLogStore {
 				await client.query("BEGIN");
 				await client.query(`DELETE FROM ${CHECKPOINT_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${CONTROL_TABLE} WHERE run_id = $1`, [runId]);
+				await client.query(`DELETE FROM ${RECEIPT_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${RUN_STATUS_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${RUN_META_TABLE} WHERE run_id = $1`, [runId]);
 				await client.query(`DELETE FROM ${JOURNAL_TABLE} WHERE run_id = $1`, [runId]);
@@ -1520,6 +1617,7 @@ async function ensureSchema(client: PgClientLike): Promise<void> {
 			CHECKPOINT_IDENTITY_DDL,
 			RUN_STATUS_DDL,
 			CONTROL_DDL,
+			RECEIPT_DDL,
 		]) {
 			await client.query(ddl);
 		}
@@ -1844,6 +1942,49 @@ function requireBranch(branch: BranchHead | undefined, branchId: BranchId): Bran
 	}
 	return branch;
 }
+type ReceiptRow = Readonly<{
+	state: "claimed" | "confirmed";
+	payload: unknown;
+	lease_until: unknown;
+	publication_order: unknown;
+}>;
+
+async function readReceiptRows(
+	client: PgClientLike,
+	runId: string,
+	key: PresentationReceiptKey,
+	options: { forUpdate?: boolean } = {},
+): Promise<ReceiptRow[]> {
+	const result = await client.query(
+		`SELECT state, payload, lease_until, publication_order FROM ${RECEIPT_TABLE}
+		 WHERE run_id = $1 AND subject = $2 AND host = $3 AND session_id = $4${options.forUpdate === true ? " FOR UPDATE" : ""}`,
+		[runId, presentationSubjectKey(key.subject), key.host, key.sessionId],
+	);
+	return result.rows as ReceiptRow[];
+}
+
+function receiptView(rows: readonly ReceiptRow[]): PresentationReceiptView & {
+	claimed?: StoredPresentationReceipt & { leaseUntil?: number };
+} {
+	const view: { claimed?: StoredPresentationReceipt & { leaseUntil?: number }; confirmed?: StoredPresentationReceipt } =
+		{};
+	for (const row of rows) {
+		const stored: StoredPresentationReceipt = {
+			state: row.state,
+			payload: row.payload,
+			order: BigInt(String(row.publication_order)),
+		};
+		if (row.state === "confirmed") {
+			view.confirmed = stored;
+		} else {
+			const leaseUntil =
+				row.lease_until === null || row.lease_until === undefined ? undefined : pgNumber(row.lease_until);
+			view.claimed = { ...stored, ...(leaseUntil === undefined ? {} : { leaseUntil }) };
+		}
+	}
+	return view;
+}
+
 async function readRunStatusDirect(
 	client: PgClientLike,
 	runId: string,
