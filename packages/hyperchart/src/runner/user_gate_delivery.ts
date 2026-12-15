@@ -10,6 +10,9 @@ import type { RunEventPeer, RunnerToHostMessage, UserGateEvent } from "../runtim
  *
  * Only user() gates are delivered. Machine gate() actions park the branch and
  * wait for a resolved fact through the control mailbox; they send nothing.
+ *
+ * The state is a plain map owned by the runner; every function here takes it as
+ * its first argument.
  */
 export type UserGateDeliveryPolicy = Readonly<{
 	/** First retry delay; doubles each attempt. */
@@ -27,7 +30,8 @@ export const DEFAULT_USER_GATE_DELIVERY: UserGateDeliveryPolicy = {
 
 export type UserGateGiveUp = Readonly<{ branchId: BranchId; gateSeqId: number; attempts: number; elapsedMs: number }>;
 
-export type UserGateDeliveryOptions = Readonly<{
+/** How a runner reaches its hosts and what it does when none confirms. */
+export type UserGateTransport = Readonly<{
 	runId: string;
 	policy: UserGateDeliveryPolicy;
 	now?: () => number;
@@ -35,19 +39,7 @@ export type UserGateDeliveryOptions = Readonly<{
 	onGiveUp(gate: UserGateGiveUp): void;
 }>;
 
-export type UserGateDelivery = Readonly<{
-	/** Start delivering an open, unconfirmed user gate. Re-tracking a known gate is a no-op. */
-	track(branchId: BranchId, opened: UserInteractionOpenedLog): void;
-	/** A host confirmed the gate, or the gate resolved or left the branch's history. */
-	settle(branchId: BranchId, gateSeqId: number): void;
-	dropBranch(branchId: BranchId): void;
-	/** A host connected: serve every unconfirmed gate now and restart its backoff and deadline. */
-	hello(peer?: RunEventPeer): void;
-	pendingGates(): readonly Readonly<{ branchId: BranchId; gateSeqId: number; attempts: number }>[];
-	close(): void;
-}>;
-
-type Pending = {
+export type PendingUserGate = {
 	branchId: BranchId;
 	opened: UserInteractionOpenedLog;
 	attempt: number;
@@ -55,102 +47,124 @@ type Pending = {
 	timer: NodeJS.Timeout | undefined;
 };
 
-export function createUserGateDelivery(options: UserGateDeliveryOptions): UserGateDelivery {
-	const pending = new Map<string, Pending>();
-	let closed = false;
-	const now = () => options.now?.() ?? Date.now();
+/** Open, unconfirmed user gates keyed by branch and gate seqId. */
+export type UserGateDeliveryState = Map<string, PendingUserGate>;
 
-	const message = (entry: Pending): UserGateEvent => {
-		const { opened } = entry;
-		return {
-			kind: "user_gate",
-			runId: options.runId,
-			branchId: entry.branchId,
-			gateSeqId: opened.seqId,
-			actionUid: opened.actionUid,
-			prompt: opened.prompt,
-			options: opened.options,
-			events: opened.events,
-			...(opened.reply === undefined ? {} : { reply: opened.reply }),
-			attempt: entry.attempt,
-		};
-	};
+export function createUserGateDeliveryState(): UserGateDeliveryState {
+	return new Map();
+}
 
-	const dispatch = (entry: Pending, peer?: RunEventPeer): void => {
-		entry.attempt++;
-		options.send(message(entry), peer);
-		const { initialDelayMs, maxDelayMs, deadlineMs } = options.policy;
-		const delay = Math.min(initialDelayMs * 2 ** (entry.attempt - 1), maxDelayMs);
-		// The timer must keep a detached runner alive: a parked gate is its only pending work.
-		entry.timer = setTimeout(() => {
-			entry.timer = undefined;
-			if (closed || !pending.has(key(entry.branchId, entry.opened.seqId))) {
-				return;
-			}
-			const elapsedMs = now() - entry.firstSentAt;
-			if (elapsedMs >= deadlineMs) {
-				pending.delete(key(entry.branchId, entry.opened.seqId));
-				options.onGiveUp({
-					branchId: entry.branchId,
-					gateSeqId: entry.opened.seqId,
-					attempts: entry.attempt,
-					elapsedMs,
-				});
-				return;
-			}
-			dispatch(entry);
-		}, delay);
-	};
+/** Start delivering an open, unconfirmed user gate. Re-tracking a known gate is a no-op. */
+export function trackUserGate(
+	state: UserGateDeliveryState,
+	transport: UserGateTransport,
+	branchId: BranchId,
+	opened: UserInteractionOpenedLog,
+): void {
+	const id = key(branchId, opened.seqId);
+	if (state.has(id)) {
+		return;
+	}
+	const entry: PendingUserGate = { branchId, opened, attempt: 0, firstSentAt: now(transport), timer: undefined };
+	state.set(id, entry);
+	dispatch(state, transport, entry);
+}
 
-	const settle = (branchId: BranchId, gateSeqId: number): void => {
-		const entry = pending.get(key(branchId, gateSeqId));
-		if (entry === undefined) {
+/** A host confirmed the gate, or the gate resolved or left the branch's history. */
+export function settleUserGate(state: UserGateDeliveryState, branchId: BranchId, gateSeqId: number): void {
+	const entry = state.get(key(branchId, gateSeqId));
+	if (entry === undefined) {
+		return;
+	}
+	clearTimeout(entry.timer);
+	state.delete(key(branchId, gateSeqId));
+}
+
+export function dropBranchUserGates(state: UserGateDeliveryState, branchId: BranchId): void {
+	for (const entry of [...state.values()]) {
+		if (entry.branchId === branchId) {
+			settleUserGate(state, branchId, entry.opened.seqId);
+		}
+	}
+}
+
+/** A host connected: serve every unconfirmed gate now and restart its backoff and deadline. */
+export function resendUserGates(state: UserGateDeliveryState, transport: UserGateTransport, peer?: RunEventPeer): void {
+	for (const entry of state.values()) {
+		clearTimeout(entry.timer);
+		entry.attempt = 0;
+		entry.firstSentAt = now(transport);
+		dispatch(state, transport, entry, peer);
+	}
+}
+
+export function pendingUserGates(
+	state: UserGateDeliveryState,
+): readonly Readonly<{ branchId: BranchId; gateSeqId: number; attempts: number }>[] {
+	return [...state.values()].map((entry) => ({
+		branchId: entry.branchId,
+		gateSeqId: entry.opened.seqId,
+		attempts: entry.attempt,
+	}));
+}
+
+/** Stop every timer and forget every gate; the runner is closing. */
+export function closeUserGateDelivery(state: UserGateDeliveryState): void {
+	for (const entry of state.values()) {
+		clearTimeout(entry.timer);
+	}
+	state.clear();
+}
+
+function dispatch(
+	state: UserGateDeliveryState,
+	transport: UserGateTransport,
+	entry: PendingUserGate,
+	peer?: RunEventPeer,
+): void {
+	entry.attempt++;
+	transport.send(userGateMessage(transport.runId, entry), peer);
+	const { initialDelayMs, maxDelayMs, deadlineMs } = transport.policy;
+	const delay = Math.min(initialDelayMs * 2 ** (entry.attempt - 1), maxDelayMs);
+	// The timer must keep a detached runner alive: a parked gate is its only pending work.
+	entry.timer = setTimeout(() => {
+		entry.timer = undefined;
+		if (state.get(key(entry.branchId, entry.opened.seqId)) !== entry) {
 			return;
 		}
-		clearTimeout(entry.timer);
-		pending.delete(key(branchId, gateSeqId));
-	};
-
-	return {
-		track(branchId, opened) {
-			if (closed || pending.has(key(branchId, opened.seqId))) {
-				return;
-			}
-			const entry: Pending = { branchId, opened, attempt: 0, firstSentAt: now(), timer: undefined };
-			pending.set(key(branchId, opened.seqId), entry);
-			dispatch(entry);
-		},
-		settle,
-		dropBranch(branchId) {
-			for (const entry of [...pending.values()]) {
-				if (entry.branchId === branchId) {
-					settle(branchId, entry.opened.seqId);
-				}
-			}
-		},
-		hello(peer) {
-			for (const entry of pending.values()) {
-				clearTimeout(entry.timer);
-				entry.attempt = 0;
-				entry.firstSentAt = now();
-				dispatch(entry, peer);
-			}
-		},
-		pendingGates() {
-			return [...pending.values()].map((entry) => ({
+		const elapsedMs = now(transport) - entry.firstSentAt;
+		if (elapsedMs >= deadlineMs) {
+			state.delete(key(entry.branchId, entry.opened.seqId));
+			transport.onGiveUp({
 				branchId: entry.branchId,
 				gateSeqId: entry.opened.seqId,
 				attempts: entry.attempt,
-			}));
-		},
-		close() {
-			closed = true;
-			for (const entry of pending.values()) {
-				clearTimeout(entry.timer);
-			}
-			pending.clear();
-		},
+				elapsedMs,
+			});
+			return;
+		}
+		dispatch(state, transport, entry);
+	}, delay);
+}
+
+function userGateMessage(runId: string, entry: PendingUserGate): UserGateEvent {
+	const { opened } = entry;
+	return {
+		kind: "user_gate",
+		runId,
+		branchId: entry.branchId,
+		gateSeqId: opened.seqId,
+		actionUid: opened.actionUid,
+		prompt: opened.prompt,
+		options: opened.options,
+		events: opened.events,
+		...(opened.reply === undefined ? {} : { reply: opened.reply }),
+		attempt: entry.attempt,
 	};
+}
+
+function now(transport: UserGateTransport): number {
+	return transport.now?.() ?? Date.now();
 }
 
 function key(branchId: BranchId, gateSeqId: number): string {

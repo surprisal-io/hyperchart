@@ -33,12 +33,22 @@ export type {
 	RunRewindToSeqOptions,
 	RunRewindToSeqPlan,
 } from "./rewind.js";
-export { createUserGateDelivery, DEFAULT_USER_GATE_DELIVERY } from "./user_gate_delivery.js";
+export {
+	closeUserGateDelivery,
+	createUserGateDeliveryState,
+	DEFAULT_USER_GATE_DELIVERY,
+	dropBranchUserGates,
+	pendingUserGates,
+	resendUserGates,
+	settleUserGate,
+	trackUserGate,
+} from "./user_gate_delivery.js";
 export type {
-	UserGateDelivery,
-	UserGateDeliveryOptions,
+	PendingUserGate,
 	UserGateDeliveryPolicy,
+	UserGateDeliveryState,
 	UserGateGiveUp,
+	UserGateTransport,
 } from "./user_gate_delivery.js";
 export {
 	requestLiveRunnerBranchMove,
