@@ -382,7 +382,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	constructor(
 		private readonly config: HyperchartRunnerConfig & { runDir: string },
 		private readonly initialBranchIds: readonly BranchId[],
-		private readonly attemptId: string,
+		attemptId: string,
 		private readonly ast: ChartAst,
 		private readonly schemaRegistry: SchemaRegistry,
 		private readonly rootStore: RunLogStore,
