@@ -16,11 +16,7 @@ import {
 	readTerminalNotificationRequest,
 } from "../../packages/hyperchart/src/runtime/generic/terminal_notifications.js";
 import { patchRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
-import {
-	hasUserInteractionReceipt,
-	markUserInteractionReceipt,
-	readUserInteractionResponse,
-} from "../../packages/hyperchart/src/runner/user_interactions.js";
+import { readUserInteractionResponse } from "../../packages/hyperchart/src/runner/user_interactions.js";
 import { actionUidKey, updateSessionProgress } from "../../packages/hyperchart/src/runtime/generic/session_progress.js";
 import { closeRunInspectorServer } from "../../packages/hyperchart/src/inspect/inspector_server.js";
 import { createHyperchartMcpTools, type HyperchartMcpTool } from "../../packages/claude-hyperchart/src/mcp/tools.js";
@@ -592,7 +588,9 @@ export default chart({
 		await withRunStorage(storage, () =>
 			saveRunMeta(runId, { chartPath, workDir: cwd, chartId: "simple", createdAt: new Date().toISOString() }),
 		);
-		await withRunStorage(storage, () => patchRunStatus(runId, { branchIds: ["main"], chartId: "simple", state: "running" }));
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, { branchIds: ["main"], chartId: "simple", state: "running" }),
+		);
 
 		const stopped = JSON.parse(text(await tools.get("hyperchart_stop")!.handler({ runId: "stop-run" })));
 		expect(stopped.stopped).toHaveLength(1);

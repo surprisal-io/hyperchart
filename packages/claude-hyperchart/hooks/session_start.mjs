@@ -1,23 +1,11 @@
 import { readRunStatus } from "@surprisal/hyperchart/sessions";
 // SessionStart recovery: surface only this exact Claude session's live runs and
 // the shared arbiter's one pinned unanswered user gate.
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadRunMeta, listRunIds, withRunStorage } from "@surprisal/hyperchart/runtime";
-import {
-	acquireActiveUserInteraction,
-	claimUserInteractionReceipt,
-	markUserInteractionReceipt,
-} from "@surprisal/hyperchart/runner";
-
-function readJson(path) {
-	try {
-		return JSON.parse(readFileSync(path, "utf8"));
-	} catch {
-		return undefined;
-	}
-}
+import { acquireActiveUserInteraction, confirmUserInteractionPresented } from "@surprisal/hyperchart/runner";
 
 function canonicalPath(path) {
 	const absolute = resolve(path);
@@ -101,14 +89,6 @@ async function main() {
 		if (sessionId !== undefined) {
 			const owner = { runsRoot, host: "claude", sessionId, workDir: cwd };
 			active = await acquireActiveUserInteraction(owner);
-			if (active?.presentation === "pending") {
-				claimUserInteractionReceipt(active.runId, active.request.branchId, active.request.seqId, "claude", sessionId, {
-					source: "session-start",
-				});
-			}
-			// Re-arbitrate after claiming so a concurrent lower coordinate cannot also be
-			// presented by the monitor/wait path.
-			active = await acquireActiveUserInteraction(owner);
 			if (active !== undefined) {
 				lines.push(gateContext(active));
 			}
@@ -125,7 +105,7 @@ async function main() {
 			) {
 				continue;
 			}
-			const status = readRunStatus(runId);
+			const status = await readRunStatus(runId);
 			if (!isLive(status, now)) {
 				continue;
 			}
@@ -150,9 +130,15 @@ async function main() {
 		// same pinned gate remains recoverable by the monitor or another SessionStart.
 		if (active !== undefined && sessionId !== undefined) {
 			try {
-				markUserInteractionReceipt(active.runId, active.request.branchId, active.request.seqId, "claude", sessionId);
+				await confirmUserInteractionPresented(
+					active.runId,
+					active.request.branchId,
+					active.request.seqId,
+					"claude",
+					sessionId,
+				);
 			} catch {
-				// A concurrent machine close/response won after context was constructed.
+				// No live runner to confirm to, or it closed the gate meanwhile; the next runner re-delivers.
 			}
 		}
 	});
