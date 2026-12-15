@@ -80,7 +80,6 @@ async function createRequest(
 					artifacts: [],
 					...(status === "failed" ? { error: prompt } : {}),
 				},
-				terminalPresented: undefined,
 			}),
 		);
 	}

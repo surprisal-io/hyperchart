@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { agent, artifact, chart, failed, final, t, z } from "../packages/hyperchart/src/index.js";
 import { artifactOf, event, input, result } from "../packages/hyperchart/src/core/dsl.js";
 import type { DurableLogRecord } from "../packages/hyperchart/src/core/durable_events.js";
@@ -15,32 +15,19 @@ import {
 	type RunStorage,
 } from "../packages/hyperchart/src/runtime/generic/run_paths.js";
 import {
+	confirmTerminalNotificationPresented,
 	hasTerminalPresented,
+	normalizeRunStatus,
 	patchRunStatus,
 	readRunStatus,
 	recoverStaleRunStatus,
 	type TerminalNotificationPayload,
 } from "../packages/hyperchart/src/runtime/generic/run_status.js";
-import {
-	parseHostMessage,
-	parseRunnerMessage,
-	type RunnerToHostMessage,
-} from "../packages/hyperchart/src/runtime/generic/run_events.js";
-import {
-	closeDelivery,
-	createDeliveryState,
-	pendingDeliveries,
-	resendDeliveries,
-	settleDelivery,
-	trackDelivery,
-	type DeliveryGiveUp,
-	type DeliveryTransport,
-} from "../packages/hyperchart/src/runner/user_gate_delivery.js";
+import { parseRunnerMessage } from "../packages/hyperchart/src/runtime/generic/run_events.js";
 import { renderTerminalNotificationPayload } from "../packages/hyperchart/src/execution/terminal_notification.js";
 
 const roots: string[] = [];
 afterEach(() => {
-	vi.useRealTimers();
 	for (const root of roots.splice(0)) {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -159,7 +146,7 @@ describe("terminal notifications", () => {
 		expect(payload.prompt).toContain(join(workDir, "artifacts", "alpha.txt"));
 	});
 
-	it("stores terminalNotification and idempotent terminalPresented receipts in run status", async () => {
+	it("stores terminalNotification and idempotent attempt-scoped terminalPresented receipts in run status", async () => {
 		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
 		const runId = "run";
 		mkdirSync(resolveRunPaths(runId, storage).runDir, { recursive: true });
@@ -178,7 +165,6 @@ describe("terminal notifications", () => {
 				branchIds: [],
 				attemptId: "attempt-1",
 				terminalNotification: payload,
-				terminalPresented: undefined,
 			}),
 		);
 
@@ -186,14 +172,30 @@ describe("terminal notifications", () => {
 		expect(initial?.terminalNotification).toEqual(payload);
 		expect(hasTerminalPresented(initial, "pi", "session-a")).toBe(false);
 
+		// A stale attemptId confirmation is ignored.
 		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 100 } }),
+			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 50, attemptId: "attempt-old" },
+			}),
+		);
+		expect(hasTerminalPresented(await withRunStorage(storage, () => readRunStatus(runId)), "pi", "session-a")).toBe(
+			false,
+		);
+
+		await withRunStorage(storage, () =>
+			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 100, attemptId: "attempt-1" },
+			}),
 		);
 		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 200 } }),
+			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 200, attemptId: "attempt-1" },
+			}),
 		);
 		await withRunStorage(storage, () =>
-			patchRunStatus(runId, { confirmTerminalPresented: { host: "claude", sessionId: "session-a", at: 300 } }),
+			patchRunStatus(runId, {
+				confirmTerminalPresented: { host: "claude", sessionId: "session-a", at: 300, attemptId: "attempt-1" },
+			}),
 		);
 
 		const after = await withRunStorage(storage, () => readRunStatus(runId));
@@ -206,7 +208,7 @@ describe("terminal notifications", () => {
 		expect(hasTerminalPresented(after, "pi", "session-b")).toBe(false);
 	});
 
-	it("clears terminalNotification and terminalPresented when resuming to starting", async () => {
+	it("automatically clears terminalNotification and terminalPresented on non-terminal states and ignores non-terminal confirmations", async () => {
 		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
 		const runId = "run";
 		mkdirSync(resolveRunPaths(runId, storage).runDir, { recursive: true });
@@ -229,6 +231,7 @@ describe("terminal notifications", () => {
 			}),
 		);
 
+		// Transitioning to starting (or stopped) clears both fields automatically without manual undefineds.
 		const resumed = await withRunStorage(storage, () =>
 			patchRunStatus(runId, {
 				chartId: "chart",
@@ -237,13 +240,43 @@ describe("terminal notifications", () => {
 				attemptId: "attempt-2",
 				error: undefined,
 				exitCode: undefined,
-				terminalNotification: undefined,
-				terminalPresented: undefined,
 			}),
 		);
 		expect(resumed.state).toBe("starting");
 		expect(resumed.terminalNotification).toBeUndefined();
 		expect(resumed.terminalPresented).toBeUndefined();
+
+		// Confirmations in a non-terminal state are ignored.
+		const confirmedWhileStarting = await withRunStorage(storage, () =>
+			patchRunStatus(runId, { confirmTerminalPresented: { host: "pi", sessionId: "session-a", at: 200 } }),
+		);
+		expect(confirmedWhileStarting.terminalPresented).toBeUndefined();
+	});
+
+	it("does not fabricate a status file when confirming a missing run", async () => {
+		const storage: RunStorage = { kind: "jsonl", rootDir: tempRoot(), layout: "sha256" };
+		const runId = "missing-run";
+		const result = await withRunStorage(storage, () => confirmTerminalNotificationPresented(runId, "pi", "session-a"));
+		expect(result).toBeUndefined();
+		expect(existsSync(resolveRunPaths(runId, storage).runDir)).toBe(false);
+	});
+
+	it("ignores malformed terminalPresented entries when normalizing status", () => {
+		const normalizedStatus = normalizeRunStatus(
+			{
+				version: 2,
+				runId: "run",
+				chartId: "chart",
+				state: "complete",
+				branchIds: [],
+				startedAt: 1,
+				updatedAt: 2,
+				terminalPresented: [{ host: "pi", sessionId: 123, at: "bad" }],
+			},
+			"run",
+		);
+		expect(normalizedStatus?.state).toBe("complete");
+		expect(normalizedStatus?.terminalPresented).toBeUndefined();
 	});
 
 	it("recovers a stale dead run into failed status with a terminal notification", async () => {
@@ -272,86 +305,12 @@ describe("terminal notifications", () => {
 		expect(recovered?.terminalPresented).toBeUndefined();
 	});
 
-	it("parses terminal, terminal_ref, and terminal_presented event channel messages", () => {
-		const payload: TerminalNotificationPayload = {
-			runId: "run-1",
-			branchId: "main",
-			chartId: "chart-1",
-			outcome: "complete",
-			prompt: "Done.",
-			artifacts: ["/tmp/a.txt"],
-		};
-		expect(parseRunnerMessage(JSON.stringify({ kind: "terminal", runId: "run-1", payload, attempt: 1 }))).toEqual({
+	it("parses terminal wake-up messages on the run event channel", () => {
+		expect(parseRunnerMessage(JSON.stringify({ kind: "terminal", runId: "run-1" }))).toEqual({
 			kind: "terminal",
 			runId: "run-1",
-			payload,
-			attempt: 1,
 		});
-		expect(parseRunnerMessage(JSON.stringify({ kind: "terminal_ref", runId: "run-1", attempt: 2 }))).toEqual({
-			kind: "terminal_ref",
-			runId: "run-1",
-			attempt: 2,
-		});
-		expect(
-			parseHostMessage(
-				JSON.stringify({ kind: "terminal_presented", runId: "run-1", host: "pi", sessionId: "session-a" }),
-			),
-		).toEqual({
-			kind: "terminal_presented",
-			runId: "run-1",
-			host: "pi",
-			sessionId: "session-a",
-		});
-		expect(
-			parseRunnerMessage(JSON.stringify({ kind: "terminal", runId: "run-1", payload: {}, attempt: 1 })),
-		).toBeUndefined();
-	});
-
-	it("delivers terminal notifications with backoff, resets on hello, and stops on settle or deadline", () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(1_000_000);
-		const sent: RunnerToHostMessage[] = [];
-		const gaveUp: DeliveryGiveUp<TerminalNotificationPayload>[] = [];
-		const state = createDeliveryState<TerminalNotificationPayload>();
-		const transport: DeliveryTransport<TerminalNotificationPayload> = {
-			policy: { initialDelayMs: 1_000, maxDelayMs: 4_000, deadlineMs: 10_000 },
-			buildMessage: (payload, attempt) => ({ kind: "terminal", runId: payload.runId, payload, attempt }),
-			send: (message) => sent.push(message),
-			keepAlive: () => false,
-			onGiveUp: (entry) => gaveUp.push(entry),
-		};
-		const payload: TerminalNotificationPayload = {
-			runId: "run-1",
-			branchId: "main",
-			chartId: "chart-1",
-			outcome: "complete",
-			prompt: "Done.",
-			artifacts: [],
-		};
-
-		trackDelivery(state, transport, "terminal", payload);
-		expect(sent).toHaveLength(1);
-		expect(sent[0]).toEqual({ kind: "terminal", runId: "run-1", payload, attempt: 1 });
-
-		vi.advanceTimersByTime(1_000);
-		expect(sent).toHaveLength(2);
-		expect(sent[1]?.attempt).toBe(2);
-
-		resendDeliveries(state, transport);
-		expect(sent).toHaveLength(3);
-		expect(sent[2]?.attempt).toBe(1);
-
-		vi.advanceTimersByTime(11_000);
-		expect(gaveUp).toHaveLength(1);
-		expect(pendingDeliveries(state)).toEqual([]);
-
-		// Settling cancels further retries immediately.
-		trackDelivery(state, transport, "terminal", payload);
-		const countAfterTrack = sent.length;
-		settleDelivery(state, "terminal");
-		vi.advanceTimersByTime(20_000);
-		expect(sent).toHaveLength(countAfterTrack);
-		closeDelivery(state);
+		expect(parseRunnerMessage(JSON.stringify({ kind: "terminal" }))).toBeUndefined();
 	});
 
 	it("preserves explicit failed outcomes independently of final names", async () => {

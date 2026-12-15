@@ -134,9 +134,8 @@ const RUN_STATUS_DDL = `CREATE TABLE IF NOT EXISTS ${RUN_STATUS_TABLE} (
   terminal_notification jsonb,
   terminal_presented jsonb
 )`;
-const RUN_STATUS_TERMINAL_NOTIFICATION_MIGRATION_DDL = `ALTER TABLE ${RUN_STATUS_TABLE}
-  ADD COLUMN IF NOT EXISTS terminal_notification jsonb`;
-const RUN_STATUS_TERMINAL_PRESENTED_MIGRATION_DDL = `ALTER TABLE ${RUN_STATUS_TABLE}
+const RUN_STATUS_TERMINAL_MIGRATION_DDL = `ALTER TABLE ${RUN_STATUS_TABLE}
+  ADD COLUMN IF NOT EXISTS terminal_notification jsonb,
   ADD COLUMN IF NOT EXISTS terminal_presented jsonb`;
 /** Runner control mailbox: requests and results share one table, keyed by role and id. */
 const CONTROL_DDL = `CREATE TABLE IF NOT EXISTS ${CONTROL_TABLE} (
@@ -1602,11 +1601,19 @@ async function ensureSchema(client: PgClientLike): Promise<void> {
 			CHECKPOINT_DDL,
 			CHECKPOINT_IDENTITY_DDL,
 			RUN_STATUS_DDL,
-			RUN_STATUS_TERMINAL_NOTIFICATION_MIGRATION_DDL,
-			RUN_STATUS_TERMINAL_PRESENTED_MIGRATION_DDL,
 			CONTROL_DDL,
 		]) {
 			await client.query(ddl);
+		}
+		// Only take ACCESS EXCLUSIVE on hyperchart_run_status when upgrading an older table.
+		const columns = await client.query(
+			`SELECT column_name FROM information_schema.columns
+			 WHERE table_schema = current_schema() AND table_name = $1
+			   AND column_name IN ('terminal_notification', 'terminal_presented')`,
+			[RUN_STATUS_TABLE],
+		);
+		if (columns.rows.length < 2) {
+			await client.query(RUN_STATUS_TERMINAL_MIGRATION_DDL);
 		}
 		await client.query("COMMIT");
 	} catch (error) {

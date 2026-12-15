@@ -1,5 +1,4 @@
 import { openRunLogStore } from "./log_store_factory.js";
-import { connectRunEvents } from "./run_events.js";
 import { resolveRunPaths, type RunStorage } from "./run_paths.js";
 import {
 	defaultFailedTerminalNotificationPayload,
@@ -90,32 +89,41 @@ export async function recoverStaleRunStatus(
 				chartId: status.chartId,
 				error,
 			}),
-			terminalPresented: undefined,
 		},
 		storage,
 	);
 }
 
 /**
- * Confirm that this host session presented the run's terminal notification.
- * Notifies a live runner over the event channel if reachable (to stop backoff
- * retries) and records the confirmation directly in run status (idempotent by
- * host+sessionId) so confirmation works even after the runner has exited.
+ * Record that this host session presented the run's terminal notification
+ * directly in operational run status (idempotent by host+sessionId,
+ * transactional on PostgreSQL, last-writer-wins on JSONL). Returns undefined
+ * without writing when no status exists for the run.
  */
 export async function confirmTerminalNotificationPresented(
 	runId: string,
 	host: string,
 	sessionId: string,
-	storage?: RunStorage,
-): Promise<HyperchartRunStatus> {
-	const resolvedStorage = resolveRunPaths(runId, storage).storage;
-	const client = await connectRunEvents(runId, resolvedStorage, { onMessage: () => {} }).catch(() => undefined);
-	if (client !== undefined) {
-		try {
-			client.send({ kind: "terminal_presented", runId, host, sessionId });
-		} finally {
-			client.close();
+	options: { attemptId?: string; storage?: RunStorage } = {},
+): Promise<HyperchartRunStatus | undefined> {
+	const store = await openRunLogStore(runId, {
+		access: "read",
+		...(options.storage === undefined ? {} : { storage: options.storage }),
+	});
+	try {
+		const previous = await store.readRunStatus();
+		if (previous === undefined) {
+			return undefined;
 		}
+		return await store.patchRunStatus({
+			confirmTerminalPresented: {
+				host,
+				sessionId,
+				at: Date.now(),
+				...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+			},
+		});
+	} finally {
+		await store.close();
 	}
-	return patchRunStatus(runId, { confirmTerminalPresented: { host, sessionId, at: Date.now() } }, storage);
 }

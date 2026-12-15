@@ -17,7 +17,7 @@ import {
 } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 
 // Replace only metadata transport and process spawning. Exercise the real Pi
-// registration, storage scope, watcher, notification outbox and receipt protocol.
+// registration, storage scope, watcher, terminal status, and confirmation flow.
 const metadata = vi.hoisted(() => new Map<string, RunMeta>());
 vi.mock("../../packages/hyperchart/src/runtime/generic/run_dir.js", async (original) => ({
 	...(await original<typeof import("../../packages/hyperchart/src/runtime/generic/run_dir.js")>()),
@@ -147,7 +147,6 @@ function fixture(kind: RunStorage["kind"]) {
 						artifacts: [],
 						error: "launch failed",
 					},
-					terminalPresented: undefined,
 				});
 			}),
 		receipted: () => scoped(async () => hasTerminalPresented(await readRunStatus(runId), "pi", "owner")),

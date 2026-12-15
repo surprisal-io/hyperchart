@@ -813,7 +813,6 @@ describe("hyperchart extension", () => {
 				state: "complete",
 				attemptId: "attempt-2",
 				terminalNotification: payload,
-				terminalPresented: undefined,
 			}),
 		);
 		let sessionStart: ((event: { reason: string }, ctx: ExtensionCommandContext) => Promise<void>) | undefined;

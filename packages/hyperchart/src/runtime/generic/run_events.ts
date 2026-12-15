@@ -1,14 +1,14 @@
 /**
  * Run event channel between the live runner and the host sessions that show
- * user() gates to humans. The runner publishes an open user gate with its full
- * content; a host that showed it confirms back on the same channel; the runner
- * then records the confirmation in the journal. Machine gate() actions never use
- * this channel.
+ * user() gates and terminal notifications to humans. The runner publishes open
+ * user gates with their full content (and re-sends them on reconnect/backoff
+ * until confirmed) plus a one-shot terminal wake-up when the run finishes.
+ * Machine gate() actions never use this channel.
  *
  * Transport: a unix socket owned by the runner for JSONL storage, PostgreSQL
  * NOTIFY in both directions for PostgreSQL storage. Messages are hints, not
- * durable facts: every open gate stays in the journal, and the runner re-sends
- * unconfirmed gates on reconnect and on a backoff timer.
+ * durable facts: every open gate stays in the journal, and terminal
+ * notifications stay in operational run status.
  */
 import { resolveRunPaths, type RunStorage } from "./run_paths.js";
 import { connectPostgres, servePostgres } from "./run_events_postgres.js";
@@ -24,7 +24,6 @@ export { parseHostMessage, parseRunnerMessage } from "./run_events_model.js";
 export type {
 	HostHello,
 	HostPresented,
-	HostTerminalPresented,
 	HostToRunnerMessage,
 	RunEventClient,
 	RunEventClientHandlers,
@@ -33,7 +32,6 @@ export type {
 	RunEventServerHandlers,
 	RunnerToHostMessage,
 	TerminalNotificationEvent,
-	TerminalNotificationRef,
 	UserGateEvent,
 	UserGateRef,
 } from "./run_events_model.js";

@@ -8,14 +8,15 @@ import {
 	type RunEventServer,
 	type RunEventServerHandlers,
 	type RunnerToHostMessage,
-	type TerminalNotificationRef,
 	type UserGateRef,
 } from "./run_events_model.js";
 
 /**
  * PostgreSQL transport: NOTIFY in both directions through the shared per-DSN
- * listener. Payloads are capped at 8000 bytes, so an oversized gate is sent by
- * reference and the host loads the opened record from the journal.
+ * listener. Carries user() gate events and terminal wake-ups on
+ * USER_GATE_CHANNEL, and host messages on HOST_CHANNEL. Payloads are capped at
+ * 8000 bytes, so an oversized gate is sent by reference and the host loads the
+ * opened record from the journal.
  */
 export const USER_GATE_CHANNEL = "hyperchart_user_gate";
 export const HOST_CHANNEL = "hyperchart_host";
@@ -54,7 +55,10 @@ export function servePostgres(
 		broadcast,
 		close: async () => {
 			if (pendingNotifies.size > 0) {
-				await Promise.allSettled([...pendingNotifies]);
+				await Promise.race([
+					Promise.allSettled([...pendingNotifies]),
+					new Promise<void>((resolve) => setTimeout(resolve, 100).unref()),
+				]);
 			}
 			unsubscribe();
 		},
@@ -89,33 +93,18 @@ export async function connectPostgres(
 	};
 }
 
-/** Full content when it fits the NOTIFY limit, otherwise a reference the host resolves from storage. */
+/** Full content when it fits the NOTIFY limit, otherwise a reference the host resolves from the journal. */
 function serializeForNotify(message: RunnerToHostMessage): string {
 	const full = JSON.stringify(message);
-	if (Buffer.byteLength(full) <= NOTIFY_PAYLOAD_LIMIT) {
+	if (message.kind !== "user_gate" || Buffer.byteLength(full) <= NOTIFY_PAYLOAD_LIMIT) {
 		return full;
 	}
-	switch (message.kind) {
-		case "user_gate": {
-			const ref: UserGateRef = {
-				kind: "user_gate_ref",
-				runId: message.runId,
-				branchId: message.branchId,
-				gateSeqId: message.gateSeqId,
-				attempt: message.attempt,
-			};
-			return JSON.stringify(ref);
-		}
-		case "terminal": {
-			const ref: TerminalNotificationRef = {
-				kind: "terminal_ref",
-				runId: message.runId,
-				attempt: message.attempt,
-			};
-			return JSON.stringify(ref);
-		}
-		case "user_gate_ref":
-		case "terminal_ref":
-			return full;
-	}
+	const ref: UserGateRef = {
+		kind: "user_gate_ref",
+		runId: message.runId,
+		branchId: message.branchId,
+		gateSeqId: message.gateSeqId,
+		attempt: message.attempt,
+	};
+	return JSON.stringify(ref);
 }

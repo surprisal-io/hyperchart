@@ -19,7 +19,6 @@ import type {
 	BranchMetadata,
 	DurableLogRecord,
 	DurableRecordDraft,
-	UserInteractionOpenedLog,
 } from "../core/durable_events.js";
 import type { SchemaRegistry } from "../core/schema_registry.js";
 import { ChartRuntime } from "../runtime/generic/chart_runtime.js";
@@ -44,23 +43,21 @@ import {
 import {
 	serveRunEvents,
 	type HostPresented,
-	type HostTerminalPresented,
 	type HostToRunnerMessage,
 	type RunEventPeer,
 	type RunEventServer,
 } from "../runtime/generic/run_events.js";
 import {
-	closeDelivery,
-	createDeliveryState,
+	closeUserGateDelivery,
+	createUserGateDeliveryState,
 	DEFAULT_USER_GATE_DELIVERY,
-	dropDeliveriesMatching,
-	resendDeliveries,
-	settleDelivery,
-	trackDelivery,
-	userGateMessage,
-	type DeliveryState,
-	type DeliveryTransport,
+	dropBranchUserGates,
+	resendUserGates,
+	settleUserGate,
+	trackUserGate,
 	type UserGateDeliveryPolicy,
+	type UserGateDeliveryState,
+	type UserGateTransport,
 } from "./user_gate_delivery.js";
 import { watchSessionSteering } from "../runtime/generic/session_steering.js";
 import { watchRunnerControl, type RunnerMoveBranchCommit } from "../runtime/generic/runner_control.js";
@@ -375,9 +372,9 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private stopSteering: (() => void) | undefined;
 	private stopControl: (() => void) | undefined;
 	private readonly events: RunEventServer;
-	/** Open user gates and terminal notifications awaiting a host's confirmation; see user_gate_delivery.ts. */
-	private readonly delivery: DeliveryState<RunnerDeliveryItem> = createDeliveryState();
-	private readonly deliveryTransport: DeliveryTransport<RunnerDeliveryItem>;
+	/** Open user gates awaiting a host's confirmation; see user_gate_delivery.ts. */
+	private readonly gateDelivery: UserGateDeliveryState = createUserGateDeliveryState();
+	private readonly gateTransport: UserGateTransport;
 	private shutdownSignal: NodeJS.Signals | undefined;
 	private readonly onSigterm = AsyncLocalStorage.bind(() => void this.close("SIGTERM"));
 	private readonly onSigint = AsyncLocalStorage.bind(() => void this.close("SIGINT"));
@@ -417,35 +414,17 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.events.ready.catch((error: unknown) =>
 			console.warn(`Hyperchart run events transport unavailable: ${errorMessage(error)}`),
 		);
-		this.deliveryTransport = {
+		this.gateTransport = {
+			runId: config.runId,
 			policy: { ...DEFAULT_USER_GATE_DELIVERY, ...config.userGateDelivery },
-			buildMessage: (item, attempt) => {
-				switch (item.kind) {
-					case "user_gate":
-						return userGateMessage(config.runId, item, attempt);
-					case "terminal":
-						return { kind: "terminal", runId: config.runId, payload: item.payload, attempt };
-				}
-			},
 			send: (message, peer) => (peer === undefined ? this.events.broadcast(message) : peer.send(message)),
-			keepAlive: (item) => item.kind === "user_gate",
-			onGiveUp: ({ item, attempts, elapsedMs }) => {
-				switch (item.kind) {
-					case "user_gate":
-						this.live
-							.get(item.branchId)
-							?.runtime?.failUserGate(
-								item.effectId,
-								`No host confirmed presentation of user gate ${item.opened.seqId} after ${attempts} attempts over ${Math.round(elapsedMs / 1000)}s`,
-							);
-						return;
-					case "terminal":
-						console.warn(
-							`No host confirmed presentation of terminal notification for run ${config.runId} after ${attempts} attempts over ${Math.round(elapsedMs / 1000)}s`,
-						);
-						return;
-				}
-			},
+			onGiveUp: (gate) =>
+				this.live
+					.get(gate.branchId)
+					?.runtime?.failUserGate(
+						gate.effectId,
+						`No host confirmed presentation of user gate ${gate.gateSeqId} after ${gate.attempts} attempts over ${Math.round(gate.elapsedMs / 1000)}s`,
+					),
 		};
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
@@ -1542,7 +1521,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private disposeEntry(entry: BranchEntry, saveCheckpoint = true): Promise<void> {
-		dropDeliveriesMatching(this.delivery, (item) => item.kind === "user_gate" && item.branchId === entry.branchId);
+		dropBranchUserGates(this.gateDelivery, entry.branchId);
 		entry.disposal ??= (async () => {
 			await entry.ready.promise;
 			try {
@@ -1673,12 +1652,8 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				exitCode: terminalState === "failed" ? 1 : 0,
 				error,
 				terminalNotification,
-				terminalPresented: undefined,
 			});
-			trackDelivery(this.delivery, this.deliveryTransport, TERMINAL_DELIVERY_KEY, {
-				kind: "terminal",
-				payload: terminalNotification,
-			});
+			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
 			if (terminalState === "failed") {
 				process.exitCode = 1;
 			}
@@ -1697,13 +1672,9 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 					exitCode: 1,
 					error: message,
 					terminalNotification: fallbackNotification,
-					terminalPresented: undefined,
 				})
 				.catch((statusError: unknown) => console.warn(`Hyperchart status write failed: ${errorMessage(statusError)}`));
-			trackDelivery(this.delivery, this.deliveryTransport, TERMINAL_DELIVERY_KEY, {
-				kind: "terminal",
-				payload: fallbackNotification,
-			});
+			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
 			process.exitCode = 1;
 			state = "failed";
 			error = message;
@@ -1720,15 +1691,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private applyUserGateEffect(branchId: BranchId, effect: UserGateEffect): void {
 		switch (effect.op) {
 			case "deliver":
-				trackDelivery(this.delivery, this.deliveryTransport, userGateDeliveryKey(branchId, effect.opened.seqId), {
-					kind: "user_gate",
-					branchId,
-					effectId: effect.id,
-					opened: effect.opened,
-				});
+				trackUserGate(this.gateDelivery, this.gateTransport, branchId, effect.id, effect.opened);
 				return;
 			case "settle":
-				settleDelivery(this.delivery, userGateDeliveryKey(branchId, effect.gateSeqId));
+				settleUserGate(this.gateDelivery, branchId, effect.gateSeqId);
 				return;
 		}
 	}
@@ -1736,29 +1702,14 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	private handleHostMessage(message: HostToRunnerMessage, peer: RunEventPeer): void {
 		switch (message.kind) {
 			case "hello":
-				resendDeliveries(this.delivery, this.deliveryTransport, peer);
+				resendUserGates(this.gateDelivery, this.gateTransport, peer);
 				return;
 			case "presented":
 				void this.markPresented(message).catch((error: unknown) =>
 					console.warn(`Hyperchart user gate confirmation failed: ${errorMessage(error)}`),
 				);
 				return;
-			case "terminal_presented":
-				void this.markTerminalPresented(message).catch((error: unknown) =>
-					console.warn(`Hyperchart terminal notification confirmation failed: ${errorMessage(error)}`),
-				);
-				return;
 		}
-	}
-
-	private async markTerminalPresented({ host, sessionId }: HostTerminalPresented): Promise<void> {
-		settleDelivery(this.delivery, TERMINAL_DELIVERY_KEY);
-		if (this.phase === "closed") {
-			return;
-		}
-		await this.rootStore.patchRunStatus({
-			confirmTerminalPresented: { host, sessionId, at: Date.now() },
-		});
 	}
 
 	/**
@@ -1773,7 +1724,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		}
 		const entry = this.live.get(branchId);
 		if (entry === undefined || entry.draining) {
-			settleDelivery(this.delivery, userGateDeliveryKey(branchId, gateSeqId));
+			settleUserGate(this.gateDelivery, branchId, gateSeqId);
 			return;
 		}
 		const records = await this.trackBranchOperation([branchId], operation, async () => {
@@ -1791,7 +1742,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		});
 		if (records === undefined) {
 			// Already confirmed by this session, or no longer open: nothing left to deliver.
-			settleDelivery(this.delivery, userGateDeliveryKey(branchId, gateSeqId));
+			settleUserGate(this.gateDelivery, branchId, gateSeqId);
 		}
 	}
 
@@ -1978,7 +1929,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private async closeEventDelivery(): Promise<void> {
-		closeDelivery(this.delivery);
+		closeUserGateDelivery(this.gateDelivery);
 		await this.events
 			.close()
 			.catch((error: unknown) => console.warn(`Hyperchart run events close failed: ${errorMessage(error)}`));
@@ -1988,16 +1939,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.stopOperationalResources();
 		void this.closeEventDelivery();
 	}
-}
-
-type RunnerDeliveryItem =
-	| Readonly<{ kind: "user_gate"; branchId: BranchId; effectId: string; opened: UserInteractionOpenedLog }>
-	| Readonly<{ kind: "terminal"; payload: TerminalNotificationPayload }>;
-
-const TERMINAL_DELIVERY_KEY = "terminal";
-
-function userGateDeliveryKey(branchId: BranchId, gateSeqId: number): string {
-	return `gate\0${branchId}\0${gateSeqId}`;
 }
 
 /** Prepare a shared journal and reserve initial branches without launching them. */
@@ -2038,8 +1979,6 @@ async function prepareRunnerController(
 		heartbeatAt: Date.now(),
 		error: undefined,
 		exitCode: undefined,
-		terminalNotification: undefined,
-		terminalPresented: undefined,
 	});
 	try {
 		await assertChartPreflight(config.chartPath);
@@ -2090,7 +2029,6 @@ async function prepareRunnerController(
 			exitCode: 1,
 			error: message,
 			terminalNotification,
-			terminalPresented: undefined,
 		});
 		process.exitCode = 1;
 		throw error;
@@ -2106,7 +2044,7 @@ export async function runHyperchartRunner(
 		const controller = await createHyperchartRunnerController(config, buildExecutor);
 		await controller.start();
 	} catch {
-		// Factory failures are already durably reported through status and the outbox.
+		// Factory failures are already reported through operational run status.
 	}
 }
 

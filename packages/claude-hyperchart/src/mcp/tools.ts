@@ -302,8 +302,6 @@ export function createHyperchartMcpTools(deps: HyperchartMcpDeps): HyperchartMcp
 					heartbeatAt: Date.now(),
 					error: undefined,
 					exitCode: undefined,
-					terminalNotification: undefined,
-					terminalPresented: undefined,
 				});
 				const hostPaths = claudeHostPaths();
 				const sharedChartsDir = hostPaths.getSharedHyperchartsDir(workDir);

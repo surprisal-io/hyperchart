@@ -194,22 +194,25 @@ export async function emitPendingClaudeTerminalNotifications(options: ClaudeMoni
 		) {
 			continue;
 		}
+		const payload = current.terminalNotification;
 		// Confirm only after stdout accepts the line. A crash between write and confirmation
 		// intentionally permits at-least-once redelivery.
 		await writeLine(
 			serializeMonitorEnvelope({
 				customType: "hyperchart-terminal",
-				runId: pending.payload.runId,
-				content: `Hyperchart run ${pending.payload.runId} (${pending.payload.chartId}) reached ${pending.payload.outcome}. Open hyperchart_view for full results.`,
+				runId: payload.runId,
+				content: `Hyperchart run ${payload.runId} (${payload.chartId}) reached ${payload.outcome}. Open hyperchart_view for full results.`,
 				details: {
-					runId: pending.payload.runId,
-					chartId: pending.payload.chartId,
-					outcome: pending.payload.outcome,
-					...(pending.attemptId === undefined ? {} : { attemptId: pending.attemptId }),
+					runId: payload.runId,
+					chartId: payload.chartId,
+					outcome: payload.outcome,
+					...(current.attemptId === undefined ? {} : { attemptId: current.attemptId }),
 				},
 			}),
 		);
-		await confirmTerminalNotificationPresented(pending.runId, "claude", options.sessionId);
+		await confirmTerminalNotificationPresented(pending.runId, "claude", options.sessionId, {
+			...(current.attemptId === undefined ? {} : { attemptId: current.attemptId }),
+		});
 		delivered++;
 	}
 	return delivered;

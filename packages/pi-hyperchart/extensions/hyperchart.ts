@@ -483,6 +483,7 @@ type PiInteractionState = { key?: string; phase: PiInteractionPhase };
 class PiUserInteractionCoordinator {
 	private state: PiInteractionState = { phase: "pending" };
 	private scanning: Promise<void> | undefined;
+	private rescan = false;
 	/** Live event channels to this session's runners, keyed by run id. */
 	private readonly channels = new Map<string, RunEventClient>();
 	private readonly connecting = new Set<string>();
@@ -591,16 +592,22 @@ class PiUserInteractionCoordinator {
 
 	async scan(): Promise<void> {
 		if (this.scanning !== undefined) {
+			this.rescan = true;
 			return this.scanning;
 		}
-		this.scanning = this.scanOnce()
-			.catch(() => {
-				// A resolution/close can land between arbitration and presentation. The loser
-				// must not crash the host; the next event or settle converges on journal state.
-			})
-			.finally(() => {
-				this.scanning = undefined;
-			});
+		this.scanning = (async () => {
+			do {
+				this.rescan = false;
+				try {
+					await this.scanOnce();
+				} catch {
+					// A resolution/close can land between arbitration and presentation. The loser
+					// must not crash the host; the next event or settle converges on journal state.
+				}
+			} while (this.rescan && !this.stopped);
+		})().finally(() => {
+			this.scanning = undefined;
+		});
 		return this.scanning;
 	}
 
@@ -2048,8 +2055,6 @@ async function startHyperchartRun(opts: RunStartOptions, ctx: HyperchartContext)
 		heartbeatAt: Date.now(),
 		error: undefined,
 		exitCode: undefined,
-		terminalNotification: undefined,
-		terminalPresented: undefined,
 	});
 	const sharedChartsDir = getSharedHyperchartsDir(workDir);
 	const { modelRoles, toolsets } = loadHostSettings(
@@ -2139,6 +2144,7 @@ async function deliverPendingPiTerminalNotification(
 	pi: ExtensionAPI,
 	ctx: HyperchartContext,
 	runId: string,
+	options: { skipGateCheck?: boolean } = {},
 ): Promise<boolean> {
 	const meta = await loadRunMetaIfPresent(runId);
 	const sessionId = ctx.sessionManager.getSessionId();
@@ -2151,7 +2157,7 @@ async function deliverPendingPiTerminalNotification(
 	}
 	// A visible or queued owned gate is the current conversational boundary. Leave the
 	// terminal notification unconfirmed so it remains recoverable after the gate is resolved.
-	if ((await activePiUserInteraction(ctx)) !== undefined) {
+	if (options.skipGateCheck !== true && (await activePiUserInteraction(ctx)) !== undefined) {
 		return false;
 	}
 	const status = await recoverStaleRunStatus(runId);
@@ -2168,7 +2174,9 @@ async function deliverPendingPiTerminalNotification(
 	// The Pi session log is the host acknowledgement. It must be checked even when
 	// the status confirmation is missing (for example, a crash after sendMessage).
 	if (piSessionContainsTerminalNotification(ctx, runId, status.attemptId)) {
-		await confirmTerminalNotificationPresented(runId, "pi", sessionId);
+		await confirmTerminalNotificationPresented(runId, "pi", sessionId, {
+			...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+		});
 		return false;
 	}
 	const deliveryKey = `${sessionId}\0${runId}\0${status.attemptId ?? ""}`;
@@ -2194,7 +2202,9 @@ async function deliverPendingPiTerminalNotification(
 		);
 		// Never confirm before Pi accepts/persists the custom message: a crash before
 		// send remains recoverable, while a crash here is deduplicated by the session log.
-		await confirmTerminalNotificationPresented(runId, "pi", sessionId);
+		await confirmTerminalNotificationPresented(runId, "pi", sessionId, {
+			...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+		});
 		return true;
 	} finally {
 		deliveringPiTerminals.delete(deliveryKey);
@@ -2278,7 +2288,7 @@ async function recoverPiTerminalNotifications(pi: ExtensionAPI, ctx: HyperchartC
 	}
 	for (const runId of await listRunIds()) {
 		try {
-			await deliverPendingPiTerminalNotification(pi, ctx, runId);
+			await deliverPendingPiTerminalNotification(pi, ctx, runId, { skipGateCheck: true });
 		} catch {
 			// One concurrently-created, malformed, or temporarily unavailable run must not
 			// prevent recovery of other runs owned by this session.

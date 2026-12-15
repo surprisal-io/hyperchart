@@ -52,12 +52,16 @@ export type HyperchartRunStatus = {
 };
 
 export type RunStatusPatch = {
-	[K in keyof Omit<HyperchartRunStatus, "version" | "runId" | "startedAt">]?:
-		| Omit<HyperchartRunStatus, "version" | "runId" | "startedAt">[K]
+	[K in keyof Omit<HyperchartRunStatus, "version" | "runId" | "startedAt" | "terminalPresented">]?:
+		| Omit<HyperchartRunStatus, "version" | "runId" | "startedAt" | "terminalPresented">[K]
 		| undefined;
 } & {
-	/** Atomically append a host+sessionId presentation receipt if not already present on a terminal status. */
-	confirmTerminalPresented?: TerminalPresentedReceipt;
+	/**
+	 * Append a host+sessionId presentation receipt if not already present on a
+	 * terminal status. When attemptId is supplied and differs from the current
+	 * status's attemptId, the stale confirmation is ignored.
+	 */
+	confirmTerminalPresented?: TerminalPresentedReceipt & { attemptId?: string };
 };
 
 export function defaultFailedTerminalNotificationPayload(input: {
@@ -78,7 +82,7 @@ export function defaultFailedTerminalNotificationPayload(input: {
 }
 
 export function hasTerminalPresented(
-	status: HyperchartRunStatus | undefined,
+	status: Pick<HyperchartRunStatus, "terminalPresented"> | undefined,
 	host: string,
 	sessionId: string,
 ): boolean {
@@ -98,14 +102,27 @@ export function applyRunStatusPatch(
 	const error = valueFor("error", patch, previous);
 	const replayWarnings = valueFor("replayWarnings", patch, previous);
 	const attemptId = valueFor("attemptId", patch, previous);
-	const terminalNotification = valueFor("terminalNotification", patch, previous);
-	let terminalPresented = valueFor("terminalPresented", patch, previous);
 	const nextState = valueFor("state", patch, previous) ?? "starting";
-	if (patch.confirmTerminalPresented !== undefined && (nextState === "complete" || nextState === "failed")) {
+	const isTerminalOutcome = nextState === "complete" || nextState === "failed";
+	const terminalNotification = isTerminalOutcome ? valueFor("terminalNotification", patch, previous) : undefined;
+	let terminalPresented: readonly TerminalPresentedReceipt[] | undefined =
+		isTerminalOutcome && !Object.hasOwn(patch, "terminalNotification") ? previous?.terminalPresented : undefined;
+	if (isTerminalOutcome && patch.confirmTerminalPresented !== undefined) {
 		const receipt = patch.confirmTerminalPresented;
-		const existing = terminalPresented ?? [];
-		if (!existing.some((entry) => entry.host === receipt.host && entry.sessionId === receipt.sessionId)) {
-			terminalPresented = [...existing, receipt];
+		const attemptMatches =
+			receipt.attemptId === undefined || attemptId === undefined || receipt.attemptId === attemptId;
+		if (
+			attemptMatches &&
+			!hasTerminalPresented(
+				terminalPresented === undefined ? undefined : { terminalPresented },
+				receipt.host,
+				receipt.sessionId,
+			)
+		) {
+			terminalPresented = [
+				...(terminalPresented ?? []),
+				{ host: receipt.host, sessionId: receipt.sessionId, at: receipt.at },
+			];
 		}
 	}
 	const branchIds = valueFor("branchIds", patch, previous) ?? ["main"];
@@ -180,7 +197,6 @@ export function normalizeRunStatus(value: unknown, expectedRunId: string): Hyper
 		return undefined;
 	}
 	const terminalNotification = normalizeTerminalNotificationPayload(value.terminalNotification);
-	const terminalPresented = normalizeTerminalPresented(value.terminalPresented);
 	return {
 		version: 2,
 		runId: value.runId,
@@ -198,7 +214,9 @@ export function normalizeRunStatus(value: unknown, expectedRunId: string): Hyper
 			? { replayWarnings: value.replayWarnings }
 			: {}),
 		...(terminalNotification === undefined ? {} : { terminalNotification }),
-		...(terminalPresented === undefined ? {} : { terminalPresented }),
+		...(Array.isArray(value.terminalPresented) && value.terminalPresented.every(isTerminalPresentedReceipt)
+			? { terminalPresented: value.terminalPresented }
+			: {}),
 	};
 }
 
@@ -227,28 +245,13 @@ export function normalizeTerminalNotificationPayload(value: unknown): TerminalNo
 	};
 }
 
-function normalizeTerminalPresented(value: unknown): TerminalPresentedReceipt[] | undefined {
-	if (!Array.isArray(value)) {
-		return undefined;
-	}
-	const seen = new Set<string>();
-	const result: TerminalPresentedReceipt[] = [];
-	for (const entry of value) {
-		if (
-			!isRecord(entry) ||
-			typeof entry.host !== "string" ||
-			typeof entry.sessionId !== "string" ||
-			typeof entry.at !== "number"
-		) {
-			return undefined;
-		}
-		const id = `${entry.host}\0${entry.sessionId}`;
-		if (!seen.has(id)) {
-			seen.add(id);
-			result.push({ host: entry.host, sessionId: entry.sessionId, at: entry.at });
-		}
-	}
-	return result;
+function isTerminalPresentedReceipt(value: unknown): value is TerminalPresentedReceipt {
+	return (
+		isRecord(value) &&
+		typeof value.host === "string" &&
+		typeof value.sessionId === "string" &&
+		typeof value.at === "number"
+	);
 }
 
 /** JSONL backend file name beside log.jsonl. */
@@ -275,7 +278,7 @@ export function writeRunStatusFile(path: string, status: HyperchartRunStatus): v
 	renameSync(temp, path);
 }
 
-function valueFor<K extends keyof Omit<HyperchartRunStatus, "version" | "runId" | "startedAt">>(
+function valueFor<K extends keyof Omit<HyperchartRunStatus, "version" | "runId" | "startedAt" | "terminalPresented">>(
 	key: K,
 	patch: RunStatusPatch,
 	previous: HyperchartRunStatus | undefined,

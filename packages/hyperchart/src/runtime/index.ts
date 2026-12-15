@@ -150,7 +150,6 @@ export {
 export type {
 	HostHello,
 	HostPresented,
-	HostTerminalPresented,
 	HostToRunnerMessage,
 	RunEventClient,
 	RunEventClientHandlers,
@@ -159,7 +158,6 @@ export type {
 	RunEventServerHandlers,
 	RunnerToHostMessage,
 	TerminalNotificationEvent,
-	TerminalNotificationRef,
 	UserGateEvent,
 	UserGateRef,
 } from "./generic/run_events.js";
