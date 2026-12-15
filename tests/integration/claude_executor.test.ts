@@ -534,6 +534,6 @@ export default chart({ kind: "chart", id: "simple", initial: "done", states: { d
 		const { readRunStatus } = await import("../../packages/hyperchart/src/runtime/generic/run_status.js");
 		const status = await withRunStorage(storage, () => readRunStatus(runId));
 		expect(status?.state).toBe("complete");
-		expect(readdirSync(runDir)).toContain("sessions");
+		expect(readdirSync(runDir)).not.toContain("sessions");
 	});
 });

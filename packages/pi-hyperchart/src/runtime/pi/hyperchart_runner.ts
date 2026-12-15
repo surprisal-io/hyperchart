@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
+	parseRunnerConfig,
 	readRunnerConfig,
+	readRunnerConfigFromStdin,
 	runHyperchartRunner,
 	type HyperchartRunnerConfig as GenericRunnerConfig,
 } from "@surprisal/hyperchart/runner";
@@ -19,15 +21,18 @@ export type HyperchartRunnerConfig = GenericRunnerConfig & {
 	piModules: PiRunnerModules;
 };
 
-export async function main(argv = process.argv.slice(2)): Promise<void> {
+export async function main(argv = process.argv.slice(2), preloadedConfig?: unknown): Promise<void> {
 	const configPath = argv[0];
-	if (configPath === undefined) {
-		throw new Error("hyperchart runner requires a config path");
-	}
-	const config = readRunnerConfig(configPath);
+	const source = preloadedConfig !== undefined ? "stdin" : (configPath ?? "stdin");
+	const config =
+		preloadedConfig !== undefined
+			? parseRunnerConfig(preloadedConfig, "stdin")
+			: configPath !== undefined
+				? readRunnerConfig(configPath)
+				: await readRunnerConfigFromStdin();
 	const agentDir = config.agentDir;
 	if (agentDir === undefined) {
-		throw new Error(`Invalid hyperchart runner config: ${configPath} (agentDir is required)`);
+		throw new Error(`Invalid hyperchart runner config: ${source} (agentDir is required)`);
 	}
 	await runHyperchartRunner(config, async ({ config: runnerConfig, schemaRegistry, sessionsDir, sessionProgress }) => {
 		const modelRuntime = await createModelRuntime(agentDir);

@@ -23,6 +23,7 @@ export {
 export type {
 	HyperchartRunState,
 	HyperchartRunStatus,
+	RunAgentDefaults,
 	RunStatusPatch,
 	TerminalNotificationPayload,
 	TerminalPresentedReceipt,

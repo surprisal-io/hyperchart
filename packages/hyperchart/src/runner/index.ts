@@ -64,7 +64,9 @@ export {
 	BranchDrainError,
 	BranchSealedError,
 	createHyperchartRunnerController,
+	parseRunnerConfig,
 	readRunnerConfig,
+	readRunnerConfigFromStdin,
 	runnerBranchIds,
 	runHyperchartRunner,
 } from "./runner_main.js";

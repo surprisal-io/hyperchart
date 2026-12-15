@@ -60,8 +60,7 @@ export default chart({
 		};
 		const runDir = resolveRunPaths(run.runId, storage).runDir;
 		if (run.status.state !== "complete") {
-			const stderr = readFileSync(join(runDir, "runner.stderr.log"), "utf8");
-			throw new Error(`run ended ${run.status.state}: ${run.status.error}\n${stderr.slice(-2000)}`);
+			throw new Error(`run ended ${run.status.state}: ${run.status.error ?? "unknown error"}`);
 		}
 
 		const log = readFileSync(join(runDir, "log.jsonl"), "utf8");

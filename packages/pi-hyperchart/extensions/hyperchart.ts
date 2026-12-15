@@ -10,18 +10,7 @@ import {
 } from "@surprisal/hyperchart/runtime";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-	chmodSync,
-	closeSync,
-	existsSync,
-	openSync,
-	readdirSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -2046,15 +2035,6 @@ async function startHyperchartRun(opts: RunStartOptions, ctx: HyperchartContext)
 	}
 
 	const attemptId = randomUUID();
-	await patchRunStatus(actualRunId, {
-		chartId: parsed.ast.id,
-		state: "starting",
-		branchIds,
-		attemptId,
-		heartbeatAt: Date.now(),
-		error: undefined,
-		exitCode: undefined,
-	});
 	const sharedChartsDir = getSharedHyperchartsDir(workDir);
 	const { modelRoles, toolsets } = loadHostSettings(
 		[
@@ -2064,6 +2044,25 @@ async function startHyperchartRun(opts: RunStartOptions, ctx: HyperchartContext)
 		],
 		"pi",
 	);
+	const defaultModel = ctx.model === undefined ? undefined : `${ctx.model.provider}/${ctx.model.id}`;
+	const agentDefaults =
+		defaultModel !== undefined || Object.keys(modelRoles).length > 0 || Object.keys(toolsets).length > 0
+			? {
+					...(defaultModel === undefined ? {} : { defaultModel }),
+					...(Object.keys(modelRoles).length === 0 ? {} : { modelRoles }),
+					...(Object.keys(toolsets).length === 0 ? {} : { toolsets }),
+				}
+			: undefined;
+	await patchRunStatus(actualRunId, {
+		chartId: parsed.ast.id,
+		state: "starting",
+		branchIds,
+		attemptId,
+		heartbeatAt: Date.now(),
+		error: undefined,
+		exitCode: undefined,
+		agentDefaults,
+	});
 	const storage = currentRunLogStorage();
 	if (storage === undefined) {
 		throw new Error("Hyperchart run storage scope is unavailable");
@@ -2081,11 +2080,11 @@ async function startHyperchartRun(opts: RunStartOptions, ctx: HyperchartContext)
 		...(exportName === undefined ? {} : { exportName }),
 		...(opts.args === undefined ? {} : { args: opts.args }),
 		...(opts.ignoreReplayWarnings === true ? { ignoreReplayWarnings: true } : {}),
-		...(ctx.model === undefined ? {} : { defaultModel: `${ctx.model.provider}/${ctx.model.id}` }),
+		...(defaultModel === undefined ? {} : { defaultModel }),
 		...(Object.keys(modelRoles).length === 0 ? {} : { modelRoles }),
 		...(Object.keys(toolsets).length === 0 ? {} : { toolsets }),
 	};
-	const pid = spawnRunner(config);
+	const pid = await spawnRunner(config);
 	// The child runner alone promotes starting -> running after every replay gate passes.
 	await patchRunStatus(actualRunId, { chartId: parsed.ast.id, branchIds, pid, heartbeatAt: Date.now() });
 	const done = watchRun(actualRunId);
@@ -2324,30 +2323,28 @@ function resolvePiRunnerModules(): HyperchartRunnerConfig["piModules"] {
 	return { codingAgent, typebox };
 }
 
-function spawnRunner(config: HyperchartRunnerConfig): number {
-	const configPath = resolve(resolveRunPaths(config.runId).runDir, "runner.config.json");
-	writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-	chmodSync(configPath, 0o600);
-	const stdoutFd = openSync(resolve(resolveRunPaths(config.runId).runDir, "runner.stdout.log"), "a");
-	const stderrFd = openSync(resolve(resolveRunPaths(config.runId).runDir, "runner.stderr.log"), "a");
-	try {
-		const env = { ...process.env };
-		delete env.HYPERCHART_PG_DSN;
-		const child = spawn(process.execPath, [runnerEntry, configPath], {
-			cwd: config.workDir,
-			detached: true,
-			stdio: ["ignore", stdoutFd, stderrFd],
-			env,
-		});
-		child.unref();
-		if (child.pid === undefined) {
-			throw new Error("hyperchart runner did not produce a pid");
-		}
-		return child.pid;
-	} finally {
-		closeSync(stdoutFd);
-		closeSync(stderrFd);
+async function spawnRunner(config: HyperchartRunnerConfig): Promise<number> {
+	const { hostServices: _hostServices, ...serializable } = config;
+	const env = { ...process.env };
+	delete env.HYPERCHART_PG_DSN;
+	const child = spawn(process.execPath, [runnerEntry], {
+		cwd: config.workDir,
+		detached: true,
+		stdio: ["pipe", "ignore", "ignore"],
+		env,
+	});
+	if (child.pid === undefined) {
+		throw new Error("hyperchart runner did not produce a pid");
 	}
+	const stdin = child.stdin;
+	if (stdin !== null && stdin !== undefined) {
+		await new Promise<void>((resolveWrite, rejectWrite) => {
+			stdin.once("error", (error) => rejectWrite(new Error(`Failed to send runner config on stdin: ${error.message}`)));
+			stdin.end(`${JSON.stringify(serializable)}\n`, "utf8", () => resolveWrite());
+		});
+	}
+	child.unref();
+	return child.pid;
 }
 
 /** Resolves at terminal status. Status-change notifications wake it; the one-second fallback covers lost ones. */

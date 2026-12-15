@@ -330,14 +330,11 @@ describe("hyperchart extension", () => {
 			ctx,
 		);
 		expect(fresh.details).toMatchObject({ boundary: "terminal", status: { state: "complete" } });
-		const freshConfig = JSON.parse(
-			readFileSync(
-				join(resolveRunPaths((fresh.details as { runId: string }).runId, testStorage()).runDir, "runner.config.json"),
-				"utf8",
-			),
-		);
-		expect(freshConfig.branchId).toBe("main");
-		expect(freshConfig.storage).toEqual(testStorage());
+		const freshRunDir = resolveRunPaths((fresh.details as { runId: string }).runId, testStorage()).runDir;
+		expect(existsSync(join(freshRunDir, "runner.config.json"))).toBe(false);
+		expect(existsSync(join(freshRunDir, "runner.stdout.log"))).toBe(false);
+		expect(existsSync(join(freshRunDir, "runner.stderr.log"))).toBe(false);
+		expect(existsSync(join(freshRunDir, "sessions"))).toBe(false);
 		const resumed = await tool.execute(
 			"resume-single-branch-id",
 			{ action: "run", runId: (fresh.details as { runId: string }).runId, wait: true },
@@ -451,12 +448,12 @@ describe("hyperchart extension", () => {
 		await command.handler(`resume ${runId} --branch experiment`, ctx);
 
 		expect(notifications.filter((notification) => notification.type === "error")).toEqual([]);
-		expect(JSON.parse(readFileSync(join(runDir, "runner.config.json"), "utf8"))).toMatchObject({
-			branchIds: ["experiment"],
-		});
 		await vi.waitFor(
 			async () =>
-				expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({ state: "complete" }),
+				expect(await withRunStorage(testStorage(), () => readRunStatus(runId))).toMatchObject({
+					state: "complete",
+					terminalNotification: expect.objectContaining({ branchId: "experiment" }),
+				}),
 			{ timeout: 60_000 },
 		);
 		await registeredTool("hyperchart").execute(
@@ -497,13 +494,16 @@ describe("hyperchart extension", () => {
 		);
 		const runId = (result.details as { runId: string }).runId;
 		const runDir = resolveRunPaths(runId, testStorage()).runDir;
-		const config = JSON.parse(readFileSync(join(runDir, "runner.config.json"), "utf8"));
+		const status = await withRunStorage(testStorage(), () => readRunStatus(runId));
 
-		expect(config.modelRoles).toEqual({ reviewer: "project/model", scout: "user/scout" });
-		expect(config.toolsets).toEqual({ reading: ["read"] });
-		expect(config.piModules.codingAgent.startsWith(getPackageDir())).toBe(true);
-		expect(existsSync(config.piModules.codingAgent)).toBe(true);
-		expect(existsSync(config.piModules.typebox)).toBe(true);
+		expect(status?.agentDefaults).toEqual({
+			modelRoles: { reviewer: "project/model", scout: "user/scout" },
+			toolsets: { reading: ["read"] },
+		});
+		expect(existsSync(join(runDir, "runner.config.json"))).toBe(false);
+		expect(existsSync(join(runDir, "runner.stdout.log"))).toBe(false);
+		expect(existsSync(join(runDir, "runner.stderr.log"))).toBe(false);
+		expect(existsSync(join(runDir, "sessions"))).toBe(false);
 	});
 
 	it("restores widgets only for non-terminal runs owned by the current pi session", async () => {
@@ -725,14 +725,14 @@ describe("hyperchart extension", () => {
 
 		await sessionStart?.({ reason: "startup" }, context);
 		expect(attempts).toBe(1);
-		expect(hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a")).toBe(
-			false,
-		);
+		expect(
+			hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a"),
+		).toBe(false);
 		await sessionStart?.({ reason: "resume" }, context);
 		expect(attempts).toBe(2);
-		expect(hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a")).toBe(
-			true,
-		);
+		expect(
+			hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a"),
+		).toBe(true);
 	});
 
 	it("does not resend a terminal request already persisted in the Pi session", async () => {
@@ -791,9 +791,9 @@ describe("hyperchart extension", () => {
 		await sessionStart?.({ reason: "resume" }, context);
 
 		expect(sends).toBe(0);
-		expect(hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a")).toBe(
-			true,
-		);
+		expect(
+			hasTerminalPresented(await withRunStorage(testStorage(), () => readRunStatus(runId)), "pi", "session-a"),
+		).toBe(true);
 	});
 
 	it("delivers an identical post-rewind notification because it has a new attempt identity", async () => {
@@ -1208,18 +1208,7 @@ describe("hyperchart extension", () => {
 	it("offers documented top-level commands and run ids with an empty prefix", async () => {
 		const runId = "demo-run";
 		const chartPath = writeChart("demo");
-		const { runDir } = createRun(runId, projectDir, chartPath);
-		writeFileSync(
-			join(runDir, "runner.config.json"),
-			JSON.stringify({
-				runId,
-				storage: testStorage(),
-				chartPath,
-				chartId: "demo",
-				workDir: projectDir,
-				branchId: "main",
-			}),
-		);
+		createRun(runId, projectDir, chartPath);
 
 		const command = registeredCommand();
 		await command.handler("list", commandContext(projectDir).ctx);

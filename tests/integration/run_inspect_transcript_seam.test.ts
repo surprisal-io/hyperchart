@@ -8,6 +8,7 @@ import { actionUidDirName, actionUidKey, sanitizeSegment } from "../../packages/
 import { branchSessionSegment } from "../../packages/hyperchart/src/runtime/generic/executor_helpers.js";
 import { JsonlLogStore } from "../../packages/hyperchart/src/runtime/generic/log_store.js";
 import { saveRunMeta } from "../../packages/hyperchart/src/runtime/generic/run_dir.js";
+import { patchRunStatus } from "../../packages/hyperchart/src/runtime/generic/run_status.js";
 import { updateSessionProgress } from "../../packages/hyperchart/src/runtime/generic/session_progress.js";
 import { hyperchartRunFromRunId } from "../../packages/hyperchart/src/inspect/run_inspect.js";
 import {
@@ -340,18 +341,16 @@ export default chart({ kind: "chart", id: "configured", initial: "work", states:
 				createdAt: new Date().toISOString(),
 			}),
 		);
-		writeFileSync(
-			join(runDir, "runner.config.json"),
-			JSON.stringify({
-				runId: "configured-run",
-				branchId: "main",
-				storage: fixtureStorage(runDir),
-				chartPath,
+		await withRunStorage(fixtureStorage(runDir), () =>
+			patchRunStatus(fixtureRunId(runDir), {
 				chartId: "configured",
-				workDir: root,
-				defaultModel: "openai/default",
-				modelRoles: { worker: "deepseek/worker" },
-				toolsets: { researching: ["read", "browser"] },
+				state: "running",
+				branchIds: ["main"],
+				agentDefaults: {
+					defaultModel: "openai/default",
+					modelRoles: { worker: "deepseek/worker" },
+					toolsets: { researching: ["read", "browser"] },
+				},
 			}),
 		);
 		const actionUid = { chart: "configured", state: "work", action: "agent" };
@@ -397,29 +396,6 @@ export default chart({ kind: "chart", id: "configured", initial: "work", states:
 				tools: ["read", "browser", "finish"],
 			},
 		});
-
-		writeFileSync(join(runDir, "runner.config.json"), "{ invalid json");
-		const invalidSnapshot = await withRunStorage(fixtureStorage(runDir), () =>
-			hyperchartRunFromRunId(fixtureRunId(runDir), {
-				agentDefaults: () => ({
-					role: "worker",
-					model: "anthropic/fallback",
-					resolvedModel: "mutable/current-setting",
-					toolset: "researching",
-					tools: ["bash"],
-					resolvedTools: ["mutable-tool", "finish"],
-				}),
-			}),
-		);
-		const invalidState = invalidSnapshot.states.find((candidate) => candidate.id === "work");
-		expect(invalidState).toMatchObject({
-			role: "worker",
-			model: "anthropic/fallback",
-			toolset: "researching",
-			tools: ["bash"],
-		});
-		expect(invalidState?.resolvedModel).toBeUndefined();
-		expect(invalidState?.resolvedTools).toBeUndefined();
 	});
 
 	it("handles explicit transcript limits without treating zero as unlimited", () => {
