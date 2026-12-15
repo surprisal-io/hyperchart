@@ -18,6 +18,7 @@ import {
 	type RenderedArtifact,
 	type RenderedEnvValue,
 } from "../../core/machine.js";
+import type { UserGateEffect } from "../../core/machine.js";
 import { ArtifactStore } from "./artifact_store.js";
 import { agentRetryDelayMs, isTransientProviderFailure } from "./agent_retry_backoff.js";
 import { renderedArtifactPath, selectedArtifactContent } from "./artifacts.js";
@@ -56,11 +57,10 @@ export type ChartRuntimeOptions = {
 	now?: () => number;
 	onWarn?: (msg: string) => void;
 	/**
-	 * Observes every durable batch this runtime commits, after the store confirmed it
-	 * and before the machine consumes it. Operational only: hosts use it to react to
-	 * facts such as an opened user gate without re-reading the journal.
+	 * Receives the machine's user_gate effects: deliver an open user() gate to host
+	 * sessions, or settle it once confirmed or closed. The controller owns the hosts.
 	 */
-	onCommitted?: (records: readonly DurableLogRecord[]) => void;
+	onUserGate?: (effect: UserGateEffect) => void;
 };
 
 export class ChartRuntime implements Runtime {
@@ -163,7 +163,6 @@ export class ChartRuntime implements Runtime {
 				switch (effect.kind) {
 					case "durable_records": {
 						const records = await this.options.logStore.appendDrafts(effect.records, this.options.prepareStampedCommit);
-						this.options.onCommitted?.(records);
 						if (!this.quiescing) {
 							this.queue.send({ kind: "durable_records_added", effectId: effect.id, records });
 						}
@@ -421,6 +420,9 @@ export class ChartRuntime implements Runtime {
 						await this.restore(effect.restore, effect.actionUid);
 						break;
 					}
+					case "user_gate":
+						this.options.onUserGate?.(effect);
+						break;
 					case "borrow":
 						await this.borrow(effect);
 						break;

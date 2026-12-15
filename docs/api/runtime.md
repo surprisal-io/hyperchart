@@ -707,7 +707,7 @@ Human host scans restore each selected branch projection and select only open `u
 
 ## User gate delivery
 
-A `user()` gate is pushed to host sessions by the runner; hosts do not poll for it. Machine `gate()` actions are different: they park the branch and wait for a resolved fact through the control mailbox and send nothing.
+A `user()` gate is pushed to host sessions by the runner; hosts do not poll for it. The machine drives this with the `user_gate` effect: `deliver` is desired while the gate is open without a `presented` fact and dispatched once per machine lifetime, `settle` follows when it stops being desired, so a restarted machine delivers an unconfirmed gate again. The runtime hands the effect to the controller through `onUserGate`; the controller owns hosts, timers, and the delivery deadline. Machine `gate()` actions are different: they park the branch and wait for a resolved fact through the control mailbox and send nothing.
 
 Each live runner serves a run event channel. For JSONL storage it is a unix socket owned by the runner, placed under the OS temp directory as `hyperchart-events/<sha256(runDir) prefix>.sock` because socket paths are limited to about 100 bytes; it disappears with the runner. For PostgreSQL it is `NOTIFY` in both directions on `hyperchart_user_gate` (runner to hosts) and `hyperchart_host` (hosts to runner); a gate whose JSON exceeds the 8000-byte payload limit is sent as a `user_gate_ref` and the host loads the opened record by seqId. `serveRunEvents(runId, storage, handlers)` opens the channel on the runner side; `connectRunEvents(runId, storage, handlers)` connects a host and resolves to `undefined` when no JSONL runner is serving the run.
 

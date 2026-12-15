@@ -12,6 +12,7 @@ import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
 import type { ChartAst, ChartEvent } from "../core/types.js";
+import type { UserGateEffect } from "../core/machine.js";
 import type {
 	BranchHead,
 	BranchId,
@@ -810,7 +811,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 					{ expectedHeadSeqId: snapshot.headSeqId, drafts: prepared.drafts },
 					prepared.semantic.prepareStampedCommit,
 				);
-				this.observeCommitted(branchId, records);
 				this.live.get(branchId)?.runtime?.acknowledgeCommittedRecords(records, `${source}:${records[0]?.seqId}`);
 				return records;
 			} catch (error) {
@@ -832,7 +832,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		if (committed.idempotent) {
 			return;
 		}
-		this.observeCommitted(branchId, records);
 		this.live
 			.get(branchId)
 			?.runtime?.acknowledgeCommittedRecords(records, `${source}:${gateSeqId}:${committed.record.seqId}`);
@@ -1231,7 +1230,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 					schemaRegistry: this.schemaRegistry,
 					...(this.config.hostServices === undefined ? {} : { hostServices: this.config.hostServices }),
 					onWarn: (message) => console.warn(message),
-					onCommitted: (records) => this.observeCommitted(entry.branchId, records),
+					onUserGate: (effect) => this.applyUserGateEffect(entry.branchId, effect),
 					prepareStampedCommit: gate.semantic!.prepareStampedCommit,
 					validateArtifactSnapshot: artifactSnapshotValidator(this.schemaRegistry),
 				});
@@ -1373,7 +1372,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				schemaRegistry: this.schemaRegistry,
 				...(this.config.hostServices === undefined ? {} : { hostServices: this.config.hostServices }),
 				onWarn: (message) => console.warn(message),
-				onCommitted: (records) => this.observeCommitted(entry.branchId, records),
+				onUserGate: (effect) => this.applyUserGateEffect(entry.branchId, effect),
 				prepareStampedCommit: gate.semantic.prepareStampedCommit,
 				validateArtifactSnapshot: artifactSnapshotValidator(this.schemaRegistry),
 			});
@@ -1401,8 +1400,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			if (!this.isRunnable(entry) || entry.runtime === undefined || entry.semantic === undefined) {
 				return;
 			}
-			// Gates opened before this attempt and never confirmed are delivered again now.
-			this.trackOpenUserGates(entry.branchId, entry.semantic);
 			const state = await start(entry.runtime, entry.semantic, this.config.args);
 			if (!this.isRunnable(entry)) {
 				return;
@@ -1674,26 +1671,15 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.completion.resolve({ state, ...(error === undefined ? {} : { error }), branches: [...this.outcomes] });
 	}
 
-	/** Committed facts on a live branch drive user-gate delivery: open starts it, confirm or resolve stops it. */
-	private observeCommitted(branchId: BranchId, records: readonly DurableLogRecord[]): void {
-		for (const record of records) {
-			if (record.type !== "user_interaction") {
-				continue;
-			}
-			if (record.kind === "opened") {
-				trackUserGate(this.gateDelivery, this.gateTransport, branchId, record);
-			} else {
-				settleUserGate(this.gateDelivery, branchId, record.gateSeqId);
-			}
-		}
-	}
-
-	/** Gates restored from history that no host session ever confirmed are delivered again. */
-	private trackOpenUserGates(branchId: BranchId, semantic: BranchExecution): void {
-		for (const entry of semantic.openUserInteractionEntries()) {
-			if (entry.opened.type === "user_interaction" && (entry.presented ?? []).length === 0) {
-				trackUserGate(this.gateDelivery, this.gateTransport, branchId, entry.opened);
-			}
+	/** The machine decides which user gates want delivery; the controller owns the hosts and timers. */
+	private applyUserGateEffect(branchId: BranchId, effect: UserGateEffect): void {
+		switch (effect.op) {
+			case "deliver":
+				trackUserGate(this.gateDelivery, this.gateTransport, branchId, effect.opened);
+				return;
+			case "settle":
+				settleUserGate(this.gateDelivery, branchId, effect.gateSeqId);
+				return;
 		}
 	}
 

@@ -475,6 +475,7 @@ Handle the third variant with `output.kind === "error"`; it contains `state` and
 | `RejectedEffect` | `rejected` | Deliver rejection feedback or restart the invocation. |
 | `TimerEffect` | `timer` | Emit a timer event at `firesAt`. |
 | `CancelEffect` | `cancel` | Stop abandoned work. |
+| `UserGateEffect` | `user_gate` | `deliver` an open `user()` gate to host sessions while it has no `presented` fact; `settle` it once confirmed or closed. Never produced for machine `gate()` actions. |
 
 Each `DurableRecordsEffect` is exactly one atomic append boundary. The runtime must commit all records in that effect together or commit none before sending `durable_records_added`; it must never split one effect across storage commits. Separate `durable_records` effects are separate atomic units. The effect itself is transient: durable storage contains only the resulting flat records, not an effect or batch wrapper.
 
@@ -728,7 +729,7 @@ HyperchartInspectInput, HyperchartInspectOnReenter, HyperchartInspectRef,
 HyperchartInspectResult, HyperchartInspectState,
 HyperchartInspectTransition, InspectChartModuleOptions,
 ParseChartModuleOptions, ActionEffect, AgentEffect, AgentMachineEvent,
-CancelEffect,
+CancelEffect, UserGateEffect,
 DurableRecordsAddedMachineEvent, DurableRecordsEffect, Effect,
 RecordAppend, RejectedEffect, ResumeRequest, ScriptEffect,
 ScriptMachineEvent, ImportedActionEffect, ImportedActionMachineEvent, TimerEffect, TimerMachineEvent, ValidateEffect,
