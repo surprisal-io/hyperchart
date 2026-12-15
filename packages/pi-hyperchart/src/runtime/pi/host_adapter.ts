@@ -164,19 +164,34 @@ async function discoverHypercharts(cwd: string, agentDir: string): Promise<Disco
 	return [...byName.values()].sort((left, right) => left.name.localeCompare(right.name));
 }
 
+const discoveredChartCache = new Map<
+	string,
+	{ fingerprint: string; literal: { name?: string; stateCount?: number } | undefined }
+>();
+
 async function discoverChart(
 	source: string,
 	root: string,
 	scope: HyperchartInfo["scope"],
 ): Promise<DiscoveredHyperchart | undefined> {
 	try {
-		const [file, text] = await Promise.all([stat(source), readFile(source, "utf8")]);
-		const literal = inspectLiteralChartModule(text, source);
+		const resolvedSource = resolve(source);
+		const file = await stat(source);
+		const fingerprint = `${file.mtimeMs}:${file.size}`;
+		const cached = discoveredChartCache.get(resolvedSource);
+		let literal: { name?: string; stateCount?: number } | undefined;
+		if (cached !== undefined && cached.fingerprint === fingerprint) {
+			literal = cached.literal;
+		} else {
+			const text = await readFile(source, "utf8");
+			literal = inspectLiteralChartModule(text, source);
+			discoveredChartCache.set(resolvedSource, { fingerprint, literal });
+		}
 		return {
 			name: literal?.name ?? chartNameFor(source, root),
 			description: relative(root, source).replaceAll("\\", "/"),
 			scope,
-			source: resolve(source),
+			source: resolvedSource,
 			root,
 			...(literal?.stateCount === undefined ? {} : { stateCount: literal.stateCount }),
 			updatedAt: file.mtimeMs,
