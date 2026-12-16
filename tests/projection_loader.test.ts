@@ -977,4 +977,89 @@ describe("projection loader", () => {
 			}),
 		).rejects.toThrow(/does not match/);
 	});
+
+	it("round-trips queuedMapInstances checkpoints and rejects legacy or malformed map queue checkpoints", async () => {
+		const parsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "bounded-map-checkpoint",
+				initial: "jobs",
+				states: {
+					jobs: map({
+						over: arg("jobs"),
+						concurrency: 1,
+						initial: "work",
+						onDone: "done",
+						states: {
+							work: { kind: "state", action: agent("worker"), transitions: { DONE: "finished" } },
+							finished: final(),
+						},
+					}),
+					done: final(),
+				},
+			}) as ChartCst,
+		);
+		if (!parsed.ok) {
+			throw new Error(JSON.stringify(parsed.diagnostics));
+		}
+		const chartAst = parsed.ast;
+		const contract = projectionContractForAst(chartAst);
+		const store = new MemoryLogStore();
+		const records = await store.appendDrafts([
+			{ type: "args", args: { jobs: { a: "A", b: "B", c: "C" } } },
+			{ type: "spawned", path: "jobs", instances: { a: "A", b: "B", c: "C" } },
+		]);
+		const headSeqId = records.at(-1)?.seqId;
+		if (headSeqId === undefined) {
+			throw new Error("missing spawned record");
+		}
+		const validProjection = fullyProject(chartAst, records);
+		expect(validProjection.activeLeaves).toEqual(["jobs#a.work"]);
+		expect(validProjection.queuedMapInstances).toEqual({ jobs: ["b", "c"] });
+
+		const encoded = encodeCheckpoint({
+			checkpointId: "valid-queued-map",
+			headSeqId,
+			contract,
+			projection: validProjection,
+			createdAt: 1,
+		});
+		expect(decodeCheckpoint(encoded, chartAst)?.projection.queuedMapInstances).toEqual({ jobs: ["b", "c"] });
+
+		// Legacy checkpoint (missing queuedMapInstances, all map leaves active, or containing admittedMapInstances)
+		const legacyWithoutQueue = structuredClone(encoded);
+		const legacyProj = (legacyWithoutQueue.blob as { projection: Record<string, unknown> }).projection;
+		delete legacyProj.queuedMapInstances;
+		legacyProj.activeLeaves = ["jobs#a.work", "jobs#b.work", "jobs#c.work"];
+		expect(decodeCheckpoint(legacyWithoutQueue, chartAst)).toBeUndefined();
+
+		const legacyWithAdmitted = structuredClone(legacyWithoutQueue);
+		(legacyWithAdmitted.blob as { projection: Record<string, unknown> }).projection.admittedMapInstances = {
+			jobs: ["a"],
+		};
+		expect(decodeCheckpoint(legacyWithAdmitted, chartAst)).toBeUndefined();
+
+		// Malformed queuedMapInstances (empty array, duplicate key, or key already active)
+		const withEmptyQueue = structuredClone(encoded);
+		(withEmptyQueue.blob as { projection: BranchProjection }).projection.queuedMapInstances = { jobs: [] };
+		expect(decodeCheckpoint(withEmptyQueue, chartAst)).toBeUndefined();
+
+		const withActiveQueuedKey = structuredClone(encoded);
+		(withActiveQueuedKey.blob as { projection: BranchProjection }).projection.queuedMapInstances = { jobs: ["a", "b"] };
+		expect(decodeCheckpoint(withActiveQueuedKey, chartAst)).toBeUndefined();
+
+		// Storing a legacy checkpoint under the current selector key must fall back cleanly to journal replay.
+		await store.storeCheckpoint(legacyWithAdmitted);
+		const loaded = await loadBranchProjection({ ast: chartAst, branchId: "main", store, contract });
+		expect(loaded.checkpointHeadSeqId).toBeNull();
+		expect(loaded.replayedRecords).toBe(2);
+		expect(loaded.projection.activeLeaves).toEqual(["jobs#a.work"]);
+		expect(loaded.projection.queuedMapInstances).toEqual({ jobs: ["b", "c"] });
+
+		// Subsequent load uses the freshly rebuilt v10 checkpoint.
+		const warm = await loadBranchProjection({ ast: chartAst, branchId: "main", store, contract });
+		expect(warm.checkpointHeadSeqId).toBe(headSeqId);
+		expect(warm.replayedRecords).toBe(0);
+		expect(warm.projection.queuedMapInstances).toEqual({ jobs: ["b", "c"] });
+	});
 });

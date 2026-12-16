@@ -388,6 +388,7 @@ type BranchProjection = {
   compoundTimers: Record<StatePath, ActiveCompoundTimer>;
   args?: Readonly<Record<string, unknown>>;
   spawns: Record<StatePath, Readonly<Record<string, unknown>>>;
+  queuedMapInstances: Record<StatePath, string[]>;
   inputs: Record<StatePath, Record<string, unknown>>;
   results: Record<StatePath, unknown>;
   stateVisits: Record<string, number>;
