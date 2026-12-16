@@ -4,7 +4,6 @@ import { actionUidKey } from "../core/action_uid.js";
 import type { DurableLogRecord } from "../core/durable_events.js";
 import type { HyperchartInspectResult, HyperchartInspectState } from "../core/inspect.js";
 import {
-	concurrencyBlockedActionLeaves,
 	isJoinedArtifacts,
 	renderPendingActionInvocation,
 	type ActionEffect,
@@ -19,6 +18,7 @@ import {
 	projectedActorEndpoints,
 	projectedActorMailbox,
 	projectedActorMessage,
+	queuedMapEntryLeaves,
 	type BranchProjection,
 	type PendingAction,
 	type ProjectedActorMessage,
@@ -1673,7 +1673,7 @@ function runtimeFacts(
 		}
 	}
 	const mapVisitHistoryByState = runtimeMapVisitHistories(records, skippedRecords);
-	const waitingLeaves = concurrencyBlockedActionLeaves(ast, projection);
+	const waitingLeaves = queuedMapEntryLeaves(ast, projection);
 	appendSessionFacts(byState, sessionProgress);
 	appendSessionIssues(issuesByState, sessionProgress);
 	return { byState, pendingByState, waitingLeaves, issuesByState, mapVisitHistoryByState, actorOwnerVisits };
@@ -2566,21 +2566,25 @@ function overlayRuntimeState(
 	return next;
 }
 
+function hasWaitingLeaf(waitingLeaves: ReadonlySet<StatePath>, scope: StatePath): boolean {
+	for (const leaf of waitingLeaves) {
+		if (leaf === scope || underScope(leaf, scope)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function activeLeavesStatus(
 	activeLeaves: readonly StatePath[],
 	ast: ChartAst,
-	runtime: RuntimeFacts,
 	finalLeavesAreDone = false,
-): "running" | "waiting" | "done" | undefined {
+): "running" | "done" | undefined {
 	if (activeLeaves.length === 0) {
 		return undefined;
 	}
 	if (activeLeaves.every((leaf) => nodeAt(ast, leaf)?.kind === "final")) {
 		return finalLeavesAreDone ? "done" : "running";
-	}
-	const actionLeaves = activeLeaves.filter((leaf) => nodeAt(ast, leaf)?.kind === "state");
-	if (actionLeaves.length > 0 && actionLeaves.every((leaf) => runtime.waitingLeaves.has(leaf))) {
-		return "waiting";
 	}
 	return "running";
 }
@@ -2658,10 +2662,12 @@ function runtimeStateStatus(
 	const activeStatus = activeLeavesStatus(
 		projection.activeLeaves.filter((leaf) => leaf === state.id || underScope(leaf, state.id)),
 		ast,
-		runtime,
 	);
 	if (activeStatus !== undefined) {
 		return activeStatus;
+	}
+	if (hasWaitingLeaf(runtime.waitingLeaves, state.id)) {
+		return "waiting";
 	}
 	if (facts?.completedAt !== undefined) {
 		return "done";
@@ -2969,12 +2975,15 @@ function mapItemStatus(
 		return "waiting";
 	}
 	if (ast !== undefined) {
-		const activeStatus = activeLeavesStatus(activeLeaves, ast, runtime, true);
+		const activeStatus = activeLeavesStatus(activeLeaves, ast, true);
 		if (activeStatus !== undefined) {
 			return activeStatus;
 		}
 	} else if (activeLeaves.length > 0) {
 		return "running";
+	}
+	if (hasWaitingLeaf(runtime.waitingLeaves, instancePath)) {
+		return "waiting";
 	}
 	if (childFacts.some(([, facts]) => facts.completedAt !== undefined)) {
 		return "done";
@@ -3069,12 +3078,15 @@ function scopeStatus(
 	}
 	const activeLeaves = projection.activeLeaves.filter((leaf) => underScope(leaf, scope));
 	if (ast !== undefined) {
-		const activeStatus = activeLeavesStatus(activeLeaves, ast, runtime, true);
+		const activeStatus = activeLeavesStatus(activeLeaves, ast, true);
 		if (activeStatus !== undefined) {
 			return activeStatus;
 		}
 	} else if (activeLeaves.length > 0) {
 		return "running";
+	}
+	if (hasWaitingLeaf(runtime.waitingLeaves, scope)) {
+		return "waiting";
 	}
 	if (facts.some(([, fact]) => fact.completedAt !== undefined)) {
 		return "done";

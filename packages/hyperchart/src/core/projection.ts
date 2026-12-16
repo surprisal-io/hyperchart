@@ -222,8 +222,8 @@ export type BranchProjection = {
 	// Pinned fan-outs: map instance-path → { key → item }, written by spawned facts. Entries stay
 	// after the map exits — reads over a completed map's instances resolve from here.
 	spawns: Record<StatePath, Readonly<Record<string, unknown>>>;
-	/** Map instance keys admitted (first invoke recorded) in each map's latest spawn. */
-	admittedMapInstances: Record<StatePath, string[]>;
+	/** Waiting map instance keys per concrete map path, in canonical spawn-key order. */
+	queuedMapInstances: Record<StatePath, string[]>;
 	// Latest input object per input-declaring state; re-entering a state overwrites its inputs.
 	inputs: Record<StatePath, Record<string, unknown>>;
 	// Latest accepted output per action state; re-entering a state overwrites its result.
@@ -257,7 +257,9 @@ export type BranchProjection = {
 
 export function isFinalState(projection: BranchProjection, ast: ChartAst): boolean {
 	return (
-		projection.activeLeaves.length > 0 && projection.activeLeaves.every((leaf) => nodeAt(ast, leaf)?.kind === "final")
+		projection.activeLeaves.length > 0 &&
+		Object.keys(projection.queuedMapInstances).length === 0 &&
+		projection.activeLeaves.every((leaf) => nodeAt(ast, leaf)?.kind === "final")
 	);
 }
 
@@ -270,7 +272,7 @@ export function createBranchProjection(ast: ChartAst): BranchProjection {
 		openUserInteractions: {},
 		completions: {},
 		spawns: {},
-		admittedMapInstances: {},
+		queuedMapInstances: {},
 		inputs: {},
 		results: {},
 		stateVisits: {},
@@ -582,26 +584,23 @@ export function projectBranch(
 					throw new Error(`Spawned record for non-map state ${record.path}`);
 				}
 				projection.spawns[record.path] = record.instances;
-				projection.admittedMapInstances[record.path] = [];
+				delete projection.queuedMapInstances[record.path];
 				const keys = canonicalMapKeys(record.instances);
-				const entered = keys.length === 0 ? siblingPath(record.path, node.onDone) : undefined;
-				replaceActiveLeaves(
-					projection,
-					ast,
-					(leaf) => leaf !== record.path,
+				if (keys.length === 0) {
 					// An empty fan-out completes the map immediately, like a compound reaching final.
-					entered === undefined ? keys.map((key) => `${record.path}#${key}`) : [entered],
-				);
-				if (entered === undefined) {
-					for (const key of keys) {
-						// Finite maps share the occurrence input substrate with explicit actors. The
-						// spawn fact is still the only birth fact and pins this immutable pair.
-						projection.inputs[`${record.path}#${key}`] = { key, item: record.instances[key] };
-						applyInputsForEntry(projection, ast, `${record.path}#${key}`);
-					}
-				} else {
+					const entered = siblingPath(record.path, node.onDone);
+					replaceActiveLeaves(projection, ast, (leaf) => leaf !== record.path, [entered]);
 					applyInputsForEntry(projection, ast, entered);
+					completeParallels(projection, ast);
+					break;
 				}
+				const limit = node.concurrency ?? keys.length;
+				const activeKeys = keys.slice(0, limit);
+				const queuedKeys = keys.slice(limit);
+				if (queuedKeys.length > 0) {
+					projection.queuedMapInstances[record.path] = queuedKeys;
+				}
+				enterMapInstances(projection, ast, record.path, activeKeys, (leaf) => leaf !== record.path);
 				completeParallels(projection, ast);
 				break;
 			}
@@ -691,14 +690,6 @@ export function projectBranch(
 							const key = actionUidKey(record.actionUid);
 							const visitId = (projection.stateVisits[key] ?? 0) + 1;
 							projection.stateVisits[key] = visitId;
-							const mapInstance = nearestInstance(record.actionUid.state);
-							if (mapInstance !== undefined && nodeAt(ast, mapInstance.container)?.kind === "map") {
-								const admitted = projection.admittedMapInstances[mapInstance.container] ?? [];
-								if (!admitted.includes(mapInstance.key)) {
-									admitted.push(mapInstance.key);
-									projection.admittedMapInstances[mapInstance.container] = admitted;
-								}
-							}
 							const artifactBindings = captureArtifactBindings(
 								projection,
 								ast,
@@ -1181,8 +1172,8 @@ function isScopeActive(projection: BranchProjection, scope: StatePath): boolean 
 }
 
 // The state whose work this fact starts: an action invoke, a map fan-out, or a mailbox enqueue.
-// These are the facts a leaf produces once it is admitted — a leaf held back by a map's
-// concurrency gate produces none, so its compound's deadline does not run while it waits.
+// These are the facts a leaf produces once it is entered — queued map instances are not entered
+// yet, so their compound deadlines do not run while they wait.
 function workStartedIn(record: DurableLogRecord): StatePath | undefined {
 	switch (record.type) {
 		case "state_action":
@@ -1220,10 +1211,9 @@ function anchorCompoundDeadlines(projection: BranchProjection, ast: ChartAst, re
 	}
 }
 
-// The only writer of the active configuration after creation. Compound deadlines live and die
-// with it: a compound entered here begins a new visit and a compound no longer active has none,
-// so in both cases its running deadline is dropped. The next work-starting fact inside a
-// re-entered compound arms a fresh one.
+// The only writer of the active configuration after creation. Compound deadlines and queued map
+// instances live and die with it: a scope re-entered here begins a new visit and a scope no longer
+// active has none, so in both cases its running deadline or pending queue is dropped.
 function replaceActiveLeaves(
 	projection: BranchProjection,
 	ast: ChartAst,
@@ -1238,6 +1228,11 @@ function replaceActiveLeaves(
 	for (const scope of Object.keys(projection.compoundTimers)) {
 		if (entered.has(scope) || !isScopeActive(projection, scope)) {
 			delete projection.compoundTimers[scope];
+		}
+	}
+	for (const mapPath of Object.keys(projection.queuedMapInstances)) {
+		if (entered.has(mapPath) || !isScopeActive(projection, mapPath)) {
+			delete projection.queuedMapInstances[mapPath];
 		}
 	}
 }
@@ -1452,6 +1447,18 @@ export function allowedEventsForAction(ast: ChartAst, statePath: StatePath): str
 	return actor?.kind === "state" ? Object.keys(actor.transitions) : allowedEvents(ast, statePath);
 }
 
+export function queuedMapEntryLeaves(ast: ChartAst, projection: BranchProjection): Set<StatePath> {
+	const leaves = new Set<StatePath>();
+	for (const [mapPath, keys] of Object.entries(projection.queuedMapInstances)) {
+		for (const key of keys) {
+			for (const leaf of enterState(ast, `${mapPath}#${key}`)) {
+				leaves.add(leaf);
+			}
+		}
+	}
+	return leaves;
+}
+
 // Entering a state resolves it to active leaves: compounds and regions drill down their initial
 // chain, parallels enter every region, and a final child immediately completes its compound
 // container through onDone unless that compound owns actors. Actor-owning compounds hold the
@@ -1472,7 +1479,11 @@ function enterState(ast: ChartAst, path: StatePath, entered?: Set<StatePath>): S
 	if (node.kind === "map") {
 		// The bare map path rests as a placeholder until its spawned fact pins the instances; an
 		// instance path ("#key") drills down like a compound.
-		return lastSegmentKey(path) === undefined ? [path] : enterState(ast, childPath(path, node.initial), entered);
+		if (lastSegmentKey(path) === undefined) {
+			entered?.add(path);
+			return [path];
+		}
+		return enterState(ast, childPath(path, node.initial), entered);
 	}
 	if (node.kind === "parallel") {
 		return node.regions.flatMap((region) => enterState(ast, childPath(path, region), entered));
@@ -1493,10 +1504,32 @@ function enterState(ast: ChartAst, path: StatePath, entered?: Set<StatePath>): S
 	return [path];
 }
 
-// A parallel or map fan-out completes when every active leaf and owned actor under it is final;
-// an actor-owning compound completes when its direct final child is held and its created actor
-// occurrences have stopped. Innermost first, repeated together until stable — completing one may
-// complete an outer.
+function enterMapInstances(
+	projection: BranchProjection,
+	ast: ChartAst,
+	mapPath: StatePath,
+	keys: readonly string[],
+	keep: (leaf: StatePath) => boolean,
+): void {
+	const instances = projection.spawns[mapPath];
+	replaceActiveLeaves(
+		projection,
+		ast,
+		keep,
+		keys.map((key) => `${mapPath}#${key}`),
+	);
+	for (const key of keys) {
+		// Finite maps share the occurrence input substrate with explicit actors. The
+		// spawn fact is still the only birth fact and pins this immutable pair.
+		projection.inputs[`${mapPath}#${key}`] = { key, item: instances?.[key] };
+		applyInputsForEntry(projection, ast, `${mapPath}#${key}`);
+	}
+}
+
+// A parallel or map fan-out completes when every active leaf and owned actor under it is final
+// (and, for maps, no queued instances remain); an actor-owning compound completes when its direct
+// final child is held and its created actor occurrences have stopped. When a bounded map frees a
+// concurrency slot, the next queued instance(s) enter here. Innermost first, repeated until stable.
 function completeParallels(projection: BranchProjection, ast: ChartAst): void {
 	for (;;) {
 		const parallel = findCompletedParallel(projection, ast);
@@ -1507,12 +1540,85 @@ function completeParallels(projection: BranchProjection, ast: ChartAst): void {
 				: compound === undefined || parallel.path.length >= compound.path.length
 					? parallel
 					: compound;
-		if (done === undefined) {
+		if (done !== undefined) {
+			replaceActiveLeaves(projection, ast, (leaf) => !underScope(leaf, done.path), [done.target]);
+			applyInputsForEntry(projection, ast, done.target);
+			continue;
+		}
+		if (!dequeueReadyMapInstances(projection, ast)) {
 			return;
 		}
-		replaceActiveLeaves(projection, ast, (leaf) => !underScope(leaf, done.path), [done.target]);
-		applyInputsForEntry(projection, ast, done.target);
 	}
+}
+
+function dequeueReadyMapInstances(projection: BranchProjection, ast: ChartAst): boolean {
+	const mapPaths = Object.keys(projection.queuedMapInstances).sort(
+		(left, right) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0),
+	);
+	let dequeuedAny = false;
+	for (const mapPath of mapPaths) {
+		const queue = projection.queuedMapInstances[mapPath];
+		if (queue === undefined || queue.length === 0) {
+			delete projection.queuedMapInstances[mapPath];
+			continue;
+		}
+		const node = nodeAt(ast, mapPath);
+		if (node?.kind !== "map") {
+			delete projection.queuedMapInstances[mapPath];
+			continue;
+		}
+		const limit = node.concurrency ?? Number.POSITIVE_INFINITY;
+		const inProgress = countInProgressMapInstances(projection, ast, mapPath);
+		const slots = limit === Number.POSITIVE_INFINITY ? queue.length : limit - inProgress;
+		if (slots <= 0) {
+			continue;
+		}
+		const nextKeys = queue.splice(0, slots);
+		if (queue.length === 0) {
+			delete projection.queuedMapInstances[mapPath];
+		}
+		enterMapInstances(projection, ast, mapPath, nextKeys, () => true);
+		dequeuedAny = true;
+	}
+	return dequeuedAny;
+}
+
+function countInProgressMapInstances(projection: BranchProjection, ast: ChartAst, mapPath: StatePath): number {
+	const prefix = `${mapPath}#`;
+	const leavesByKey = new Map<string, StatePath[]>();
+	for (const leaf of projection.activeLeaves) {
+		if (!leaf.startsWith(prefix)) {
+			continue;
+		}
+		const rest = leaf.slice(prefix.length);
+		const dot = rest.indexOf(".");
+		const key = dot === -1 ? rest : rest.slice(0, dot);
+		const list = leavesByKey.get(key) ?? [];
+		list.push(leaf);
+		leavesByKey.set(key, list);
+	}
+	const mapOwnedActorCount = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(mapPath)).length;
+	const hasActors = Object.keys(ast.actors).length > 0;
+	let inProgress = 0;
+	for (const [key, leaves] of leavesByKey) {
+		const instancePath = `${mapPath}#${key}`;
+		const allDirectFinal = leaves.every(
+			(leaf) => parentPath(leaf) === instancePath && nodeAt(ast, leaf)?.kind === "final",
+		);
+		if (!allDirectFinal) {
+			inProgress++;
+			continue;
+		}
+		if (hasActors) {
+			const actors = projectedActorEndpoints(projection).filter(
+				(actor) => actor.owner !== undefined && underScope(actor.owner, instancePath),
+			);
+			if (actors.length < mapOwnedActorCount || actors.some((actor) => actor.status !== "stopped")) {
+				inProgress++;
+			}
+		}
+	}
+	return inProgress;
 }
 
 function findCompletedParallel(
@@ -1544,6 +1650,9 @@ function findCompletedParallel(
 	}
 	candidates.sort((a, b) => b.path.length - a.path.length);
 	return candidates.find(({ path }) => {
+		if (Object.keys(projection.queuedMapInstances).some((queued) => underScope(queued, path))) {
+			return false;
+		}
 		// Most joins are not ready. Avoid actor scans and temporary leaf arrays
 		// until all leaves under this scope are final.
 		let hasLeaves = false;

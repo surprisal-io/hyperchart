@@ -31,7 +31,7 @@ import {
 } from "../runtime/generic/log_store.js";
 
 /** Serialized projection shape/version. Increment whenever BranchProjection replay semantics change. */
-export const PROJECTOR_VERSION = 9;
+export const PROJECTOR_VERSION = 10;
 export const PROJECTION_CHECKPOINT_SCHEMA_VERSION = 1;
 export const PROJECTION_CHECKPOINT_INTERVAL = 512;
 export const EXECUTION_REPLAY_BATCH_RECORDS = 500;
@@ -276,6 +276,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 				"openUserInteractions",
 				"completions",
 				"spawns",
+				"queuedMapInstances",
 				"inputs",
 				"results",
 				"stateVisits",
@@ -288,7 +289,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 				"pendingActorCalls",
 				"actorProducerVisits",
 			],
-			["args", "failure", "admittedMapInstances"],
+			["args", "failure"],
 		)
 	) {
 		return undefined;
@@ -302,9 +303,9 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 		!isCompletions(value.completions) ||
 		!(value.args === undefined || isJsonRecord(value.args)) ||
 		!isRecordOfJsonRecords(value.spawns) ||
-		!(
-			value.admittedMapInstances === undefined ||
-			(isRecord(value.admittedMapInstances) && Object.values(value.admittedMapInstances).every(isStringArray))
+		!isRecord(value.queuedMapInstances) ||
+		!Object.entries(value.queuedMapInstances).every(
+			([mapPath, keys]) => isNonEmptyString(mapPath) && isStringArray(keys) && keys.every(isNonEmptyString),
 		) ||
 		!isRecordOfJsonRecords(value.inputs) ||
 		!isRecordOfJson(value.results) ||
@@ -322,11 +323,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 	) {
 		return undefined;
 	}
-	const decoded = structuredClone(value) as BranchProjection;
-	if (decoded.admittedMapInstances === undefined) {
-		decoded.admittedMapInstances = {};
-	}
-	return decoded;
+	return structuredClone(value) as BranchProjection;
 }
 
 function isCompletions(value: unknown): boolean {
@@ -789,6 +786,33 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 		!Object.keys(projection.spawns).every(
 			(path) => nodeAt(ast, path)?.kind === "map" && concreteMapPathValid(ast, projection, path),
 		)
+	) {
+		return false;
+	}
+	if (
+		!Object.entries(projection.queuedMapInstances).every(([mapPath, keys]) => {
+			const node = nodeAt(ast, mapPath);
+			const spawned = projection.spawns[mapPath];
+			if (
+				node?.kind !== "map" ||
+				node.concurrency === undefined ||
+				spawned === undefined ||
+				keys.length === 0 ||
+				!concreteMapPathValid(ast, projection, mapPath) ||
+				!projection.activeLeaves.some((leaf) => underScope(leaf, mapPath) && leaf !== mapPath)
+			) {
+				return false;
+			}
+			const unique = new Set(keys);
+			return (
+				unique.size === keys.length &&
+				keys.every(
+					(key) =>
+						Object.hasOwn(spawned, key) &&
+						!projection.activeLeaves.some((leaf) => underScope(leaf, `${mapPath}#${key}`)),
+				)
+			);
+		})
 	) {
 		return false;
 	}

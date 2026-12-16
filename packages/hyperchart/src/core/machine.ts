@@ -85,7 +85,6 @@ import {
 	instancePathFor,
 	lastSegmentKey,
 	matchesDeclaredUid,
-	nearestInstance,
 	nodeAt,
 	parentPath,
 	stripLastKey,
@@ -2112,11 +2111,10 @@ function findPendingAction(machine: MachineState, effectId: EffectId): PendingAc
 // seqId, but between two entries into the same state the action is always pending, so the
 // dispatch marker is dropped in between.
 function dueInvokes(state: MachineState): ActionUID[] {
-	const blocked = concurrencyBlockedActionLeaves(state.ast, state.projection);
 	const due: ActionUID[] = [];
 	for (const leaf of state.projection.activeLeaves) {
 		const node = nodeAt(state.ast, leaf);
-		if (node?.kind !== "state" || blocked.has(leaf)) {
+		if (node?.kind !== "state") {
 			continue;
 		}
 		// The uid of the invoke carries the INSTANCE path — that is the action's identity in the
@@ -2140,78 +2138,6 @@ function dueInvokes(state: MachineState): ActionUID[] {
 		}
 	}
 	return due;
-}
-
-// The action leaves a map's concurrency gate holds shut right now. Per limited map: instances
-// already admitted (holding pending work or transitioning between steps before reaching final)
-// keep their slots; idle instances take the free slots in activeLeaves order — the spawn fact's
-// key order, so slots fill deterministically — and the rest wait. A completed instance has no
-// action leaf, so it holds no slot.
-//
-// The host adapter reuses this exact admission view so inspector status cannot drift from the
-// machine and label a gated action as running before its invoke exists.
-export function concurrencyBlockedActionLeaves(ast: ChartAst, projection: BranchProjection): Set<StatePath> {
-	const blocked = new Set<StatePath>();
-	const running = new Map<StatePath, Set<string>>();
-	const activeActionInstances = new Map<StatePath, Set<string>>();
-	for (const leaf of projection.activeLeaves) {
-		if (nodeAt(ast, leaf)?.kind !== "state") {
-			continue;
-		}
-		const instance = nearestInstance(leaf);
-		if (instance === undefined) {
-			continue;
-		}
-		const keys = activeActionInstances.get(instance.container) ?? new Set<string>();
-		keys.add(instance.key);
-		activeActionInstances.set(instance.container, keys);
-	}
-	const reserve = (container: StatePath, key: string): void => {
-		const keys = running.get(container) ?? new Set<string>();
-		keys.add(key);
-		running.set(container, keys);
-	};
-	for (const entry of projection.pendingActions) {
-		const instance = nearestInstance(entry.actionUid.state);
-		if (instance !== undefined) {
-			reserve(instance.container, instance.key);
-		}
-	}
-	for (const [container, keys] of Object.entries(projection.admittedMapInstances ?? {})) {
-		const activeKeys = activeActionInstances.get(container);
-		if (activeKeys === undefined) {
-			continue;
-		}
-		for (const key of keys) {
-			if (activeKeys.has(key)) {
-				reserve(container, key);
-			}
-		}
-	}
-	for (const leaf of projection.activeLeaves) {
-		if (nodeAt(ast, leaf)?.kind !== "state") {
-			continue;
-		}
-		const instance = nearestInstance(leaf);
-		if (instance === undefined) {
-			continue;
-		}
-		const container = nodeAt(ast, instance.container);
-		if (container?.kind !== "map" || container.concurrency === undefined) {
-			continue;
-		}
-		const keys = running.get(instance.container) ?? new Set<string>();
-		if (keys.has(instance.key)) {
-			continue;
-		}
-		if (keys.size >= container.concurrency) {
-			blocked.add(leaf);
-			continue;
-		}
-		keys.add(instance.key);
-		running.set(instance.container, keys);
-	}
-	return blocked;
 }
 
 // A bare map leaf is a placeholder awaiting its fan-out: resolve `over` from the same facts

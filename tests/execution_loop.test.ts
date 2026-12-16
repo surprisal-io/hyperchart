@@ -4,6 +4,7 @@ import {
 	agent,
 	artifact,
 	compound,
+	createBranchProjection,
 	emit,
 	final,
 	failed,
@@ -12,6 +13,7 @@ import {
 	map,
 	normalizeChartConfig,
 	parallel,
+	projectBranch,
 	resume,
 	script,
 	t,
@@ -2621,6 +2623,269 @@ describe("execution loop", () => {
 
 		expect(state.projection.activeLeaves).toEqual(["escalate"]);
 		expect(cancels).toEqual(["chapters#body.author"]);
+	});
+
+	it("keeps queued map instances out of activeLeaves and clears nested queues on exit", async () => {
+		const parsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "nested-bounded-maps",
+				initial: "outer",
+				states: {
+					outer: map({
+						over: arg("outer"),
+						concurrency: 1,
+						initial: "inner",
+						onDone: "done",
+						transitions: { ESCALATE: "escalated" },
+						states: {
+							inner: map({
+								over: arg("inner"),
+								concurrency: 1,
+								initial: "work",
+								onDone: "outerDone",
+								states: {
+									work: { kind: "state", action: agent("worker"), transitions: { OK: "innerDone" } },
+									innerDone: final(),
+								},
+							}),
+							outerDone: final(),
+						},
+					}),
+					done: final(),
+					escalated: final(),
+				},
+			}),
+		);
+		if (!parsed.ok) {
+			throw new Error(`test chart should be valid: ${JSON.stringify(parsed.diagnostics)}`);
+		}
+		const ast = parsed.ast;
+		const started: string[] = [];
+		const events: MachineEvent[] = [];
+		const runtime = new MockRuntime({
+			ast,
+			events,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						started.push(effect.actionUid.state);
+						events.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: "OK" } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						events.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+
+		const completed = await start(runtime, { outer: { a: "A", b: "B" }, inner: { x: "X", y: "Y" } });
+		expect(completed.projection.activeLeaves).toEqual(["done"]);
+		expect(completed.projection.queuedMapInstances).toEqual({});
+		expect(started).toEqual([
+			"outer#a.inner#x.work",
+			"outer#a.inner#y.work",
+			"outer#b.inner#x.work",
+			"outer#b.inner#y.work",
+		]);
+
+		// Now escalate while both outer and inner maps have queued instances; both queues must clear.
+		const escEvents: MachineEvent[] = [];
+		const escStarted: string[] = [];
+		const escRecorded: DurableLogRecord[] = [];
+		let snapshotBeforeEscalate: { activeLeaves: string[]; queued: Record<string, string[]> } | undefined;
+		const escRuntime = new MockRuntime({
+			ast,
+			events: escEvents,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						escStarted.push(effect.actionUid.state);
+						escEvents.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: "ESCALATE" } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						const ack = durableRecordsAdded(effect.records, effect.id);
+						escRecorded.push(...ack.records);
+						escEvents.push(ack);
+						if (effect.records.some((record) => record.type === "spawned" && record.path === "outer#a.inner")) {
+							const replayed = projectBranch(createBranchProjection(ast), ast, escRecorded);
+							snapshotBeforeEscalate = {
+								activeLeaves: [...replayed.activeLeaves],
+								queued: structuredClone(replayed.queuedMapInstances),
+							};
+						}
+					}
+				}
+			},
+		});
+
+		const escalated = await start(escRuntime, { outer: { a: "A", b: "B" }, inner: { x: "X", y: "Y" } });
+		expect(snapshotBeforeEscalate).toEqual({
+			activeLeaves: ["outer#a.inner#x.work"],
+			queued: { outer: ["b"], "outer#a.inner": ["y"] },
+		});
+		expect(escalated.projection.activeLeaves).toEqual(["escalated"]);
+		expect(escalated.projection.queuedMapInstances).toEqual({});
+		expect(escStarted).toEqual(["outer#a.inner#x.work"]);
+	});
+
+	it("does not complete an enclosing parallel while a bounded map still has queued instances and resets queues on loop re-entry", async () => {
+		const parsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "parallel-and-loop-bounded-map",
+				initial: "fanout",
+				states: {
+					fanout: parallel({
+						onDone: "done",
+						states: {
+							left: compound({
+								initial: "items",
+								states: {
+									items: map({
+										over: arg("items"),
+										concurrency: 1,
+										initial: "work",
+										onDone: "leftDone",
+										transitions: { RETRY: "items" },
+										states: {
+											work: { kind: "state", action: agent("worker"), transitions: { OK: "itemDone" } },
+											itemDone: final(),
+										},
+									}),
+									leftDone: final(),
+								},
+							}),
+							right: compound({
+								initial: "rightDone",
+								states: { rightDone: final() },
+							}),
+						},
+					}),
+					done: final(),
+				},
+			}),
+		);
+		if (!parsed.ok) {
+			throw new Error(`test chart should be valid: ${JSON.stringify(parsed.diagnostics)}`);
+		}
+		const ast = parsed.ast;
+		const events: MachineEvent[] = [];
+		const runs: string[] = [];
+		let retriedOnce = false;
+		const runtime = new MockRuntime({
+			ast,
+			events,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						runs.push(effect.actionUid.state);
+						const eventType = !retriedOnce && effect.actionUid.state === "fanout.left.items#a.work" ? "RETRY" : "OK";
+						if (eventType === "RETRY") {
+							retriedOnce = true;
+						}
+						events.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: eventType } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						events.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+
+		const state = await start(runtime, { items: { a: "A", b: "B" } });
+		expect(state.projection.activeLeaves).toEqual(["done"]);
+		expect(state.projection.queuedMapInstances).toEqual({});
+		expect(runs).toEqual(["fanout.left.items#a.work", "fanout.left.items#a.work", "fanout.left.items#b.work"]);
+	});
+
+	it("completes empty and immediately-final bounded maps cleanly", async () => {
+		const emptyParsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "bounded-empty-map",
+				initial: "items",
+				states: {
+					items: map({
+						over: arg("items"),
+						concurrency: 2,
+						initial: "work",
+						onDone: "done",
+						states: {
+							work: { kind: "state", action: agent("worker"), transitions: { OK: "itemDone" } },
+							itemDone: final(),
+						},
+					}),
+					done: final(),
+				},
+			}),
+		);
+		if (!emptyParsed.ok) {
+			throw new Error(JSON.stringify(emptyParsed.diagnostics));
+		}
+		const emptyEvents: MachineEvent[] = [];
+		const emptyRuntime = new MockRuntime({
+			ast: emptyParsed.ast,
+			events: emptyEvents,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "durable_records") {
+						emptyEvents.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+		const emptyDone = await start(emptyRuntime, { items: {} });
+		expect(emptyDone.projection.activeLeaves).toEqual(["done"]);
+		expect(emptyDone.projection.queuedMapInstances).toEqual({});
+
+		const instantParsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "bounded-instant-final-map",
+				initial: "items",
+				states: {
+					items: map({
+						over: arg("items"),
+						concurrency: 1,
+						initial: "itemDone",
+						onDone: "done",
+						states: { itemDone: final() },
+					}),
+					done: final(),
+				},
+			}),
+		);
+		if (!instantParsed.ok) {
+			throw new Error(JSON.stringify(instantParsed.diagnostics));
+		}
+		const instantEvents: MachineEvent[] = [];
+		const instantRuntime = new MockRuntime({
+			ast: instantParsed.ast,
+			events: instantEvents,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "durable_records") {
+						instantEvents.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+		const instantDone = await start(instantRuntime, { items: { a: 1, b: 2, c: 3 } });
+		expect(instantDone.projection.activeLeaves).toEqual(["done"]);
+		expect(instantDone.projection.queuedMapInstances).toEqual({});
 	});
 
 	it("fans instance artifacts back in: files for agent reads, a JSON path array for script env", async () => {
