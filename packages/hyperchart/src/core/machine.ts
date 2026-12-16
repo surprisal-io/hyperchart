@@ -2143,23 +2143,50 @@ function dueInvokes(state: MachineState): ActionUID[] {
 }
 
 // The action leaves a map's concurrency gate holds shut right now. Per limited map: instances
-// already holding pending work keep their slots; idle instances take the free slots in
-// activeLeaves order — the spawn fact's key order, so slots fill deterministically — and the rest
-// wait. A completed instance has nothing pending and no action leaf, so it holds no slot.
+// already admitted (holding pending work or transitioning between steps before reaching final)
+// keep their slots; idle instances take the free slots in activeLeaves order — the spawn fact's
+// key order, so slots fill deterministically — and the rest wait. A completed instance has no
+// action leaf, so it holds no slot.
 //
 // The host adapter reuses this exact admission view so inspector status cannot drift from the
 // machine and label a gated action as running before its invoke exists.
 export function concurrencyBlockedActionLeaves(ast: ChartAst, projection: BranchProjection): Set<StatePath> {
 	const blocked = new Set<StatePath>();
 	const running = new Map<StatePath, Set<string>>();
-	for (const entry of projection.pendingActions) {
-		const instance = nearestInstance(entry.actionUid.state);
+	const activeActionInstances = new Map<StatePath, Set<string>>();
+	for (const leaf of projection.activeLeaves) {
+		if (nodeAt(ast, leaf)?.kind !== "state") {
+			continue;
+		}
+		const instance = nearestInstance(leaf);
 		if (instance === undefined) {
 			continue;
 		}
-		const keys = running.get(instance.container) ?? new Set<string>();
+		const keys = activeActionInstances.get(instance.container) ?? new Set<string>();
 		keys.add(instance.key);
-		running.set(instance.container, keys);
+		activeActionInstances.set(instance.container, keys);
+	}
+	const reserve = (container: StatePath, key: string): void => {
+		const keys = running.get(container) ?? new Set<string>();
+		keys.add(key);
+		running.set(container, keys);
+	};
+	for (const entry of projection.pendingActions) {
+		const instance = nearestInstance(entry.actionUid.state);
+		if (instance !== undefined) {
+			reserve(instance.container, instance.key);
+		}
+	}
+	for (const [container, keys] of Object.entries(projection.admittedMapInstances ?? {})) {
+		const activeKeys = activeActionInstances.get(container);
+		if (activeKeys === undefined) {
+			continue;
+		}
+		for (const key of keys) {
+			if (activeKeys.has(key)) {
+				reserve(container, key);
+			}
+		}
 	}
 	for (const leaf of projection.activeLeaves) {
 		if (nodeAt(ast, leaf)?.kind !== "state") {

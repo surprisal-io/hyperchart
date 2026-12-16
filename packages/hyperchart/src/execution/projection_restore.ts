@@ -288,7 +288,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 				"pendingActorCalls",
 				"actorProducerVisits",
 			],
-			["args", "failure"],
+			["args", "failure", "admittedMapInstances"],
 		)
 	) {
 		return undefined;
@@ -302,6 +302,10 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 		!isCompletions(value.completions) ||
 		!(value.args === undefined || isJsonRecord(value.args)) ||
 		!isRecordOfJsonRecords(value.spawns) ||
+		!(
+			value.admittedMapInstances === undefined ||
+			(isRecord(value.admittedMapInstances) && Object.values(value.admittedMapInstances).every(isStringArray))
+		) ||
 		!isRecordOfJsonRecords(value.inputs) ||
 		!isRecordOfJson(value.results) ||
 		!isRecordOfPositiveIntegers(value.stateVisits) ||
@@ -318,7 +322,11 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 	) {
 		return undefined;
 	}
-	return structuredClone(value) as BranchProjection;
+	const decoded = structuredClone(value) as BranchProjection;
+	if (decoded.admittedMapInstances === undefined) {
+		decoded.admittedMapInstances = {};
+	}
+	return decoded;
 }
 
 function isCompletions(value: unknown): boolean {
