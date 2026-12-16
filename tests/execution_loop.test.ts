@@ -2888,6 +2888,43 @@ describe("execution loop", () => {
 		expect(instantDone.projection.queuedMapInstances).toEqual({});
 	});
 
+	it("replays legacy bounded-map logs where a queued instance was invoked early", async () => {
+		// Record a log where both map instances ran concurrently (no concurrency bound).
+		const unboundedAst = mapAst();
+		const events: MachineEvent[] = [];
+		const runtime = new MockRuntime({
+			ast: unboundedAst,
+			events,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						const output = effect.actionUid.state === "plan" ? { output: PLAN_OUTPUT } : {};
+						events.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: "OK", ...output } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						events.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+		const finished = await loop(runtime);
+		expect(finished.projection.activeLeaves).toEqual(["done"]);
+
+		// Replay that same journal against concurrency: 1, where the second instance is still
+		// queued when its historical invoke arrives. It must be admitted on demand with zero skips.
+		const boundedAst = mapAst(1);
+		const log = await runtime.loadLogs();
+		const skipped: unknown[] = [];
+		const replayed = projectBranch(createBranchProjection(boundedAst), boundedAst, log, [], skipped as never);
+		expect(skipped).toEqual([]);
+		expect(replayed.activeLeaves).toEqual(["done"]);
+		expect(replayed.queuedMapInstances).toEqual({});
+	});
+
 	it("fans instance artifacts back in: files for agent reads, a JSON path array for script env", async () => {
 		const parsed = normalizeChartConfig(
 			chart({

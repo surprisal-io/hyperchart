@@ -682,6 +682,9 @@ export function projectBranch(
 								`Invoke record for state ${record.actionUid.state} is missing action definition provenance`,
 							);
 						}
+						if (!isActionActive(projection, ast, record.actionUid.state)) {
+							admitQueuedMapInstanceForInvoke(projection, ast, record.actionUid.state);
+						}
 						if (isActionActive(projection, ast, record.actionUid.state)) {
 							assertActiveActionUid(ast, record.actionUid.state, record.actionUid, "invoke");
 							if (projection.pendingActions.some((pending) => sameActionUid(pending.actionUid, record.actionUid))) {
@@ -1581,6 +1584,30 @@ function dequeueReadyMapInstances(projection: BranchProjection, ast: ChartAst): 
 		dequeuedAny = true;
 	}
 	return dequeuedAny;
+}
+
+// Legacy journals written before structural map queuing (or before lowering a map's concurrency)
+// may contain an invoke for an instance that is still queued under the new bound. Admit that
+// queued instance on demand so historical logs replay cleanly without skipping recorded work.
+function admitQueuedMapInstanceForInvoke(projection: BranchProjection, ast: ChartAst, statePath: StatePath): void {
+	const instance = nearestInstance(statePath);
+	if (instance === undefined) {
+		return;
+	}
+	const queue = projection.queuedMapInstances[instance.container];
+	if (queue === undefined) {
+		return;
+	}
+	const index = queue.indexOf(instance.key);
+	if (index === -1) {
+		return;
+	}
+	queue.splice(index, 1);
+	if (queue.length === 0) {
+		delete projection.queuedMapInstances[instance.container];
+	}
+	enterMapInstances(projection, ast, instance.container, [instance.key], () => true);
+	completeParallels(projection, ast);
 }
 
 function countInProgressMapInstances(projection: BranchProjection, ast: ChartAst, mapPath: StatePath): number {
