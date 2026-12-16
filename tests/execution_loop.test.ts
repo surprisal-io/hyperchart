@@ -2482,6 +2482,107 @@ describe("execution loop", () => {
 		expect(batches).toEqual([["chapters#body.author"], ["chapters#intro.author"]]);
 	});
 
+	it("keeps map concurrency slots reserved for in-flight invokes across multi-step transitions", async () => {
+		const parsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "map-inflight-concurrency",
+				initial: "plan",
+				states: {
+					plan: {
+						kind: "state",
+						action: agent("planner", {
+							reply: z.object({ items: z.record(z.string(), z.object({ label: z.string() })) }),
+						}),
+						transitions: { OK: "work" },
+					},
+					work: map({
+						over: result("plan", "items"),
+						concurrency: 2,
+						initial: "step1",
+						onDone: "done",
+						states: {
+							step1: {
+								kind: "state",
+								action: agent("step1", { task: t`Step 1 ${key()}` }),
+								transitions: { OK: "step2" },
+							},
+							step2: {
+								kind: "state",
+								action: agent("step2", { task: t`Step 2 ${key()}` }),
+								transitions: { OK: "finished" },
+							},
+							finished: final(),
+						},
+					}),
+					done: final(),
+				},
+			}),
+		);
+		if (!parsed.ok) {
+			throw new Error(`test chart should be valid: ${JSON.stringify(parsed.diagnostics)}`);
+		}
+
+		const events: MachineEvent[] = [];
+		const delayedAcks: MachineEvent[] = [];
+		const invokeCounts = new Map<string, number>();
+		let heldStep2Once = false;
+		const runtime = new MockRuntime({
+			ast: parsed.ast,
+			events,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						const output =
+							effect.actionUid.state === "plan"
+								? { output: { items: { a: { label: "A" }, b: { label: "B" }, c: { label: "C" } } } }
+								: {};
+						events.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: "OK", ...output } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						for (const record of effect.records) {
+							if (record.type === "state_action" && record.kind === "invoke") {
+								invokeCounts.set(record.actionUid.state, (invokeCounts.get(record.actionUid.state) ?? 0) + 1);
+							}
+						}
+						const ack = durableRecordsAdded(effect.records, effect.id);
+						const isFirstStep2Invoke =
+							!heldStep2Once &&
+							effect.records.some(
+								(record) =>
+									record.type === "state_action" &&
+									record.kind === "invoke" &&
+									record.actionUid.state === "work#a.step2",
+							);
+						if (isFirstStep2Invoke) {
+							heldStep2Once = true;
+							// Deliver work#a.step2's durable ack AFTER work#b.step1 completes,
+							// reproducing the window where work#a has no pendingAction yet while
+							// its step2 invoke is already in flight.
+							delayedAcks.push(ack);
+						} else {
+							events.push(ack);
+							if (delayedAcks.length > 0 && events.length >= 2) {
+								events.push(...delayedAcks.splice(0));
+							}
+						}
+					}
+				}
+			},
+		});
+
+		const state = await loop(runtime);
+
+		expect(state.projection.activeLeaves).toEqual(["done"]);
+		for (const [statePath, count] of invokeCounts) {
+			expect(count, `expected single invoke for ${statePath}`).toBe(1);
+		}
+	});
+
 	it("aborts all instances and cancels their agents when an event exits the map", async () => {
 		const ast = mapAst();
 		const events: MachineEvent[] = [];

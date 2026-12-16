@@ -222,6 +222,8 @@ export type BranchProjection = {
 	// Pinned fan-outs: map instance-path → { key → item }, written by spawned facts. Entries stay
 	// after the map exits — reads over a completed map's instances resolve from here.
 	spawns: Record<StatePath, Readonly<Record<string, unknown>>>;
+	/** Map instance keys admitted (first invoke recorded) in each map's latest spawn. */
+	admittedMapInstances: Record<StatePath, string[]>;
 	// Latest input object per input-declaring state; re-entering a state overwrites its inputs.
 	inputs: Record<StatePath, Record<string, unknown>>;
 	// Latest accepted output per action state; re-entering a state overwrites its result.
@@ -268,6 +270,7 @@ export function createBranchProjection(ast: ChartAst): BranchProjection {
 		openUserInteractions: {},
 		completions: {},
 		spawns: {},
+		admittedMapInstances: {},
 		inputs: {},
 		results: {},
 		stateVisits: {},
@@ -579,6 +582,7 @@ export function projectBranch(
 					throw new Error(`Spawned record for non-map state ${record.path}`);
 				}
 				projection.spawns[record.path] = record.instances;
+				projection.admittedMapInstances[record.path] = [];
 				const keys = canonicalMapKeys(record.instances);
 				const entered = keys.length === 0 ? siblingPath(record.path, node.onDone) : undefined;
 				replaceActiveLeaves(
@@ -687,6 +691,14 @@ export function projectBranch(
 							const key = actionUidKey(record.actionUid);
 							const visitId = (projection.stateVisits[key] ?? 0) + 1;
 							projection.stateVisits[key] = visitId;
+							const mapInstance = nearestInstance(record.actionUid.state);
+							if (mapInstance !== undefined && nodeAt(ast, mapInstance.container)?.kind === "map") {
+								const admitted = projection.admittedMapInstances[mapInstance.container] ?? [];
+								if (!admitted.includes(mapInstance.key)) {
+									admitted.push(mapInstance.key);
+									projection.admittedMapInstances[mapInstance.container] = admitted;
+								}
+							}
 							const artifactBindings = captureArtifactBindings(
 								projection,
 								ast,
