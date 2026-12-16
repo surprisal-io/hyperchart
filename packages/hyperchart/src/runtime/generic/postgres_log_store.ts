@@ -633,10 +633,9 @@ export class PostgresLogStore implements RunLogStore {
 			throw error;
 		}
 	}
-	writeRunMeta(meta: RunMeta, options?: { allowRelocate?: boolean }): Promise<void> {
+	writeRunMeta(meta: RunMeta): Promise<void> {
 		return this.enqueueWrite(async () => {
 			const { client, runId } = this.journal;
-			const allowRelocate = options?.allowRelocate === true;
 			try {
 				await client.query("BEGIN");
 				await client.query(
@@ -649,14 +648,7 @@ export class PostgresLogStore implements RunLogStore {
 					   chart_id = EXCLUDED.chart_id,
 					   created_at = EXCLUDED.created_at,
 					   origin_session_id = EXCLUDED.origin_session_id
-					 WHERE ${RUN_META_TABLE}.chart_path IS NULL
-					    OR (
-					      $8::boolean
-					      AND ${RUN_META_TABLE}.chart_id = EXCLUDED.chart_id
-					      AND ${RUN_META_TABLE}.created_at = EXCLUDED.created_at
-					      AND ${RUN_META_TABLE}.export_name IS NOT DISTINCT FROM EXCLUDED.export_name
-					      AND ${RUN_META_TABLE}.origin_session_id IS NOT DISTINCT FROM EXCLUDED.origin_session_id
-					    )`,
+					 WHERE ${RUN_META_TABLE}.chart_path IS NULL`,
 					[
 						runId,
 						meta.chartPath,
@@ -665,7 +657,6 @@ export class PostgresLogStore implements RunLogStore {
 						meta.chartId,
 						meta.createdAt,
 						meta.originSessionId ?? null,
-						allowRelocate,
 					],
 				);
 				const stored = await this.readRunMetaDirect();

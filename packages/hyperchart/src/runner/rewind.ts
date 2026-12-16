@@ -1,6 +1,5 @@
 import type { BranchId, DurableLogRecord } from "../core/durable_events.js";
 import { parseChartModuleSync } from "../core/inspect.js";
-import type { ChartAst } from "../core/types.js";
 import { assertRunOwnership, assertStoppedRun } from "./branches.js";
 import { BranchExecution } from "../execution/branch_execution.js";
 import { findRewindMatch, type RewindMatch } from "../execution/rewind.js";
@@ -23,12 +22,6 @@ export type RewindOptions = {
 	mode: RewindMode;
 	/** Working directory the run must belong to; rewinding a foreign run is refused. */
 	cwd: string;
-	/** Optional explicit chart path override (takes precedence over stored run meta). */
-	chartPath?: string;
-	/** Optional export name override when `chartPath` is supplied. */
-	exportName?: string;
-	/** Optional pre-parsed chart AST override (avoids re-parsing from disk). */
-	ast?: ChartAst;
 };
 
 export type RewindResult = {
@@ -57,18 +50,13 @@ export async function rewindHyperchartRun(opts: RewindOptions): Promise<RewindRe
 		await assertStoppedRun(opts.runId, "rewinding");
 	}
 	await assertRunOwnership(opts.runId, opts.cwd);
-	let ast: ChartAst;
-	if (opts.ast !== undefined) {
-		ast = opts.ast;
-	} else {
-		const meta = opts.chartPath === undefined ? await loadRunMeta(opts.runId) : undefined;
-		const chartPath = opts.chartPath ?? meta!.chartPath;
-		const exportName = opts.exportName ?? meta?.exportName;
-		const parsed = parseChartModuleSync(chartPath, exportName === undefined ? {} : { exportName });
-		if (!parsed.ok) {
-			throw new Error(parsed.diagnostics.map((diagnostic) => diagnostic.message).join("\n"));
-		}
-		ast = parsed.ast;
+	const meta = await loadRunMeta(opts.runId);
+	const parsed = parseChartModuleSync(
+		meta.chartPath,
+		meta.exportName === undefined ? {} : { exportName: meta.exportName },
+	);
+	if (!parsed.ok) {
+		throw new Error(parsed.diagnostics.map((diagnostic) => diagnostic.message).join("\n"));
 	}
 
 	const store = await openRunLogStore(opts.runId, { branchId: opts.branchId, access: live ? "read" : "writer" });
@@ -76,13 +64,13 @@ export async function rewindHyperchartRun(opts: RewindOptions): Promise<RewindRe
 	let moveCommit: RunnerMoveBranchCommit | undefined;
 	try {
 		const previous = await store.getBranch(opts.branchId);
-		match = await findRewindMatch(store, opts, ast);
+		match = await findRewindMatch(store, opts, parsed.ast);
 		if (match.targetHeadSeqId === previous.headSeqId) {
 			throw new Error(`Rewind would not move branch '${opts.branchId}'; choose a different target`);
 		}
 		if (!live) {
 			const semantic = await BranchExecution.restore({
-				ast,
+				ast: parsed.ast,
 				branchId: opts.branchId,
 				store,
 				saveCheckpoint: "never",
@@ -114,7 +102,7 @@ export async function rewindHyperchartRun(opts: RewindOptions): Promise<RewindRe
 		});
 	} else {
 		await patchRunStatus(opts.runId, {
-			chartId: ast.id,
+			chartId: parsed.ast.id,
 			branchIds: [opts.branchId],
 			state: "stopped",
 			pid: undefined,
@@ -128,7 +116,7 @@ export async function rewindHyperchartRun(opts: RewindOptions): Promise<RewindRe
 	}
 	return {
 		runId: opts.runId,
-		chartId: ast.id,
+		chartId: parsed.ast.id,
 		branchId: opts.branchId,
 		targetLabel: match.label,
 		previousHeadSeqId: moveCommit.previousHeadSeqId,

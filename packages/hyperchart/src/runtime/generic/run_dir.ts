@@ -41,17 +41,13 @@ export async function loadRunMeta(runId: string): Promise<RunMeta> {
 	}
 }
 
-export async function saveRunMeta(
-	runId: string,
-	meta: RunMeta,
-	options?: { allowRelocate?: boolean },
-): Promise<void> {
+export async function saveRunMeta(runId: string, meta: RunMeta): Promise<void> {
 	if (meta.runId !== undefined && meta.runId !== runId) {
 		throw new Error(`Hyperchart run identity mismatch for '${runId}'`);
 	}
 	const store = await openRunLogStore(runId, { access: "writer" });
 	try {
-		await store.writeRunMeta({ ...normalizeRunMeta(meta), runId }, options);
+		await store.writeRunMeta({ ...normalizeRunMeta(meta), runId });
 	} finally {
 		await store.close();
 	}

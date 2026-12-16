@@ -25,7 +25,6 @@ export type {
 	PreparedStampedCommit,
 	RunHistoryStore,
 	RunLogStore,
-	WriteRunMetaOptions,
 	StateVisitHistoryItem,
 	UserInteractionResponseCommit,
 } from "./generic/log_store.js";
