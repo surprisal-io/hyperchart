@@ -110,8 +110,9 @@ async function effectFor(runtime: PoolRuntime, state: string, visit: number) {
 			(effect): effect is Extract<Effect, { kind: "agent" }> =>
 				effect.kind === "agent" && effect.actionUid.state === state,
 		);
-		if (effects[visit - 1] !== undefined) {
-			return effects[visit - 1]!;
+		const effect = effects[visit - 1];
+		if (effect !== undefined) {
+			return effect;
 		}
 		await new Promise<void>((resolve) => setImmediate(resolve));
 	}
@@ -236,6 +237,18 @@ describe("static actor pools", () => {
 			}),
 		]);
 		const host = hyperchartRunFromRuntime(inspectChartAst(ast), ast, runtime.records);
+		const work = host.states.find((state) => state.id === "@workers.$worker.work");
+		expect(work).toMatchObject({ status: "done", attempts: 3, visits: 3, completedEvent: "DONE" });
+		expect(work?.visitHistory?.map((visit) => visit.invokeSeqId)).toEqual(
+			runtime.records
+				.filter((record) => record.type === "state_action" && record.kind === "invoke")
+				.map((record) => record.seqId),
+		);
+		for (const localState of ["idle", "settle"]) {
+			expect(
+				host.states.find((state) => state.id === `@workers.$worker.${localState}`)?.actorMessageHistory,
+			).toHaveLength(3);
+		}
 		expect(host.actorOccurrences?.[0]).toMatchObject({
 			kind: "actorPool",
 			concurrency: 2,
@@ -296,10 +309,10 @@ describe("static actor pools", () => {
 			record.type === "actor_message" && record.kind === "accepted" ? [index] : [],
 		);
 		assert(acceptedIndexes[0] !== undefined && acceptedIndexes[1] !== undefined);
-		[reordered[acceptedIndexes[0]], reordered[acceptedIndexes[1]]] = [
-			reordered[acceptedIndexes[1]]!,
-			reordered[acceptedIndexes[0]]!,
-		];
+		const first = reordered[acceptedIndexes[0]];
+		const second = reordered[acceptedIndexes[1]];
+		assert(first !== undefined && second !== undefined);
+		[reordered[acceptedIndexes[0]], reordered[acceptedIndexes[1]]] = [second, first];
 		expect(explainReplay(ast, restamp(reordered)).broken?.error).toContain("FIFO head");
 
 		const replyMismatch = structuredClone(runtime.records);
@@ -421,6 +434,12 @@ describe("static actor pools", () => {
 		const state = await running;
 		expect(state.projection.failure).toBeDefined();
 		expect(state.projection.results.work).toBeUndefined();
+		const host = hyperchartRunFromRuntime(inspectChartAst(ast), ast, runtime.records);
+		const failed = host.states.find((entry) => entry.id === "@workers.$worker.work");
+		expect(failed).toMatchObject({ status: "failed", visits: 3, completedEvent: "FAILED" });
+		expect(failed?.issues).toContainEqual(
+			expect.objectContaining({ stateId: "@workers.$worker-1.work", message: expect.stringContaining("boom") }),
+		);
 		expect(runtime.records.some((record) => record.type === "actor_batch_call_resolved")).toBe(false);
 	});
 

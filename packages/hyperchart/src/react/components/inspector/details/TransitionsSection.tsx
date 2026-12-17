@@ -71,6 +71,7 @@ export function TransitionsSection({
 										allStates={allStates}
 										{...(launchArgs === undefined ? {} : { launchArgs })}
 										input={transition.input ?? {}}
+										transitionEvent={transition.event}
 										parseStringBindings
 										visibleReplyStateIds={visibleReplyStateIds}
 										{...(onReplyFieldClick === undefined ? {} : { onReplyFieldClick })}

@@ -45,6 +45,7 @@ type BindingActions = {
 	state: HyperchartStateInfo;
 	allStates: HyperchartStateInfo[];
 	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
+	transitionEvent?: string;
 	visibleReplyStateIds: readonly string[];
 	onReplyFieldClick?: (path: string) => void;
 	onHighlightInput?: (name: string) => void;
@@ -85,7 +86,15 @@ function BindingChip({ binding, actions }: { binding: TransitionBindingDisplay; 
 	const value = transitionBindingLabel(binding);
 	const onClick = bindingClick(binding, actions);
 	return (
-		<TypeTooltip text={transitionBindingTitle(actions.state, binding, actions.allStates, actions.launchArgs)}>
+		<TypeTooltip
+			text={transitionBindingTitle(
+				actions.state,
+				binding,
+				actions.allStates,
+				actions.launchArgs,
+				actions.transitionEvent,
+			)}
+		>
 			{onClick === undefined ? (
 				<span className="rounded border border-cyan-500/25 bg-cyan-500/10 px-1 text-[var(--hc-cyan-text)]">
 					{value}
@@ -210,6 +219,7 @@ export function TransitionBindingJson({
 	state,
 	allStates = [state],
 	launchArgs,
+	transitionEvent,
 	input,
 	parseStringBindings = false,
 	visibleReplyStateIds = [state.id],
@@ -222,6 +232,7 @@ export function TransitionBindingJson({
 	state: HyperchartStateInfo;
 	allStates?: HyperchartStateInfo[];
 	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
+	transitionEvent?: string;
 	input: HyperchartInspectValue;
 	parseStringBindings?: boolean;
 	visibleReplyStateIds?: readonly string[];
@@ -236,6 +247,7 @@ export function TransitionBindingJson({
 		state,
 		allStates,
 		...(launchArgs === undefined ? {} : { launchArgs }),
+		...(transitionEvent === undefined ? {} : { transitionEvent }),
 		visibleReplyStateIds,
 		...(onReplyFieldClick === undefined ? {} : { onReplyFieldClick }),
 		...(onHighlightInput === undefined ? {} : { onHighlightInput }),

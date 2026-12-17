@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { JSONL_CHANGE_FALLBACK_MS, JsonlLogStore } from "../packages/hyperchart/src/runtime/generic/log_store.js";
+import { openRunLogStore, withRunLogStorage } from "../packages/hyperchart/src/runtime/generic/log_store_factory.js";
+import { watchRunnerControl } from "../packages/hyperchart/src/runtime/generic/runner_control.js";
 import {
 	CONTROL_VERSION,
 	type RunnerControlRequest,
@@ -86,6 +88,58 @@ describe("JSONL runner control transport", () => {
 		const waiting = s.watchRunChange(["status"], { timeoutMs: 10_000, signal: controller.signal }).changed;
 		controller.abort(new Error("stop"));
 		await expect(waiting).rejects.toThrow("stop");
+	});
+
+	it("does not emit an unhandled rejection when watchRunnerControl is stopped mid-drain", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "hyperchart-control-abort-"));
+		tempDirs.push(dir);
+		const runId = "run-abort-test";
+		const storage = { kind: "jsonl" as const, rootDir: dir, layout: "run-id" as const };
+
+		await withRunLogStorage(storage, async () => {
+			const s = await openRunLogStore(runId, { access: "writer" });
+			try {
+				await s.publishControlRequest(request("req-1", "attempt-a", 1));
+			} finally {
+				await s.close();
+			}
+
+			const unhandled: unknown[] = [];
+			const onUnhandled = (reason: unknown) => {
+				unhandled.push(reason);
+			};
+			process.on("unhandledRejection", onUnhandled);
+
+			let stop: (() => void) | undefined;
+			let delivered!: () => void;
+			const deliveredPromise = new Promise<void>((resolve) => {
+				delivered = resolve;
+			});
+
+			try {
+				stop = watchRunnerControl(runId, "attempt-a", async () => {
+					// watchRunnerControl has already armed wait.changed before calling drainControlRequests.
+					// Stopping while drainControlRequests is suspended rejects wait.changed across a macrotask
+					// boundary before control reaches `await wait.changed`.
+					stop?.();
+					await new Promise((resolve) => setTimeout(resolve, 25));
+					delivered();
+					return {
+						moveSeqId: 1,
+						previousHeadSeqId: null,
+						preservedRecords: 0,
+					};
+				});
+
+				await deliveredPromise;
+				// Allow the watcher loop to unwind and surface any unhandled rejection.
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				expect(unhandled).toEqual([]);
+			} finally {
+				stop?.();
+				process.off("unhandledRejection", onUnhandled);
+			}
+		});
 	});
 });
 
