@@ -551,7 +551,13 @@ export class PiAgentExecutor implements AgentExecutor {
 		if (errors.length > 0) {
 			throw new Error(errors.map((diagnostic) => diagnostic.message).join("\n"));
 		}
-		const model = modelRef === undefined ? undefined : resolveModel(services.modelRuntime, modelRef);
+		const ambientExtensions = this.options.extensionPolicy !== "isolated";
+		const model =
+			modelRef === undefined
+				? undefined
+				: ambientExtensions
+					? tryResolveModel(services.modelRuntime, modelRef)
+					: resolveModel(services.modelRuntime, modelRef);
 		const invokeSeqId = effectInvokeSeqId(effect.id);
 		let sessionHandle: PiSessionHandle | undefined;
 		if (this.options.sessionService !== undefined) {
@@ -602,6 +608,22 @@ export class PiAgentExecutor implements AgentExecutor {
 			return undefined;
 		}
 		try {
+			if (ambientExtensions) {
+				// Bind extensions so session_start handlers run before resolving deferred providers
+				// (for example pi-claude-bridge registering into a fresh per-session ModelRuntime).
+				await session.bindExtensions({});
+				if (isStopped()) {
+					await this.cleanupSession(session);
+					return undefined;
+				}
+				if (modelRef !== undefined && model === undefined) {
+					const deferredModel = resolveModel(services.modelRuntime, modelRef);
+					await session.setModel(deferredModel);
+					if (plan.thinkingLevel !== undefined) {
+						session.setThinkingLevel(plan.thinkingLevel);
+					}
+				}
+			}
 			const sessionFile = session.sessionManager.getSessionFile();
 			this.updateProgress(effect, {
 				actionName: definition.name,
@@ -912,13 +934,17 @@ export async function findCapturedFinish(
 	return captured;
 }
 
-function resolveModel(modelRuntime: ModelRuntime, modelRef: string) {
+function tryResolveModel(modelRuntime: ModelRuntime, modelRef: string) {
 	const [provider, ...rest] = modelRef.split("/");
 	const modelId = rest.join("/");
 	if (!provider || !modelId) {
 		throw new Error(`Model '${modelRef}' must be in provider/model-id format`);
 	}
-	const model = modelRuntime.getModel(provider, modelId);
+	return modelRuntime.getModel(provider, modelId);
+}
+
+function resolveModel(modelRuntime: ModelRuntime, modelRef: string) {
+	const model = tryResolveModel(modelRuntime, modelRef);
 	if (model === undefined) {
 		throw new Error(`Model '${modelRef}' was not found in the model registry`);
 	}

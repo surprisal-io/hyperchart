@@ -241,3 +241,89 @@ export default async function(pi) {
 		await executor.dispose();
 	}
 });
+
+it("resolves providers registered lazily during session_start (e.g. concurrent pi-claude-bridge instances)", async () => {
+	const root = await mkdtemp(join(tmpdir(), "hyperchart-provider-deferred-"));
+	roots.push(root);
+	await mkdir(join(root, "extensions"));
+	await mkdir(join(root, "sessions"));
+	await writeFile(join(root, "worker.md"), "---\ndescription: deferred provider fixture\n---\nCall finish.\n");
+	const model = {
+		id: "deferred-only",
+		name: "Deferred only",
+		provider: "deferred-provider",
+		api: "openai-completions",
+		baseUrl: "https://fixture.invalid/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 32000,
+		maxTokens: 1000,
+	};
+	await writeFile(
+		join(root, "extensions", "deferred-provider.ts"),
+		`export default function(pi) {
+	pi.on("session_start", (_event, ctx) => {
+		if (!ctx.modelRegistry.getRegisteredProviderConfig("deferred-provider")) {
+			pi.registerProvider("deferred-provider", {
+				api: "openai-completions",
+				baseUrl: "https://fixture.invalid/v1",
+				apiKey: "deferred-key",
+				models: [${JSON.stringify(model)}],
+			});
+		}
+	});
+}`,
+	);
+	const executor = new PiAgentExecutor({
+		workDir: root,
+		agentDir: root,
+		definitionDirs: [root],
+		sessionsDir: join(root, "sessions"),
+		branchId: "main",
+		modelRuntime: () =>
+			ModelRuntime.create({
+				authPath: join(root, "auth.json"),
+				modelsPath: join(root, "models.json"),
+				modelsStorePath: join(root, "models-store.json"),
+				allowModelNetwork: false,
+			}),
+		extensionPolicy: "ambient",
+	});
+
+	let observedModel: string | undefined;
+	vi.spyOn(AgentSession.prototype, "prompt").mockImplementation(async function (this: AgentSession) {
+		observedModel = this.model ? `${this.model.provider}/${this.model.id}` : undefined;
+		const finish = this.agent.state.tools.find((tool) => tool.name === "finish");
+		if (finish === undefined) {
+			throw new Error("Missing finish tool");
+		}
+		await finish.execute("finish-call", { event: "DONE" });
+	});
+
+	const actionUid = { chart: "providers", state: "deferred", action: "worker" };
+	const effect: AgentEffect = {
+		kind: "agent",
+		id: "providers:deferred:worker:1:1",
+		actionUid,
+		action: {
+			kind: "agent",
+			uid: actionUid,
+			name: "worker",
+			model: "deferred-provider/deferred-only",
+			thinking: "high",
+			tools: ["finish"],
+			onFail: { nudge: 0, restart: 0 },
+		},
+		events: ["DONE", "FAILED"],
+		sessionId: "deferred-session",
+	};
+
+	try {
+		const outcome = await new Promise<AgentOutcome>((resolve) => executor.start(effect, resolve));
+		expect(outcome, JSON.stringify(outcome)).toMatchObject({ kind: "completed", event: { type: "DONE" } });
+		expect(observedModel).toBe("deferred-provider/deferred-only");
+	} finally {
+		await executor.dispose();
+	}
+});
