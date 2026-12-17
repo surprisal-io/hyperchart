@@ -17,6 +17,7 @@ import {
 import type { DurableLogRecord } from "../packages/hyperchart/src/core/durable_events.js";
 import { inspectChartAst } from "../packages/hyperchart/src/core/inspect_ast.js";
 import { normalizeChartConfig } from "../packages/hyperchart/src/core/normalize.js";
+import { nearestInstance } from "../packages/hyperchart/src/core/paths.js";
 import {
 	actorTargetForInspectorState,
 	hyperchartRunFromInspectResult,
@@ -24,10 +25,12 @@ import {
 import type {
 	HyperchartActorOccurrenceInfo,
 	HyperchartStateInfo,
+	HyperchartVisitInfo,
 	HyperchartVisitInvocationInfo,
 } from "../packages/hyperchart/src/host/models.js";
 import { HyperchartInspectorSidePanel } from "../packages/hyperchart/src/react/components/inspector/HyperchartInspectorSidePanel.js";
 import { ActorMailboxCard } from "../packages/hyperchart/src/react/components/inspector/details/ActorMailboxCard.js";
+import { VisitHistory } from "../packages/hyperchart/src/react/components/inspector/details/VisitHistory.js";
 import { ActorInternalMessageHistory } from "../packages/hyperchart/src/react/components/inspector/details/RuntimeSection.js";
 import { StateDetails } from "../packages/hyperchart/src/react/components/inspector/details/StateDetails.js";
 import { VisitInvocationDetails } from "../packages/hyperchart/src/react/components/inspector/details/VisitInvocationDetails.js";
@@ -908,6 +911,31 @@ describe("React actor inspector structure", () => {
 			expect(binding).toEqual({ kind: "actorKey", preview: "actorKey()" });
 			const ping = staticState("ping");
 			expect(transitionBindingTitle(ping, binding, staticRun.states)).toBe("string");
+		});
+
+		it("ignores @actorMap segments in nearestInstance and renders visits without mapItem.value safely", () => {
+			expect(nearestInstance("discussion.@participants#actor_1.work")).toBeUndefined();
+			expect(nearestInstance("rooms#r1.@participants#actor_1.work")).toEqual({ container: "rooms", key: "r1" });
+
+			const ping = staticState("ping");
+			const visit: HyperchartVisitInfo = {
+				visit: 1,
+				invokeSeqId: 42,
+				startedAt: 1000,
+				status: "done",
+				mapItem: { key: "actor_1" },
+				invocation: { kind: "agent", task: "Think" },
+			};
+			const markup = renderToStaticMarkup(
+				createElement(VisitHistory, {
+					visits: [visit],
+					state: ping,
+					allStates: staticRun.states,
+					selectedInvokeSeqId: 42,
+				}),
+			);
+			expect(markup).toContain("Visit 1");
+			expect(markup).toContain("map item · actor_1");
 		});
 	});
 });

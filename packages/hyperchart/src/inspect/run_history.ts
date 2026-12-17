@@ -516,6 +516,9 @@ function actionEffectInfo(effect: ActionEffect): HyperchartVisitInfo["invocation
 		case "agent":
 			return {
 				kind: "agent",
+				agent: effect.action.name,
+				...(effect.action.model === undefined ? {} : { model: effect.action.model }),
+				...(effect.action.thinking === undefined ? {} : { thinking: effect.action.thinking }),
 				...(effect.task === undefined ? {} : { task: effect.task }),
 				...(effect.resume?.message === undefined ? {} : { resumeMessage: effect.resume.message }),
 				...(effect.reads === undefined ? {} : { reads: effect.reads.map(renderedArtifactInfo) }),
