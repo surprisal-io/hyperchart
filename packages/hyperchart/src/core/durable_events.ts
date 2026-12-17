@@ -318,6 +318,8 @@ export type ActorCreatedLog = {
 	declaration: StatePath;
 	/** Concrete occurrence path; generation 1 uses the logical path, later generations use ~N. */
 	occurrence: StatePath;
+	/** Map member key when declaration.kind === "actorMap". */
+	key?: string;
 	generation: number;
 	owner?: StatePath;
 	input: unknown;

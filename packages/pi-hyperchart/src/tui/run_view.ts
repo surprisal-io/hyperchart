@@ -344,7 +344,7 @@ function actionLabel(state: Extract<StateAst, { kind: "state" }>): string {
 	const action = state.action;
 	switch (action.kind) {
 		case "agent":
-			return `agent:${action.name}`;
+			return `agent:${typeof action.name === "string" ? action.name : "<dynamic>"}`;
 		case "script":
 			return `script:${[action.command, ...action.args].join(" ")}`;
 		case "tsImport":

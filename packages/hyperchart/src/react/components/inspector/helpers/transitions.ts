@@ -254,6 +254,8 @@ export function transitionBindingTitle(
 			const selected = schemaAtPath(schema, binding.path) ?? schema;
 			return selected ? schemaTypeText(selected) : "unknown";
 		}
+		case "actorKey":
+			return "string";
 		case "messageInput": {
 			const schema = actorDeclarationForState(state, allStates)?.protocol.find(
 				(message) => message.event === binding.name,

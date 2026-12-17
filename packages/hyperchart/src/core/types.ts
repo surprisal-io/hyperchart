@@ -108,6 +108,11 @@ export type ActorPoolTemplate<P extends ProtocolCst, I, Brand> = {
 	readonly definition: ActorPoolDefinitionCst;
 };
 
+export type ActorMapTemplate<P extends ProtocolCst, I, Brand> = {
+	(input: ActorPlacement<Record<string, I>>): StaticActorMapDeclaration<P, I, Brand>;
+	readonly definition: ActorMapDefinitionCst;
+};
+
 type ActorPath<T> = T extends readonly unknown[]
 	? never
 	: T extends object
@@ -123,6 +128,7 @@ type ActorValueAt<T, Path extends string> = Path extends `${infer Head}.${infer 
 type RefSelected<T, Path> = Path extends string ? ActorValueAt<T, Path> : T;
 
 export type ActorInputRefMarker<Path extends string | undefined> = { readonly __actorInputPath: Path };
+export type ActorKeyRefMarker = { readonly __actorKey: true };
 export type ActorMessageInputRefMarker<Message extends string, Path extends string | undefined> = {
 	readonly __actorMessage: Message;
 	readonly __actorMessagePath: Path;
@@ -477,9 +483,11 @@ export type ProtocolOf<D> =
 		? P
 		: D extends StaticActorPoolDeclaration<infer P, unknown, unknown>
 			? P
-			: D extends ActorForwardRef<infer P, string>
+			: D extends StaticActorMapDeclaration<infer P, unknown, unknown>
 				? P
-				: never;
+				: D extends ActorForwardRef<infer P, string>
+					? P
+					: never;
 
 export type NonEmptyActorBatch<I> = readonly [ActorPlacement<I>, ...ActorPlacement<I>[]] | InputRef<readonly I[] | I[]>;
 
@@ -589,9 +597,12 @@ export type AgentValidationCst = Readonly<{
 
 export type AgentReentryCst = "restart" | Readonly<{ resume: Templatable }>;
 
+export type AgentTextValueCst = Templatable | InputRef<unknown>;
+export type AgentTextValueAst = string | TemplateAst;
+
 export type AgentActionCst = {
 	kind: "agent";
-	name: string;
+	name: AgentTextValueCst;
 	// Task text (the user message; the definition's markdown body stays the system prompt).
 	task?: Templatable;
 	// Named deliverable files this call must produce — the runtime injects them into the task
@@ -600,8 +611,8 @@ export type AgentActionCst = {
 	artifacts?: Record<string, Templatable | ArtifactCst>;
 	// Files the agent should read first: previous steps' artifacts via fileOf(), or raw paths.
 	reads?: readonly (Templatable | ArtifactVersionCst | ArtifactOfCst | JoinArtifactOfCst)[];
-	model?: string;
-	thinking?: string;
+	model?: AgentTextValueCst;
+	thinking?: AgentTextValueCst;
 	tools?: readonly string[];
 	// The step's RESULT: the shape of the completion event's payload. Small routing data only —
 	// deliverables go through artifacts.
@@ -805,6 +816,9 @@ export type InputRef<V = unknown> = (
 			path?: string;
 	  }
 	| {
+			kind: "actorKey";
+	  }
+	| {
 			kind: "messageInput";
 			message: string;
 			path?: string;
@@ -825,6 +839,7 @@ const INPUT_REF_KINDS: ReadonlySet<string> = new Set([
 	"key",
 	"item",
 	"actorInput",
+	"actorKey",
 	"messageInput",
 ]);
 
@@ -1008,6 +1023,7 @@ export type ReceiveStateCst = {
 export type SendStateCst = {
 	kind: "send";
 	to: AnyActorTarget | ActorSelfTarget;
+	key?: AgentTextValueCst;
 	event: string;
 	target: StateId;
 	input: ValueExpr;
@@ -1016,6 +1032,7 @@ export type SendStateCst = {
 export type SendBatchStateCst = {
 	kind: "sendBatch";
 	to: AnyActorTarget | ActorSelfTarget;
+	key?: AgentTextValueCst;
 	event: string;
 	target: StateId;
 	inputs: ValueExpr;
@@ -1024,6 +1041,7 @@ export type SendBatchStateCst = {
 export type CallStateCst = {
 	kind: "call";
 	to: AnyActorTarget;
+	key?: AgentTextValueCst;
 	event: string;
 	input: ValueExpr;
 	target?: StateId;
@@ -1033,6 +1051,7 @@ export type CallStateCst = {
 export type CallBatchStateCst = {
 	kind: "callBatch";
 	to: AnyActorTarget;
+	key?: AgentTextValueCst;
 	event: string;
 	inputs: ValueExpr;
 	target: StateId;
@@ -1068,6 +1087,11 @@ export type ActorPoolDefinitionCst = {
 	worker: ActorDefinitionCst;
 };
 
+export type ActorMapDefinitionCst = {
+	kind: "actorMapTemplate";
+	worker: ActorDefinitionCst;
+};
+
 /** Runtime shape returned by actor template invocation; public typing is carried by phantoms. */
 export type StaticActorDeclaration<P extends ProtocolCst = ProtocolCst, I = unknown, Brand = unknown> = {
 	readonly kind: "actorDeclaration";
@@ -1087,9 +1111,19 @@ export type StaticActorPoolDeclaration<P extends ProtocolCst = ProtocolCst, I = 
 	readonly __declarationBrand?: Brand;
 };
 
+export type StaticActorMapDeclaration<P extends ProtocolCst = ProtocolCst, I = unknown, Brand = unknown> = {
+	readonly kind: "actorMapDeclaration";
+	readonly definition: ActorMapDefinitionCst;
+	readonly input: ValueExpr<Record<string, I>>;
+	readonly __protocol?: P;
+	readonly __actorInput?: I;
+	readonly __declarationBrand?: Brand;
+};
+
 export type AnyStaticActorDeclaration =
 	| StaticActorDeclaration<ProtocolCst, unknown, unknown>
-	| StaticActorPoolDeclaration<ProtocolCst, unknown, unknown>;
+	| StaticActorPoolDeclaration<ProtocolCst, unknown, unknown>
+	| StaticActorMapDeclaration<ProtocolCst, unknown, unknown>;
 
 export type AnyActorTarget = AnyStaticActorDeclaration | ActorForwardRef<ProtocolCst, string>;
 
@@ -1149,18 +1183,24 @@ export type AgentReentryAst = "restart" | Readonly<{ resume: TemplateAst }>;
 export type AgentActionAst = Readonly<{
 	kind: "agent";
 	uid: ActionUID;
-	name: string;
+	name: AgentTextValueAst;
 	task?: TemplateAst;
 	artifacts?: Readonly<Record<string, ArtifactAst>>;
 	reads?: readonly (TemplateAst | ArtifactVersionAst | ArtifactOfAst | JoinArtifactOfAst)[];
-	model?: string;
-	thinking?: string;
+	model?: AgentTextValueAst;
+	thinking?: AgentTextValueAst;
 	tools?: readonly string[];
 	reply?: SchemaAst;
 	onFail: RecoveryPolicyAst;
 	validation?: AgentValidationAst;
 	reentry?: AgentReentryAst;
 }>;
+export type ResolvedAgentActionAst = Omit<AgentActionAst, "name" | "model" | "thinking"> &
+	Readonly<{
+		name: string;
+		model?: string;
+		thinking?: string;
+	}>;
 export type UserActionAst = Readonly<{
 	kind: "user";
 	uid: ActionUID;
@@ -1303,6 +1343,8 @@ export type SendStateAst = Readonly<{
 	id: StateId;
 	parent?: StatePath;
 	to: StatePath;
+	/** Dynamic member key when `to` targets an actorMap. */
+	key?: AgentTextValueAst;
 	/** Authored with self(); `to` is the placement-resolved declaration path. */
 	self?: true;
 	event: string;
@@ -1317,6 +1359,8 @@ export type SendBatchStateAst = Readonly<{
 	id: StateId;
 	parent?: StatePath;
 	to: StatePath;
+	/** Dynamic member key when `to` targets an actorMap. */
+	key?: AgentTextValueAst;
 	/** Authored with self(); `to` is the placement-resolved declaration path. */
 	self?: true;
 	event: string;
@@ -1330,6 +1374,8 @@ export type CallStateAst = Readonly<{
 	id: StateId;
 	parent?: StatePath;
 	to: StatePath;
+	/** Dynamic member key when `to` targets an actorMap. */
+	key?: AgentTextValueAst;
 	event: string;
 	input: ValueAst;
 	target?: StateId;
@@ -1341,6 +1387,8 @@ export type CallBatchStateAst = Readonly<{
 	id: StateId;
 	parent?: StatePath;
 	to: StatePath;
+	/** Dynamic member key when `to` targets an actorMap. */
+	key?: AgentTextValueAst;
 	event: string;
 	inputs: ValueAst;
 	target: StateId;
@@ -1398,7 +1446,18 @@ export type ActorPoolDeclarationAst = Readonly<{
 	worker: ActorDefinitionAst;
 }>;
 
-export type ActorEndpointDeclarationAst = ActorDeclarationAst | ActorPoolDeclarationAst;
+export type ActorMapDeclarationAst = Readonly<{
+	kind: "actorMap";
+	name: string;
+	path: StatePath;
+	owner?: StatePath;
+	input: SchemaAst;
+	inputValue: ValueAst;
+	protocol: ProtocolAst;
+	worker: ActorDefinitionAst;
+}>;
+
+export type ActorEndpointDeclarationAst = ActorDeclarationAst | ActorPoolDeclarationAst | ActorMapDeclarationAst;
 
 export type MapStateAst = Readonly<{
 	kind: "map";

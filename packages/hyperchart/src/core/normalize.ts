@@ -11,12 +11,14 @@ import type {
 	ActionUID,
 	ActorDeclarationAst,
 	ActorPoolDeclarationAst,
+	ActorMapDeclarationAst,
 	ActorEndpointDeclarationAst,
 	ActorDefinitionAst,
 	ActorWorkflowStateAst,
 	CallStateAst,
 	CallBatchStateAst,
 	AgentActionAst,
+	AgentTextValueAst,
 	AuthoringDiagnostic,
 	ChartArgumentAst,
 	ChartAst,
@@ -504,11 +506,14 @@ function collectActorPlacements(
 					);
 					continue;
 				}
-				if (!isRecord(raw) || (raw.kind !== "actorDeclaration" && raw.kind !== "actorPoolDeclaration")) {
+				if (
+					!isRecord(raw) ||
+					(raw.kind !== "actorDeclaration" && raw.kind !== "actorPoolDeclaration" && raw.kind !== "actorMapDeclaration")
+				) {
 					diagnostics.push(
 						diagnostic(
 							"INVALID_ACTOR_DECLARATION",
-							`actors.${name} must be the result of invoking actor() or actorPool().`,
+							`actors.${name} must be the result of invoking actor(), actorPool(), or actorMap().`,
 							actorPointer,
 							source,
 						),
@@ -704,14 +709,13 @@ function toActorDeclarationAst(
 ): ActorEndpointDeclarationAst | undefined {
 	const authoredDefinition = placement.declaration.definition;
 	const isPool = placement.declaration.kind === "actorPoolDeclaration";
-	if (
-		!isRecord(authoredDefinition) ||
-		(isPool ? authoredDefinition.kind !== "actorPoolTemplate" : authoredDefinition.kind !== "actorTemplate")
-	) {
+	const isMap = placement.declaration.kind === "actorMapDeclaration";
+	const expectedTemplateKind = isPool ? "actorPoolTemplate" : isMap ? "actorMapTemplate" : "actorTemplate";
+	if (!isRecord(authoredDefinition) || authoredDefinition.kind !== expectedTemplateKind) {
 		diagnostics.push(
 			diagnostic(
 				"INVALID_ACTOR_DECLARATION",
-				`Actor declaration has no ${isPool ? "actorPool()" : "actor()"} template definition.`,
+				`Actor declaration has no ${isPool ? "actorPool()" : isMap ? "actorMap()" : "actor()"} template definition.`,
 				placement.pointer,
 				source,
 			),
@@ -737,12 +741,13 @@ function toActorDeclarationAst(
 			concurrency = authoredDefinition.concurrency;
 		}
 	}
-	const definition = isPool && isRecord(authoredDefinition.worker) ? authoredDefinition.worker : authoredDefinition;
+	const definition =
+		(isPool || isMap) && isRecord(authoredDefinition.worker) ? authoredDefinition.worker : authoredDefinition;
 	if (!isRecord(definition) || definition.kind !== "actorTemplate") {
 		diagnostics.push(
 			diagnostic(
 				"INVALID_ACTOR_DECLARATION",
-				"actorPool() worker must be an actor() template.",
+				`${isPool ? "actorPool()" : "actorMap()"} worker must be an actor() template.`,
 				`${placement.pointer}/worker`,
 				source,
 			),
@@ -839,6 +844,17 @@ function toActorDeclarationAst(
 				);
 			}
 			const event = typeof raw.event === "string" ? raw.event : "";
+			const targetKey =
+				raw.key === undefined
+					? undefined
+					: toAgentTextValue(
+							raw.key,
+							"INVALID_ACTOR_KEY",
+							`${raw.kind}.key must be a non-empty string, template, or ref.`,
+							`${pointer}/key`,
+							diagnostics,
+							source,
+						);
 			if (raw.kind === "send" || raw.kind === "sendBatch") {
 				const batch = raw.kind === "sendBatch";
 				const field = batch ? "inputs" : "input";
@@ -857,6 +873,7 @@ function toActorDeclarationAst(
 							id,
 							parent,
 							to: targetActor ?? "",
+							...(targetKey === undefined ? {} : { key: targetKey }),
 							...(authoredSelf ? { self: true } : {}),
 							event,
 							target: typeof raw.target === "string" ? raw.target : "",
@@ -868,6 +885,7 @@ function toActorDeclarationAst(
 							id,
 							parent,
 							to: targetActor ?? "",
+							...(targetKey === undefined ? {} : { key: targetKey }),
 							...(authoredSelf ? { self: true } : {}),
 							event,
 							target: typeof raw.target === "string" ? raw.target : "",
@@ -887,6 +905,7 @@ function toActorDeclarationAst(
 					id,
 					parent,
 					to: targetActor ?? "",
+					...(targetKey === undefined ? {} : { key: targetKey }),
 					event,
 					inputs: toValueAst(raw.inputs, `${pointer}/inputs`, diagnostics, source) ?? [],
 					target: typeof raw.target === "string" ? raw.target : "",
@@ -899,6 +918,7 @@ function toActorDeclarationAst(
 				id,
 				parent,
 				to: targetActor ?? "",
+				...(targetKey === undefined ? {} : { key: targetKey }),
 				event,
 				input: toValueAst(raw.input, `${pointer}/input`, diagnostics, source) ?? null,
 				...(typeof raw.target === "string" ? { target: raw.target } : {}),
@@ -1036,6 +1056,19 @@ function toActorDeclarationAst(
 			concurrency,
 			worker,
 		} satisfies ActorPoolDeclarationAst);
+	}
+	if (isMap) {
+		const worker: ActorDefinitionAst = { input, protocol, initial, states: resolved };
+		return deepFreeze({
+			kind: "actorMap",
+			name: placement.name,
+			path: placement.path,
+			...(placement.owner === undefined ? {} : { owner: placement.owner }),
+			input,
+			inputValue,
+			protocol,
+			worker,
+		} satisfies ActorMapDeclarationAst);
 	}
 	return deepFreeze({
 		kind: "actor",
@@ -1351,27 +1384,38 @@ function valueRefs(value: GatePayloadAst | undefined): InputRef[] {
 	return Object.values(value).flatMap(valueRefs);
 }
 
+function jsonSchemaHasSegments(current: unknown, segments: readonly string[], index: number): boolean {
+	if (index >= segments.length) {
+		return true;
+	}
+	if (!isRecord(current)) {
+		return false;
+	}
+	for (const combinator of ["anyOf", "oneOf", "allOf"] as const) {
+		const branches = current[combinator];
+		if (Array.isArray(branches) && branches.some((branch) => jsonSchemaHasSegments(branch, segments, index))) {
+			return true;
+		}
+	}
+	const segment = segments[index] as string;
+	const properties = isRecord(current.properties) ? current.properties : undefined;
+	if (properties !== undefined && segment in properties) {
+		return jsonSchemaHasSegments(properties[segment], segments, index + 1);
+	}
+	if (isRecord(current.additionalProperties)) {
+		return jsonSchemaHasSegments(current.additionalProperties, segments, index + 1);
+	}
+	if (current.type === "array" && isRecord(current.items)) {
+		return jsonSchemaHasSegments(current.items, segments, index + 1);
+	}
+	return false;
+}
+
 function schemaHasPath(schema: SchemaAst, path: string | undefined): boolean {
 	if (path === undefined) {
 		return true;
 	}
-	let current: unknown = schema.schema;
-	for (const segment of path.split(".")) {
-		if (!isRecord(current)) {
-			return false;
-		}
-		const properties = isRecord(current.properties) ? current.properties : undefined;
-		if (properties !== undefined && segment in properties) {
-			current = properties[segment];
-		} else if (isRecord(current.additionalProperties)) {
-			current = current.additionalProperties;
-		} else if (current.type === "array" && isRecord(current.items)) {
-			current = current.items;
-		} else {
-			return false;
-		}
-	}
-	return true;
+	return jsonSchemaHasSegments(schema.schema, path.split("."), 0);
 }
 
 type ActorRefUse = Readonly<{ ref: InputRef; pointer: string; allowSelfResult?: true }>;
@@ -1447,11 +1491,31 @@ function validateActorIsolation(
 		if (node.kind === "call") {
 			refs.push(...valueRefs(node.input).map((ref) => ({ ref, pointer })));
 		}
+		if (
+			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			node.key !== undefined &&
+			typeof node.key !== "string"
+		) {
+			refs.push(...node.key.refs.map((ref) => ({ ref, pointer: `${pointer}/key` })));
+		}
 		if (node.kind === "reply") {
 			refs.push(...valueRefs(node.output).map((ref) => ({ ref, pointer })));
 		}
 		for (const use of refs) {
 			const { ref } = use;
+			if (ref.kind === "actorKey") {
+				if (placement.declaration.kind !== "actorMapDeclaration") {
+					diagnostics.push(
+						diagnostic(
+							"ACTOR_KEY_OUTSIDE_MAP",
+							`actorKey() may only be used inside an actorMap() declaration.`,
+							use.pointer,
+							source,
+						),
+					);
+				}
+				continue;
+			}
 			if (ref.kind === "actorInput") {
 				if (!schemaHasPath(actorInputSchema, ref.path)) {
 					diagnostics.push(
@@ -1661,7 +1725,7 @@ function validateMessagingNode(
 }
 
 function actorDefinitionAst(declaration: ActorEndpointDeclarationAst): ActorDefinitionAst {
-	return declaration.kind === "actorPool"
+	return declaration.kind === "actorPool" || declaration.kind === "actorMap"
 		? declaration.worker
 		: {
 				input: declaration.input,
@@ -1669,6 +1733,41 @@ function actorDefinitionAst(declaration: ActorEndpointDeclarationAst): ActorDefi
 				initial: declaration.initial,
 				states: declaration.states,
 			};
+}
+
+function validateMessagingKey(
+	node: SendStateAst | SendBatchStateAst | CallStateAst | CallBatchStateAst,
+	target: ActorEndpointDeclarationAst,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): void {
+	const isSelf = "self" in node && node.self === true;
+	if (target.kind === "actorMap" && !isSelf) {
+		if (node.key === undefined) {
+			diagnostics.push(
+				diagnostic(
+					"ACTOR_MAP_KEY_REQUIRED",
+					`${node.kind}() targeting actorMap '${target.path}' requires a key.`,
+					`${pointer}/key`,
+					source,
+				),
+			);
+		}
+		return;
+	}
+	if (node.key !== undefined) {
+		diagnostics.push(
+			diagnostic(
+				"UNEXPECTED_ACTOR_KEY",
+				isSelf
+					? `${node.kind}() targeting self() cannot specify a key.`
+					: `${node.kind}() key is only allowed when targeting an actorMap.`,
+				`${pointer}/key`,
+				source,
+			),
+		);
+	}
 }
 
 function validateActorTargets(
@@ -1706,6 +1805,7 @@ function validateActorTargets(
 				),
 			);
 		}
+		validateMessagingKey(node, actor, statePointer(path), diagnostics, source);
 		validateCallRouting(node, actor.protocol[node.event], `${statePointer(path)}`, diagnostics, source);
 	}
 	for (const declaration of Object.values(actors)) {
@@ -1743,6 +1843,7 @@ function validateActorTargets(
 					),
 				);
 			}
+			validateMessagingKey(node, target, pointer, diagnostics, source);
 			validateCallRouting(node, target.protocol[node.event], pointer, diagnostics, source);
 		}
 	}
@@ -2407,6 +2508,17 @@ function collectState(
 				),
 			);
 		}
+		const targetKey =
+			input.key === undefined
+				? undefined
+				: toAgentTextValue(
+						input.key,
+						"INVALID_ACTOR_KEY",
+						`${input.kind}.key must be a non-empty string, template, or ref.`,
+						`${pointer}/key`,
+						diagnostics,
+						source,
+					);
 		if (input.kind === "send" || input.kind === "sendBatch") {
 			const batch = input.kind === "sendBatch";
 			const field = batch ? "inputs" : "input";
@@ -2437,6 +2549,7 @@ function collectState(
 							id: localId,
 							...parent,
 							to: targetActor ?? "",
+							...(targetKey === undefined ? {} : { key: targetKey }),
 							event: eventType ?? "",
 							target,
 							transitions: {},
@@ -2447,6 +2560,7 @@ function collectState(
 							id: localId,
 							...parent,
 							to: targetActor ?? "",
+							...(targetKey === undefined ? {} : { key: targetKey }),
 							event: eventType ?? "",
 							target,
 							transitions: {},
@@ -2477,6 +2591,7 @@ function collectState(
 				id: localId,
 				...parent,
 				to: targetActor ?? "",
+				...(targetKey === undefined ? {} : { key: targetKey }),
 				event: eventType ?? "",
 				inputs: toValueAst(input.inputs, `${pointer}/inputs`, diagnostics, source) ?? [],
 				target,
@@ -2492,6 +2607,7 @@ function collectState(
 			id: localId,
 			...parent,
 			to: targetActor ?? "",
+			...(targetKey === undefined ? {} : { key: targetKey }),
 			event: eventType ?? "",
 			input: value ?? null,
 			...(target === undefined ? {} : { target }),
@@ -2687,7 +2803,7 @@ function resolveBorrowedArtifacts(
 	Object.assign(states, rewrite(states));
 	for (const [path, actor] of Object.entries(actors)) {
 		actors[path] =
-			actor.kind === "actorPool"
+			actor.kind === "actorPool" || actor.kind === "actorMap"
 				? { ...actor, worker: { ...actor.worker, states: rewrite(actor.worker.states) } }
 				: { ...actor, states: rewrite(actor.states) };
 	}
@@ -2928,6 +3044,13 @@ function validateTargets(
 		}
 		if (node.kind === "sendBatch" || node.kind === "callBatch") {
 			validateInputRefs(states, path, valueRefs(node.inputs), `${pointer}/inputs`, diagnostics, source);
+		}
+		if (
+			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			node.key !== undefined &&
+			typeof node.key !== "string"
+		) {
+			validateInputRefs(states, path, node.key.refs, `${pointer}/key`, diagnostics, source);
 		}
 		for (const [eventType, transition] of Object.entries(node.transitions)) {
 			const target = transition.target;
@@ -3710,6 +3833,17 @@ function validateDominatedRefs(
 				}
 			}
 		}
+		if (
+			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			node.key !== undefined &&
+			typeof node.key !== "string"
+		) {
+			for (const ref of node.key.refs) {
+				if (ref.kind === "result") {
+					check(ref.state, path, `${pointer}/key`, "result()");
+				}
+			}
+		}
 		if (node.kind === "sendBatch" || node.kind === "callBatch") {
 			for (const ref of valueRefs(node.inputs)) {
 				if (ref.kind === "result") {
@@ -4045,7 +4179,7 @@ function validateInputRefs(
 	options: { includeSelfMap?: boolean } = {},
 ): void {
 	for (const ref of refs) {
-		if (ref.kind === "actorInput" || ref.kind === "messageInput") {
+		if (ref.kind === "actorInput" || ref.kind === "actorKey" || ref.kind === "messageInput") {
 			diagnostics.push(
 				diagnostic(
 					"ACTOR_LOCAL_REF_OUTSIDE_ACTOR",
@@ -4206,6 +4340,13 @@ function actionTemplates(action: StateActionAst): readonly TemplateAst[] {
 	].filter((read): read is ArtifactVersionAst => typeof read !== "string" && read.kind === "artifactVersion");
 	return [
 		...versionReads.map((read): TemplateAst => ({ kind: "template", strings: ["", ""], refs: [read.version] })),
+		...(action.kind === "agent" && typeof action.name !== "string" ? [action.name] : []),
+		...(action.kind === "agent" && action.model !== undefined && typeof action.model !== "string"
+			? [action.model]
+			: []),
+		...(action.kind === "agent" && action.thinking !== undefined && typeof action.thinking !== "string"
+			? [action.thinking]
+			: []),
 		...(action.kind === "agent" && action.task ? [action.task] : []),
 		...(action.kind === "script" || action.kind === "tsImport"
 			? Object.values(action.env ?? {}).filter((value): value is TemplateAst => value.kind === "template")
@@ -4679,6 +4820,9 @@ function toInputRef(
 		}
 		return { kind: "actorInput", ...(input.path === undefined ? {} : { path: input.path }), ...jsonMark };
 	}
+	if (input.kind === "actorKey") {
+		return { kind: "actorKey", ...jsonMark };
+	}
 	if (input.kind === "messageInput") {
 		if (typeof input.message !== "string" || input.message.length === 0) {
 			diagnostics.push(
@@ -4734,16 +4878,45 @@ function toInputRef(
 	return undefined;
 }
 
+function toAgentTextValue(
+	value: unknown,
+	code: string,
+	message: string,
+	path: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): AgentTextValueAst | undefined {
+	if (typeof value === "string") {
+		if (value.length === 0) {
+			diagnostics.push(diagnostic(code, message, path, source));
+			return undefined;
+		}
+		return value;
+	}
+	if (isInputRef(value)) {
+		const ref = toInputRef(value, path, diagnostics, source);
+		if (ref === undefined) {
+			return undefined;
+		}
+		return { kind: "template", strings: ["", ""], refs: [ref] };
+	}
+	if (isRecord(value) && value.kind === "template") {
+		return toTemplate(value, path, diagnostics, source);
+	}
+	diagnostics.push(diagnostic(code, message, path, source));
+	return undefined;
+}
+
 // Frontmatter overrides of the subagent definition; opaque to the engine, shape-checked only.
 function toAgentOverrides(
 	input: Record<string, unknown>,
 	path: string,
 	diagnostics: AuthoringDiagnostic[],
 	source: ChartSource,
-): { model?: string; thinking?: string; tools?: readonly string[] } {
+): { model?: AgentTextValueAst; thinking?: AgentTextValueAst; tools?: readonly string[] } {
 	const overrides: {
-		model?: string;
-		thinking?: string;
+		model?: AgentTextValueAst;
+		thinking?: AgentTextValueAst;
 		tools?: readonly string[];
 	} = {};
 	for (const key of ["model", "thinking"] as const) {
@@ -4751,13 +4924,17 @@ function toAgentOverrides(
 		if (value === undefined) {
 			continue;
 		}
-		if (typeof value !== "string" || value.length === 0) {
-			diagnostics.push(
-				diagnostic("INVALID_AGENT_OPTION", `Agent ${key} must be a non-empty string.`, `${path}/${key}`, source),
-			);
-			continue;
+		const normalized = toAgentTextValue(
+			value,
+			"INVALID_AGENT_OPTION",
+			`Agent ${key} must be a non-empty string, template, or ref.`,
+			`${path}/${key}`,
+			diagnostics,
+			source,
+		);
+		if (normalized !== undefined) {
+			overrides[key] = normalized;
 		}
-		overrides[key] = value;
 	}
 	if (input.tools !== undefined) {
 		if (Array.isArray(input.tools) && input.tools.every((tool): tool is string => typeof tool === "string")) {
@@ -5014,11 +5191,14 @@ function toStateActionAst(
 	}
 	switch (input.kind) {
 		case "agent": {
-			if (typeof input.name !== "string" || input.name.length === 0) {
-				diagnostics.push(
-					diagnostic("INVALID_AGENT_NAME", "Agent action name must be a string.", `${path}/name`, source),
-				);
-			}
+			const name = toAgentTextValue(
+				input.name,
+				"INVALID_AGENT_NAME",
+				"Agent action name must be a non-empty string, template, or ref.",
+				`${path}/name`,
+				diagnostics,
+				source,
+			);
 			const task = toTemplate(input.task, `${path}/task`, diagnostics, source);
 			const artifacts = toArtifacts(input.artifacts, `${path}/artifacts`, diagnostics, source, schemaRegistry);
 			const reads = toReads(input.reads, `${path}/reads`, diagnostics, source);
@@ -5042,7 +5222,7 @@ function toStateActionAst(
 			return deepFreeze({
 				kind: "agent",
 				uid,
-				name: typeof input.name === "string" ? input.name : "",
+				name: name ?? "",
 				...(task === undefined ? {} : { task }),
 				...(artifacts === undefined ? {} : { artifacts }),
 				...(reads === undefined ? {} : { reads }),

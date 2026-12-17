@@ -152,7 +152,7 @@ export interface HyperchartActorMessageDefinitionInfo {
 }
 
 export interface HyperchartActorDeclarationInfo {
-	kind: "actor" | "actorPool";
+	kind: "actor" | "actorPool" | "actorMap";
 	declarationPath: string;
 	ownerPath?: string;
 	definitionSource?: string;
@@ -265,7 +265,7 @@ export interface HyperchartActorBatchCallInfo {
 }
 
 export interface HyperchartActorOccurrenceInfo {
-	kind: "actor" | "actorPool";
+	kind: "actor" | "actorPool" | "actorMap";
 	declarationPath: string;
 	ownerPath?: string;
 	/** Durable concrete occurrence path for the latest generation. */
@@ -347,6 +347,7 @@ export interface HyperchartRefInfo {
 	key?: string[];
 	item?: string[];
 	actorInput?: string[];
+	actorKey?: string[];
 	messageInput?: string[];
 }
 

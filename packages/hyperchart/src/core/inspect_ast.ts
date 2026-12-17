@@ -222,7 +222,7 @@ export type HyperchartInspectState = {
 };
 
 export type HyperchartInspectActorDeclaration = {
-	kind: "actor" | "actorPool";
+	kind: "actor" | "actorPool" | "actorMap";
 	declarationPath: string;
 	ownerPath?: string;
 	definitionSource?: string;
@@ -333,7 +333,7 @@ function statesFromAst(
 }
 
 function actorDefinition(actor: ActorEndpointDeclarationAst): ActorDefinitionAst {
-	return actor.kind === "actorPool"
+	return actor.kind === "actorPool" || actor.kind === "actorMap"
 		? actor.worker
 		: { input: actor.input, protocol: actor.protocol, initial: actor.initial, states: actor.states };
 }
@@ -614,7 +614,7 @@ function branchInfos(ast: ChartAst, _path: string, regions: string[]): Hyperchar
 									: templatePreview(action.kind === "agent" ? action.task : action.prompt);
 		return {
 			id: regionPath,
-			...(action?.kind === "agent" ? { agent: action.name } : {}),
+			...(action?.kind === "agent" ? { agent: agentTextPreview(action.name) } : {}),
 			...(task === undefined ? {} : { task }),
 		};
 	});
@@ -672,12 +672,16 @@ function actionStateFromAst(
 	};
 	if (action.kind === "agent") {
 		const task = templatePreview(action.task);
-		const defaults = options.agentDefaults?.(action.name);
+		const agentLabel = agentTextPreview(action.name);
+		const defaults = typeof action.name === "string" ? options.agentDefaults?.(action.name) : undefined;
 		const description = defaults?.description;
 		const role = defaults?.role;
-		const model = action.model ?? defaults?.model;
-		const resolvedModel = action.model ?? defaults?.resolvedModel ?? (defaults?.role === undefined ? model : undefined);
-		const thinking = action.thinking ?? defaults?.thinking;
+		const model = action.model === undefined ? defaults?.model : agentTextPreview(action.model);
+		const resolvedModel =
+			action.model === undefined
+				? (defaults?.resolvedModel ?? (defaults?.role === undefined ? model : undefined))
+				: agentTextPreview(action.model);
+		const thinking = action.thinking === undefined ? defaults?.thinking : agentTextPreview(action.thinking);
 		const toolset = defaults?.toolset;
 		const tools = action.tools ?? defaults?.tools;
 		const resolvedTools =
@@ -688,7 +692,7 @@ function actionStateFromAst(
 		return {
 			...base,
 			kind: "agent",
-			agent: action.name,
+			agent: agentLabel,
 			...(description === undefined ? {} : { description }),
 			...(task === undefined ? {} : { task }),
 			...(role === undefined ? {} : { role }),
@@ -870,6 +874,7 @@ function inputRefSchema(ref: InputRef, ast: ChartAst, statePath: string): JsonSc
 		case "visit":
 			return { type: "integer" };
 		case "key":
+		case "actorKey":
 			return { type: "string" };
 		case "actorInput": {
 			const schema = actorContext?.definition.input.schema;
@@ -1157,6 +1162,10 @@ function templateRefs(value: TemplateAst | undefined): HyperchartInspectRef[] {
 	return value.refs.map(inputRefInfo);
 }
 
+function agentTextPreview(value: string | TemplateAst): string {
+	return typeof value === "string" ? value : (templatePreview(value) ?? "");
+}
+
 function templatePreview(value: TemplateAst | undefined): string | undefined {
 	if (value === undefined) {
 		return undefined;
@@ -1192,6 +1201,8 @@ function inputRefInfo(ref: InputRef): HyperchartInspectRef {
 			return { ...common, ...(ref.state === undefined ? {} : { state: ref.state }) };
 		case "actorInput":
 			return { ...common, ...(ref.path === undefined ? {} : { path: ref.path }) };
+		case "actorKey":
+			return common;
 		case "messageInput":
 			return { ...common, name: ref.message, ...(ref.path === undefined ? {} : { path: ref.path }) };
 	}
@@ -1253,6 +1264,8 @@ function inputRefPreviewBase(ref: InputRef): string {
 			return ref.state === undefined ? "visit()" : `visit(${literal(ref.state)})`;
 		case "actorInput":
 			return ref.path === undefined ? "actorInput()" : `actorInput(${literal(ref.path)})`;
+		case "actorKey":
+			return "actorKey()";
 		case "messageInput":
 			return ref.path === undefined
 				? `messageInput(${literal(ref.message)})`
