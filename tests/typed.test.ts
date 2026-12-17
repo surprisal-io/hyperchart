@@ -756,6 +756,104 @@ describe("typed explicit actor protocols", () => {
 				settle: reply({ target: "idle", output: { text: "x" } }),
 			},
 		});
+		// @ts-expect-error actorInput selector in agent name does not exist
+		actor({
+			input: z.object({ file: z.string() }),
+			protocol: Protocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { READ: "work" } }),
+				work: { kind: "state", action: agent(actorInput("missing")), transitions: { DONE: "settle" } },
+				settle: reply({ target: "idle", output: { text: "x" } }),
+			},
+		});
+		// @ts-expect-error actorInput selector in agent model does not exist
+		actor({
+			input: z.object({ file: z.string() }),
+			protocol: Protocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { READ: "work" } }),
+				work: {
+					kind: "state",
+					action: agent("reader", { model: actorInput("missing") }),
+					transitions: { DONE: "settle" },
+				},
+				settle: reply({ target: "idle", output: { text: "x" } }),
+			},
+		});
+		// @ts-expect-error actorInput selector in agent thinking does not exist
+		actor({
+			input: z.object({ file: z.string() }),
+			protocol: Protocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { READ: "work" } }),
+				work: {
+					kind: "state",
+					action: agent("reader", { thinking: actorInput("missing") }),
+					transitions: { DONE: "settle" },
+				},
+				settle: reply({ target: "idle", output: { text: "x" } }),
+			},
+		});
+		// @ts-expect-error actorInput selector in agent reentry resume does not exist
+		actor({
+			input: z.object({ file: z.string() }),
+			protocol: Protocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { READ: "work" } }),
+				work: {
+					kind: "state",
+					action: agent("reader", { reentry: { resume: t`Next: ${actorInput("missing")}` } }),
+					transitions: { DONE: "settle" },
+				},
+				settle: reply({ target: "idle", output: { text: "x" } }),
+			},
+		});
+		const peerRef = refs<
+			Record<string, never>,
+			Record<string, never>,
+			EmptyFiles,
+			EmptyMaps,
+			Record<never, Record<string, unknown>>,
+			{ peer: typeof Protocol }
+		>().actorRef("peer");
+		// @ts-expect-error actorInput selector in send key does not exist
+		actor({
+			input: z.object({ file: z.string() }),
+			protocol: Protocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { READ: "forward" } }),
+				forward: send({
+					to: peerRef,
+					key: actorInput("missing"),
+					event: "READ",
+					input: { path: "x" },
+					target: "settle",
+				}),
+				settle: reply({ target: "idle", output: { text: "x" } }),
+			},
+		});
+		// @ts-expect-error actorInput selector in call key does not exist
+		actor({
+			input: z.object({ file: z.string() }),
+			protocol: Protocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { READ: "forward" } }),
+				forward: call({
+					to: peerRef,
+					key: actorInput("missing"),
+					event: "READ",
+					input: { path: "x" },
+					target: "settle",
+				}),
+				settle: reply({ target: "idle", output: { text: "x" } }),
+			},
+		});
 	});
 
 	it("types chart-owned completion references, notifications, waits, and bindings", () => {

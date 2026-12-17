@@ -1073,6 +1073,7 @@ export type RunInspectStateSummary = {
 	sessionDigest?: {
 		status: string;
 		actionKey?: string;
+		agent?: string;
 		role?: string;
 		model?: string;
 		thinking?: string;
@@ -1194,6 +1195,7 @@ function summarizeRunState(state: HyperchartStateInfo): RunInspectStateSummary {
 					sessionDigest: {
 						status: state.session.status,
 						...(state.session.actionKey === undefined ? {} : { actionKey: truncate(state.session.actionKey) }),
+						...(state.session.agent === undefined ? {} : { agent: truncate(state.session.agent) }),
 						...(state.session.role === undefined ? {} : { role: truncate(state.session.role) }),
 						...(state.session.model === undefined ? {} : { model: truncate(state.session.model) }),
 						...(state.session.thinking === undefined ? {} : { thinking: truncate(state.session.thinking) }),

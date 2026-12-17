@@ -1,5 +1,6 @@
 import { ArrowsRightLeftIcon, InboxStackIcon, QueueListIcon } from "@heroicons/react/24/outline";
 import type { HyperchartStateInfo } from "../../../types.js";
+import { JsonBlock } from "../ui/JsonBlock.js";
 import { Section } from "../ui/Section.js";
 import { TypeBlock } from "../ui/TypeBlock.js";
 import { ActorMailboxCard } from "./ActorMailboxCard.js";
@@ -67,16 +68,21 @@ export function ActorDetailsSection({
 						</div>
 					)}
 				</dl>
-				{declaration?.kind === "actorMap" && declaration.inputSource !== undefined && (
-					<div>
-						<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
-							members (key → input)
+				{declaration !== undefined &&
+					(declaration.inputSource !== undefined || declaration.inputValue !== undefined) && (
+						<div>
+							<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
+								{declaration.kind === "actorMap" ? "members (key → input)" : "input expression"}
+							</div>
+							{declaration.inputSource !== undefined ? (
+								<pre className="whitespace-pre-wrap break-all rounded border border-[var(--border-secondary)] bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[10px] text-[var(--text-primary)]">
+									{declaration.inputSource}
+								</pre>
+							) : (
+								<JsonBlock value={declaration.inputValue} previewLines={7} />
+							)}
 						</div>
-						<pre className="whitespace-pre-wrap break-all rounded border border-[var(--border-secondary)] bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[10px] text-[var(--text-primary)]">
-							{declaration.inputSource}
-						</pre>
-					</div>
-				)}
+					)}
 				{declaration !== undefined && (
 					<div>
 						<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">

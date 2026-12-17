@@ -10,9 +10,16 @@ function compactTokenDisplay(token: string): string {
 	return `\${${token.trim()}}`;
 }
 
-function interpolatedParts(
+export function interpolatedParts(
 	text: string,
-	{ state, allStates, onHighlightInput, onHighlightReply, onHighlightRef }: Omit<InterpolatedTextProps, "text">,
+	{
+		state,
+		allStates,
+		launchArgs,
+		onHighlightInput,
+		onHighlightReply,
+		onHighlightRef,
+	}: Omit<InterpolatedTextProps, "text">,
 	compactTokens = false,
 ): React.ReactNode[] {
 	const parts: React.ReactNode[] = [];
@@ -26,6 +33,7 @@ function interpolatedParts(
 		const token = match[1] ?? "";
 		if (isPromptInterpolationToken(token)) {
 			const action = interpolationAction(token, state, allStates, {
+				...(launchArgs === undefined ? {} : { launchArgs }),
 				...(onHighlightInput === undefined ? {} : { onHighlightInput }),
 				...(onHighlightReply === undefined ? {} : { onHighlightReply }),
 				...(onHighlightRef === undefined ? {} : { onHighlightRef }),
@@ -56,6 +64,7 @@ export function InterpolatedTextBlock({
 	text,
 	state,
 	allStates,
+	launchArgs,
 	onHighlightInput,
 	onHighlightReply,
 	onHighlightRef,
@@ -74,6 +83,7 @@ export function InterpolatedTextBlock({
 	const interpolationProps = {
 		state,
 		allStates,
+		...(launchArgs === undefined ? {} : { launchArgs }),
 		...(onHighlightInput === undefined ? {} : { onHighlightInput }),
 		...(onHighlightReply === undefined ? {} : { onHighlightReply }),
 		...(onHighlightRef === undefined ? {} : { onHighlightRef }),

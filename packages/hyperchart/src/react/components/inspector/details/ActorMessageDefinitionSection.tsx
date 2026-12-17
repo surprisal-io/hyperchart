@@ -1,5 +1,6 @@
 import { ArrowsRightLeftIcon } from "@heroicons/react/24/outline";
 import type { HyperchartLaunchArgumentInfo, HyperchartStateInfo } from "../../../types.js";
+import { hasInterpolation } from "../helpers/interpolation.js";
 import { TemplateTextBlock } from "../prompt/TemplateTextBlock.js";
 import { Section } from "../ui/Section.js";
 import { TypeBlock } from "../ui/TypeBlock.js";
@@ -78,7 +79,23 @@ export function ActorMessageDefinitionSection({
 					{definition.key !== undefined && (
 						<div>
 							<div className="text-[var(--text-muted)]">member key</div>
-							<div className="break-all font-mono text-[var(--hc-cyan-text)]">{definition.key}</div>
+							{hasInterpolation(definition.key) ? (
+								<div className="mt-0.5">
+									<TemplateTextBlock
+										text={definition.key}
+										state={state}
+										allStates={allStates}
+										{...(launchArgs === undefined ? {} : { launchArgs })}
+										compact
+										nowrap
+										{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
+										{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
+										{...(onHighlightRef === undefined ? {} : { onHighlightRef })}
+									/>
+								</div>
+							) : (
+								<div className="break-all font-mono text-[var(--hc-cyan-text)]">{definition.key}</div>
+							)}
 						</div>
 					)}
 					{definition.target !== undefined && (
@@ -99,6 +116,7 @@ export function ActorMessageDefinitionSection({
 								text={definition.payload.source}
 								state={state}
 								allStates={allStates}
+								{...(launchArgs === undefined ? {} : { launchArgs })}
 								language="typescript"
 								collapsedLines={4}
 								wrapLongLines

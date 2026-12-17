@@ -1,6 +1,7 @@
 import type { DurableLogRecord } from "../core/durable_events.js";
 import { actionUidKey } from "../core/action_uid.js";
 import { actorLogicalOccurrencePath, actorPoolWorkerOccurrencePath } from "../core/actors.js";
+import { agentTextPreview, templatePreview } from "../core/inspect_ast.js";
 import {
 	createBranchProjection,
 	projectBranch,
@@ -8,7 +9,7 @@ import {
 	type ProjectedActorOccurrence,
 	type ProjectedActorPoolOccurrence,
 } from "../core/projection.js";
-import type { ChartAst, StateActionAst, TemplateAst } from "../core/types.js";
+import type { ChartAst, StateActionAst } from "../core/types.js";
 import type {
 	HyperchartActorGenerationInfo,
 	HyperchartActorMessageBatchInfo,
@@ -94,7 +95,7 @@ export function stateVisitHistoryItemToHost(
 					})),
 				}),
 		...(item.invoke.input === undefined ? {} : { inputs: { ...item.invoke.input } }),
-		invocation: invocationInfo(item.invoke.definition),
+		invocation: invocationInfo(item.invoke.definition, item.records),
 		...(session === undefined ? {} : { session }),
 	};
 }
@@ -318,29 +319,65 @@ export function durableRecordToHost(record: DurableLogRecord): HyperchartRecordI
 	};
 }
 
-function invocationInfo(action: StateActionAst): HyperchartVisitInfo["invocation"] {
+function invocationInfo(
+	action: StateActionAst,
+	records: readonly DurableLogRecord[] = [],
+): HyperchartVisitInfo["invocation"] {
 	switch (action.kind) {
-		case "agent":
-			return { kind: "agent", ...(action.task === undefined ? {} : { task: templatePreview(action.task) }) };
+		case "agent": {
+			const agent = agentTextPreview(action.name);
+			const model = action.model === undefined ? undefined : agentTextPreview(action.model);
+			const thinking = action.thinking === undefined ? undefined : agentTextPreview(action.thinking);
+			const task = templatePreview(action.task);
+			return {
+				kind: "agent",
+				...(agent.length === 0 ? {} : { agent }),
+				...(model === undefined || model.length === 0 ? {} : { model }),
+				...(thinking === undefined || thinking.length === 0 ? {} : { thinking }),
+				...(task === undefined ? {} : { task }),
+			};
+		}
 		case "script":
 			return { kind: "script", command: action.command, args: [...action.args] };
 		case "tsImport":
 			return { kind: "tsImport", module: action.module, export: action.export };
-		case "user":
-			return { kind: "user", prompt: templatePreview(action.prompt) };
-		case "gate":
-			return { kind: "gate", event: action.event };
+		case "user": {
+			const opened = [...records]
+				.reverse()
+				.find(
+					(record): record is Extract<DurableLogRecord, { type: "user_interaction"; kind: "opened" }> =>
+						record.type === "user_interaction" && record.kind === "opened",
+				);
+			return { kind: "user", prompt: opened?.prompt ?? templatePreview(action.prompt) ?? "" };
+		}
+		case "gate": {
+			const opened = [...records]
+				.reverse()
+				.find(
+					(record): record is Extract<DurableLogRecord, { type: "gate"; kind: "opened" }> =>
+						record.type === "gate" && record.kind === "opened",
+				);
+			return {
+				kind: "gate",
+				event: action.event,
+				...(opened === undefined ? {} : { payload: opened.payload }),
+			};
+		}
 		case "waitFor":
 			return { kind: "waitFor", endpoint: action.from, event: action.event };
-		case "notify":
-			return { kind: "notify", endpoint: action.to, event: action.event };
+		case "notify": {
+			const notified = [...records]
+				.reverse()
+				.find(
+					(record): record is Extract<DurableLogRecord, { type: "completion"; kind: "notified" }> =>
+						record.type === "completion" && record.kind === "notified",
+				);
+			return {
+				kind: "notify",
+				endpoint: action.to,
+				event: action.event,
+				...(notified === undefined ? {} : { payload: notified.payload }),
+			};
+		}
 	}
-}
-
-function templatePreview(template: TemplateAst): string {
-	const parts = [template.strings[0] ?? ""];
-	for (let index = 0; index < template.refs.length; index++) {
-		parts.push("{{…}}", template.strings[index + 1] ?? "");
-	}
-	return parts.join("");
 }

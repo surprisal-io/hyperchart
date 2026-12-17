@@ -2,7 +2,11 @@ import { replayRecordDiagnostics } from "../core/replay_check.js";
 import type { ReplayBrokenRecord } from "../core/replay_check.js";
 import { actionUidKey } from "../core/action_uid.js";
 import type { DurableLogRecord } from "../core/durable_events.js";
-import type { HyperchartInspectResult, HyperchartInspectState } from "../core/inspect.js";
+import type {
+	HyperchartInspectAgentDefaults,
+	HyperchartInspectResult,
+	HyperchartInspectState,
+} from "../core/inspect.js";
 import {
 	isJoinedArtifacts,
 	renderPendingActionInvocation,
@@ -19,6 +23,8 @@ import {
 	projectedActorMailbox,
 	projectedActorMessage,
 	queuedMapEntryLeaves,
+	resolveRef,
+	resolveTemplate,
 	type BranchProjection,
 	type PendingAction,
 	type ProjectedActorMessage,
@@ -26,7 +32,7 @@ import {
 	type ProjectedActorPoolOccurrence,
 	type ProjectionSkippedRecord,
 } from "../core/projection.js";
-import type { ActionUID, ChartAst, ChartEvent, StatePath } from "../core/types.js";
+import type { ActionUID, AgentTextValueAst, ChartAst, ChartEvent, InputRef, StatePath } from "../core/types.js";
 import { actorDefinitionForEndpoint, actorNodeAt, actorPoolWorkerOccurrencePath } from "../core/actors.js";
 import {
 	instancePathFor,
@@ -111,6 +117,81 @@ export function actorTargetForInspectorState(
 		return member === undefined ? undefined : placement(member);
 	}
 	return members.length === 1 ? placement(nearest) : undefined;
+}
+
+function actorMapMemberKeyFromPath(targetPath: string | undefined): string | undefined {
+	if (targetPath === undefined) {
+		return undefined;
+	}
+	const leaf = targetPath.slice(targetPath.lastIndexOf(".") + 1);
+	const hash = leaf.lastIndexOf("#");
+	return hash >= 0 && hash + 1 < leaf.length ? leaf.slice(hash + 1) : undefined;
+}
+
+function tryResolveMessagingKey(
+	ast: ChartAst,
+	projection: BranchProjection,
+	state: HyperchartStateInfo,
+): string | undefined {
+	const runtimePath = state.runtimeStatePath ?? state.id;
+	const internal = state.actorInternal;
+	const firstWorker =
+		internal?.occurrencePath === undefined ? undefined : projection.actorPools[internal.occurrencePath]?.workers[0];
+	const resolutionPath =
+		firstWorker === undefined || internal === undefined
+			? runtimePath
+			: `${firstWorker.occurrence}.${internal.localState}`;
+	const node = nodeAt(ast, resolutionPath) ?? actorNodeAt(ast, resolutionPath);
+	if (
+		node === undefined ||
+		(node.kind !== "send" && node.kind !== "sendBatch" && node.kind !== "call" && node.kind !== "callBatch") ||
+		node.key === undefined
+	) {
+		return undefined;
+	}
+	if (typeof node.key === "string") {
+		return node.key.length === 0 ? undefined : node.key;
+	}
+	try {
+		const rendered = resolveTemplate({ ast, projection }, node.key, resolutionPath);
+		return rendered.length === 0 ? undefined : rendered;
+	} catch {
+		return undefined;
+	}
+}
+
+function applyResolvedActorMessageLink(
+	state: HyperchartStateInfo,
+	ast: ChartAst,
+	projection: BranchProjection,
+	occurrences: readonly HyperchartActorOccurrenceInfo[],
+	senderLogicalPath?: string,
+): HyperchartStateInfo {
+	const link = state.actorMessageLink;
+	if (link === undefined) {
+		return state;
+	}
+	const projectedKey = tryResolveMessagingKey(ast, projection, state);
+	const effectiveLink = projectedKey === undefined ? link : { ...link, key: projectedKey };
+	const linkTarget = actorTargetForInspectorState(state.id, effectiveLink, occurrences, senderLogicalPath);
+	const resolvedKey = actorMapMemberKeyFromPath(linkTarget) ?? projectedKey;
+	if (linkTarget === undefined && resolvedKey === undefined) {
+		return state;
+	}
+	const nextLink = {
+		...link,
+		...(linkTarget === undefined ? {} : { to: linkTarget }),
+		...(resolvedKey === undefined ? {} : { key: resolvedKey }),
+	};
+	const nextTaskPreview =
+		resolvedKey !== undefined && link.key !== undefined && resolvedKey !== link.key
+			? `${link.event} → ${link.self === true ? "self()" : link.to}#${resolvedKey}`
+			: state.taskPreview;
+	return {
+		...state,
+		actorMessageLink: nextLink,
+		...(nextTaskPreview === undefined ? {} : { taskPreview: nextTaskPreview }),
+	};
 }
 
 export type HyperchartRunFromInspectOptions = {
@@ -318,6 +399,7 @@ export type HyperchartRunFromRuntimeOptions = {
 	updatedAt?: number;
 	description?: string;
 	now?: number;
+	agentDefaults?: (agentName: string) => HyperchartInspectAgentDefaults | undefined;
 	/** Execution-owned current projection used by bounded inspector overview loading. */
 	projection?: BranchProjection;
 };
@@ -350,7 +432,10 @@ export function hyperchartRunFromRuntime(
 		...(options.description === undefined ? {} : { description: options.description }),
 	});
 	const messagesByOccurrence = projectedMessagesByOccurrence(records, new Set(skipped.map((entry) => entry.record)));
-	const runtime = runtimeFacts(ast, records, projection, skipped, options.sessionProgress, messagesByOccurrence);
+	const runtime: RuntimeFacts = {
+		...runtimeFacts(ast, records, projection, skipped, options.sessionProgress, messagesByOccurrence),
+		...(options.agentDefaults === undefined ? {} : { agentDefaults: options.agentDefaults }),
+	};
 	const staticStates = staticRun.states.map((state) => overlayRuntimeState(state, ast, projection, runtime));
 	const projectedActors = projectedActorEndpoints(projection);
 	const actorGenerationsByLogicalOccurrence = new Map<StatePath, typeof projectedActors>();
@@ -737,14 +822,9 @@ export function hyperchartRunFromRuntime(
 			if (latest?.state.actorInternal === undefined) {
 				return templateState;
 			}
-			const link = latest.state.actorMessageLink;
-			const linkTarget =
-				link === undefined
-					? undefined
-					: actorTargetForInspectorState(latest.state.id, link, actorOccurrences, occurrenceId);
+			const linkedLatest = applyResolvedActorMessageLink(latest.state, ast, projection, actorOccurrences, occurrenceId);
 			return {
-				...latest.state,
-				...(link === undefined || linkTarget === undefined ? {} : { actorMessageLink: { ...link, to: linkTarget } }),
+				...linkedLatest,
 				actorInternal: {
 					...latest.state.actorInternal,
 					generations: generationStates.map(({ candidate, state }) => ({
@@ -767,14 +847,9 @@ export function hyperchartRunFromRuntime(
 			};
 		});
 	});
-	const actorLinkedRuntimeStates = runtimeStates.map((state) => {
-		const link = state.actorMessageLink;
-		if (link === undefined) {
-			return state;
-		}
-		const logicalTarget = actorTargetForInspectorState(state.id, link, actorOccurrences);
-		return logicalTarget === undefined ? state : { ...state, actorMessageLink: { ...link, to: logicalTarget } };
-	});
+	const actorLinkedRuntimeStates = runtimeStates.map((state) =>
+		applyResolvedActorMessageLink(state, ast, projection, actorOccurrences),
+	);
 	// Map materialization already expands static actor workflow templates, while
 	// the actor projection above materializes the same logical workflow with
 	// generation-aware runtime data. Keep the latter and collapse re-entry
@@ -1062,6 +1137,7 @@ type RuntimeFacts = {
 	issuesByState: Map<StatePath, HyperchartIssueInfo[]>;
 	mapVisitHistoryByState: Map<StatePath, HyperchartMapVisitInfo[]>;
 	actorOwnerVisits: Map<StatePath, Array<{ generation: number; seqId: number }>>;
+	agentDefaults?: HyperchartRunFromRuntimeOptions["agentDefaults"];
 };
 
 function markStaleRuntimeStates(
@@ -2291,9 +2367,15 @@ function appendSessionFacts(
 	}
 }
 
+function concreteSessionAgent(name: string | undefined): string | undefined {
+	return name !== undefined && name.length > 0 && name !== "<dynamic>" ? name : undefined;
+}
+
 function runtimeSessionInfo(session: HyperchartRuntimeSessionProgressInfo): HyperchartAgentSessionInfo {
+	const agent = concreteSessionAgent(session.actionName);
 	return {
 		actionKey: session.actionKey ?? actionUidKey(session.actionUid),
+		...(agent === undefined ? {} : { agent }),
 		status: session.status ?? "unknown",
 		...(session.startedAt === undefined ? {} : { startedAt: session.startedAt }),
 		...(session.lastActivityAt === undefined ? {} : { lastActivityAt: session.lastActivityAt }),
@@ -2328,8 +2410,10 @@ function sessionForVisit(
 	const messages = visitMessages(session, visit, nextVisitStartedAt);
 	const sessionMessages = (messages.length > 0 ? messages : exact ? session.messages : undefined)?.slice(-120);
 	const historical = visit.status !== "running";
+	const agent = session.agent ?? (visit.invocation.kind === "agent" ? visit.invocation.agent : undefined);
 	return {
 		...(historical ? withoutCurrentSessionActivity(session) : session),
+		...(agent === undefined ? {} : { agent }),
 		status: historical
 			? visit.status === "failed"
 				? "failed"
@@ -2614,6 +2698,173 @@ function poolStateFacts(paths: StatePath[], runtime: RuntimeFacts): StateRuntime
 	};
 }
 
+function latestAgentVisitInvocation(
+	visitHistory: readonly HyperchartVisitInfo[] | undefined,
+): Extract<HyperchartVisitInfo["invocation"], { kind: "agent" }> | undefined {
+	if (visitHistory === undefined) {
+		return undefined;
+	}
+	for (let index = visitHistory.length - 1; index >= 0; index -= 1) {
+		const invocation = visitHistory[index]?.invocation;
+		if (invocation?.kind === "agent") {
+			return invocation;
+		}
+	}
+	return undefined;
+}
+
+function tryResolveAgentText(
+	ast: ChartAst,
+	projection: BranchProjection,
+	value: AgentTextValueAst,
+	scope: StatePath,
+): string | undefined {
+	if (typeof value === "string") {
+		return value.length === 0 ? undefined : value;
+	}
+	try {
+		const rendered = resolveTemplate({ ast, projection }, value, scope);
+		return rendered.length === 0 ? undefined : rendered;
+	} catch {
+		return undefined;
+	}
+}
+
+function tryResolveOptionalAgentText(
+	ast: ChartAst,
+	projection: BranchProjection,
+	value: AgentTextValueAst,
+	scope: StatePath,
+	field: "model" | "thinking",
+): { resolved: true; value: string | undefined } | { resolved: false } {
+	if (typeof value === "string") {
+		return { resolved: true, value: value.length === 0 ? undefined : value };
+	}
+	try {
+		if (value.refs.length === 1 && value.strings[0] === "" && value.strings[1] === "") {
+			const raw = resolveRef({ ast, projection }, value.refs[0] as InputRef, scope, `Agent ${field}`, true);
+			if (raw === undefined || raw === null) {
+				return { resolved: true, value: undefined };
+			}
+			if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "boolean") {
+				return { resolved: false };
+			}
+			const rendered = String(raw);
+			return { resolved: true, value: rendered.length === 0 ? undefined : rendered };
+		}
+		const rendered = resolveTemplate({ ast, projection }, value, scope);
+		return { resolved: true, value: rendered.length === 0 ? undefined : rendered };
+	} catch {
+		return { resolved: false };
+	}
+}
+
+function withFinishTool(tools: readonly string[]): string[] {
+	return tools.includes("finish") ? [...tools] : [...tools, "finish"];
+}
+
+function overlayAgentRuntimeFields(
+	state: HyperchartStateInfo,
+	resolutionStatePath: StatePath,
+	ast: ChartAst,
+	projection: BranchProjection,
+	runtime: RuntimeFacts,
+	facts: StateRuntimeFacts | undefined,
+): HyperchartStateInfo {
+	if ((state.type ?? "agent") !== "agent") {
+		return state;
+	}
+	const node = nodeAt(ast, resolutionStatePath) ?? actorNodeAt(ast, resolutionStatePath);
+	const action = node?.kind === "state" && node.action.kind === "agent" ? node.action : undefined;
+	const session = facts?.session;
+	const latestInvocation = latestAgentVisitInvocation(facts?.visitHistory);
+	const projectedAgent =
+		action === undefined ? undefined : tryResolveAgentText(ast, projection, action.name, resolutionStatePath);
+	const resolvedAgent = session?.agent ?? latestInvocation?.agent ?? projectedAgent;
+	const dynamicName = action !== undefined && typeof action.name !== "string";
+	const hydratedDefaults =
+		dynamicName && resolvedAgent !== undefined ? runtime.agentDefaults?.(resolvedAgent) : undefined;
+	const projectedModel =
+		action?.model === undefined
+			? undefined
+			: tryResolveOptionalAgentText(ast, projection, action.model, resolutionStatePath, "model");
+	const projectedThinking =
+		action?.thinking === undefined
+			? undefined
+			: tryResolveOptionalAgentText(ast, projection, action.thinking, resolutionStatePath, "thinking");
+	const role = session?.role ?? hydratedDefaults?.role ?? state.role;
+	const resolvedModel =
+		session?.model ??
+		latestInvocation?.model ??
+		(projectedModel?.resolved ? projectedModel.value : undefined) ??
+		hydratedDefaults?.resolvedModel ??
+		(hydratedDefaults?.role === undefined ? hydratedDefaults?.model : undefined) ??
+		state.resolvedModel;
+	const dynamicModel = action?.model !== undefined && typeof action.model !== "string";
+	const model = dynamicModel
+		? (latestInvocation?.model ??
+			(projectedModel?.resolved ? (projectedModel.value ?? hydratedDefaults?.model) : undefined) ??
+			(session !== undefined || latestInvocation !== undefined
+				? (hydratedDefaults?.model ?? session?.model)
+				: state.model))
+		: (state.model ?? hydratedDefaults?.model ?? session?.model);
+	const dynamicThinking = action?.thinking !== undefined && typeof action.thinking !== "string";
+	const thinking =
+		session?.thinking ??
+		latestInvocation?.thinking ??
+		(projectedThinking?.resolved ? (projectedThinking.value ?? hydratedDefaults?.thinking) : undefined) ??
+		(dynamicThinking && (session !== undefined || latestInvocation !== undefined)
+			? hydratedDefaults?.thinking
+			: (hydratedDefaults?.thinking ?? state.thinking));
+	const toolset = session?.toolset ?? hydratedDefaults?.toolset ?? state.toolset;
+	const tools =
+		action?.tools !== undefined
+			? [...action.tools]
+			: hydratedDefaults?.tools !== undefined
+				? [...hydratedDefaults.tools]
+				: state.tools;
+	const hydratedResolvedTools =
+		hydratedDefaults?.resolvedTools !== undefined
+			? [...hydratedDefaults.resolvedTools]
+			: hydratedDefaults?.tools !== undefined && hydratedDefaults.toolset === undefined
+				? withFinishTool(hydratedDefaults.tools)
+				: undefined;
+	const resolvedTools =
+		session?.tools !== undefined ? [...session.tools] : (hydratedResolvedTools ?? state.resolvedTools);
+	const agentDescription = state.agentDescription ?? hydratedDefaults?.description;
+	const agentDefinitionUnavailable =
+		state.agentDefinitionUnavailable === true || hydratedDefaults?.agentDefinitionUnavailable === true
+			? true
+			: undefined;
+	const {
+		agent: _agent,
+		role: _role,
+		model: _model,
+		resolvedModel: _resolvedModel,
+		thinking: _thinking,
+		toolset: _toolset,
+		tools: _tools,
+		resolvedTools: _resolvedTools,
+		agentDescription: _agentDescription,
+		agentDefinitionUnavailable: _agentDefinitionUnavailable,
+		...base
+	} = state;
+	const agent = resolvedAgent ?? state.agent;
+	return {
+		...base,
+		...(agent === undefined ? {} : { agent }),
+		...(agentDescription === undefined ? {} : { agentDescription }),
+		...(role === undefined ? {} : { role }),
+		...(model === undefined ? {} : { model }),
+		...(resolvedModel === undefined ? {} : { resolvedModel }),
+		...(thinking === undefined ? {} : { thinking }),
+		...(toolset === undefined ? {} : { toolset }),
+		...(tools === undefined ? {} : { tools }),
+		...(resolvedTools === undefined ? {} : { resolvedTools }),
+		...(agentDefinitionUnavailable === undefined ? {} : { agentDefinitionUnavailable }),
+	};
+}
+
 function overlayRuntimeState(
 	state: HyperchartStateInfo,
 	ast: ChartAst,
@@ -2628,6 +2879,7 @@ function overlayRuntimeState(
 			: projection.actorPools[internal.occurrencePath]?.workers.map(
 					(worker) => `${worker.occurrence}.${internal.localState}`,
 				);
+	const resolutionStatePath = workerPaths?.[0] ?? runtimeStatePath;
 	const facts =
 		workerPaths === undefined ? runtime.byState.get(runtimeStatePath) : poolStateFacts(workerPaths, runtime);
 	const pending =
@@ -2644,8 +2896,9 @@ function overlayRuntimeState(
 	const failedCompletion = facts?.completedEvent?.type === "FAILED";
 	const acceptedCompletion = pending === undefined || failedCompletion ? facts?.completedEvent : undefined;
 	const acceptedCompletionAt = pending === undefined || failedCompletion ? facts?.completedAt : undefined;
+	const overlaidAgentState = overlayAgentRuntimeFields(state, resolutionStatePath, ast, projection, runtime, facts);
 	const next: HyperchartStateInfo = {
-		...state,
+		...overlaidAgentState,
 		status: runtimeStateStatus(state, runtimeStatePath, ast, projection, runtime, facts),
 		...(facts?.invokedAt === undefined ? {} : { startedAt: facts.invokedAt }),
 		...(acceptedCompletionAt === undefined ? {} : { endedAt: acceptedCompletionAt }),
@@ -3123,7 +3376,26 @@ function overlayParallelRuntime(
 	const count = progress.total || state.parallelConfig?.count;
 	const branchesWithIssues = branches.map((branch) => {
 		const issueCount = branch.id === undefined ? 0 : scopeIssueCount(branch.id, runtime);
-		return { ...branch, ...(issueCount === 0 ? {} : { issueCount }) };
+		let resolvedAgent: string | undefined;
+		if (branch.id !== undefined) {
+			const region = nodeAt(ast, branch.id);
+			if (region?.kind === "region") {
+				const initialPath = `${branch.id}.${region.initial}`;
+				const initialFacts = runtime.byState.get(initialPath);
+				const initialNode = nodeAt(ast, initialPath);
+				resolvedAgent =
+					initialFacts?.session?.agent ??
+					latestAgentVisitInvocation(initialFacts?.visitHistory)?.agent ??
+					(initialNode?.kind === "state" && initialNode.action.kind === "agent"
+						? tryResolveAgentText(ast, projection, initialNode.action.name, initialPath)
+						: undefined);
+			}
+		}
+		return {
+			...branch,
+			...(resolvedAgent === undefined ? {} : { agent: resolvedAgent }),
+			...(issueCount === 0 ? {} : { issueCount }),
+		};
 	});
 	return {
 		...state,

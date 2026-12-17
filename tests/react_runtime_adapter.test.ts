@@ -34,6 +34,8 @@ import {
 	hyperchartRunFromToolDetails,
 	runtimeVisitHistoriesForInspector,
 } from "../packages/hyperchart/src/host/adapters.js";
+import { summarizeRunInspect } from "../packages/hyperchart/src/host/summarize.js";
+import { stateVisitHistoryItemToHost } from "../packages/hyperchart/src/inspect/history_mapping.js";
 import { inspectChartAst } from "../packages/hyperchart/src/core/inspect.js";
 import {
 	actorPoolDrainingRun,
@@ -2256,5 +2258,193 @@ describe("React runtime adapter", () => {
 				timestamp: 2500,
 			},
 		]);
+	});
+
+	it("preserves concrete session.agent on runtime sessions, sessionDigest, parallel branches, and hydrates dynamic agent defaults", () => {
+		const chartAst = ast(
+			chart({
+				kind: "chart",
+				id: "dynamic-parallel-agent",
+				initial: "fan",
+				states: {
+					fan: parallel({
+						onDone: "done",
+						states: {
+							left: compound({
+								initial: "work",
+								states: {
+									work: { kind: "state", action: agent(arg("leftAgent")), transitions: { DONE: "end" } },
+									end: final(),
+								},
+							}),
+							right: compound({
+								initial: "work",
+								states: {
+									work: { kind: "state", action: agent(arg("rightAgent")), transitions: { DONE: "end" } },
+									end: final(),
+								},
+							}),
+						},
+					}),
+					done: final(),
+				},
+			}),
+		);
+		const leftUid = actionUid(chartAst, "fan.left.work");
+		const leftDef = (chartAst.states["fan.left.work"] as Extract<ChartAst["states"][string], { kind: "state" }>).action;
+		const records: DurableLogRecord[] = [
+			{
+				type: "args",
+				args: { leftAgent: "delegate-left", rightAgent: "delegate-right" },
+				...baseRecord(1),
+			},
+			{
+				type: "state_action",
+				kind: "invoke",
+				actionUid: leftUid,
+				definition: leftDef,
+				sessionId: "sess-left",
+				...baseRecord(2, 1),
+			},
+		];
+		const run = hyperchartRunFromRuntime(inspectChartAst(chartAst), chartAst, records, {
+			agentDefaults: (name) =>
+				name === "delegate-left"
+					? {
+							description: "Left delegate",
+							role: "worker",
+							resolvedModel: "claude-opus",
+							toolset: "core",
+							resolvedTools: ["read", "finish"],
+						}
+					: name === "delegate-right"
+						? { description: "Right delegate", model: "gemini-pro" }
+						: undefined,
+			sessionProgress: {
+				sessions: {
+					[actionUidKey(leftUid)]: {
+						actionUid: leftUid,
+						actionName: "delegate-left",
+						status: "running",
+						role: "worker",
+						model: "claude-opus",
+						thinking: "high",
+						toolset: "core",
+						tools: ["read", "finish"],
+					},
+				},
+			},
+		});
+		const leftWork = run.states.find((state) => state.id === "fan.left.work");
+		const rightWork = run.states.find((state) => state.id === "fan.right.work");
+		const fan = run.states.find((state) => state.id === "fan");
+		expect(leftWork).toMatchObject({
+			agent: "delegate-left",
+			agentDescription: "Left delegate",
+			role: "worker",
+			resolvedModel: "claude-opus",
+			thinking: "high",
+			toolset: "core",
+			resolvedTools: ["read", "finish"],
+			session: { agent: "delegate-left", model: "claude-opus" },
+		});
+		expect(rightWork).toMatchObject({
+			agent: "delegate-right",
+			agentDescription: "Right delegate",
+			model: "gemini-pro",
+			resolvedModel: "gemini-pro",
+		});
+		expect(fan?.parallelConfig?.branches).toMatchObject([
+			{ id: "fan.left", agent: "delegate-left" },
+			{ id: "fan.right", agent: "delegate-right" },
+		]);
+		const digest = summarizeRunInspect(run);
+		const leftSummary = digest.stateDigests.find((state) => state.id === "fan.left.work");
+		expect(leftSummary?.agent).toBe("delegate-left");
+		expect(leftSummary?.sessionDigest?.agent).toBe("delegate-left");
+	});
+
+	it("maps recorded visits with shared templatePreview, agent metadata, and durable opened/notified payloads", () => {
+		const chartAst = ast(
+			chart({
+				kind: "chart",
+				id: "record-only-mapping",
+				initial: "work",
+				states: {
+					work: {
+						kind: "state",
+						action: agent(arg("agentName"), {
+							model: arg("modelName"),
+							thinking: arg("thinkingLevel"),
+							task: t`Handle ${arg("topic")}`,
+						}),
+						transitions: { DONE: "ask" },
+					},
+					ask: {
+						kind: "state",
+						action: user({ prompt: t`Approve ${arg("topic")}?` }),
+						transitions: { OK: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		const workDef = (chartAst.states.work as Extract<ChartAst["states"][string], { kind: "state" }>).action;
+		const askDef = (chartAst.states.ask as Extract<ChartAst["states"][string], { kind: "state" }>).action;
+		const workInvoke: Extract<DurableLogRecord, { type: "state_action"; kind: "invoke" }> = {
+			type: "state_action",
+			kind: "invoke",
+			actionUid: actionUid(chartAst, "work"),
+			definition: workDef,
+			sessionId: "s-work",
+			...baseRecord(2, 1),
+		};
+		const workVisit = stateVisitHistoryItemToHost({
+			kind: "state-visit",
+			state: "work",
+			seqId: 2,
+			visit: 1,
+			invoke: workInvoke,
+			records: [workInvoke],
+		});
+		expect(workVisit.invocation).toEqual({
+			kind: "agent",
+			agent: '{arg("agentName")}',
+			model: '{arg("modelName")}',
+			thinking: '{arg("thinkingLevel")}',
+			task: 'Handle {arg("topic")}',
+		});
+
+		const askUid = actionUid(chartAst, "ask");
+		const askInvoke: Extract<DurableLogRecord, { type: "state_action"; kind: "invoke" }> = {
+			type: "state_action",
+			kind: "invoke",
+			actionUid: askUid,
+			definition: askDef,
+			sessionId: "s-ask",
+			...baseRecord(3, 2),
+		};
+		const askOpened: Extract<DurableLogRecord, { type: "user_interaction"; kind: "opened" }> = {
+			type: "user_interaction",
+			kind: "opened",
+			actionUid: askUid,
+			phaseSeqId: 3,
+			prompt: "Approve concrete-topic?",
+			options: [],
+			events: ["OK"],
+			...baseRecord(4, 3),
+		};
+		const askVisit = stateVisitHistoryItemToHost({
+			kind: "state-visit",
+			state: "ask",
+			seqId: 3,
+			visit: 1,
+			invoke: askInvoke,
+			records: [askInvoke, askOpened],
+		});
+		expect(askVisit.invocation).toEqual({
+			kind: "user",
+			prompt: "Approve concrete-topic?",
+		});
 	});
 });

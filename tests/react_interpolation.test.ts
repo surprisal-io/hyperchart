@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { HyperchartStateInfo } from "../packages/hyperchart/src/host/models.js";
+import type { HyperchartLaunchArgumentInfo, HyperchartStateInfo } from "../packages/hyperchart/src/host/models.js";
 import {
 	hasInterpolation,
 	interpolationAction,
@@ -122,5 +122,63 @@ describe("Inspector prompt interpolation", () => {
 		expect(field).toMatchObject({ title: "Record<string, string>", tone: "result" });
 		expect(isPromptInterpolationToken("reason,instructions,redo_items")).toBe(false);
 		expect(hasInterpolation("output {reason,instructions,redo_items}")).toBe(false);
+	});
+
+	it("recognizes arg, item, actorKey, and currentVersion interpolation refs with schema tooltips", () => {
+		const participantsSchema = {
+			kind: "jsonSchema" as const,
+			schema: {
+				type: "object",
+				additionalProperties: {
+					type: "object",
+					properties: { agent: { type: "string" } },
+					required: ["agent"],
+				},
+			},
+		};
+		const launchArgs: Record<string, HyperchartLaunchArgumentInfo> = {
+			participants: {
+				schema: participantsSchema,
+			},
+		};
+		const mapState: HyperchartStateInfo = {
+			id: "fanout",
+			type: "map",
+			status: "running",
+			mapConfig: {
+				over: 'arg("participants")',
+				overSchema: participantsSchema,
+			},
+		};
+		const childState: HyperchartStateInfo = {
+			id: "fanout.work",
+			scopeParentId: "fanout",
+			type: "agent",
+			status: "running",
+		};
+		const allStates = [mapState, childState];
+
+		expect(hasInterpolation('Run for {arg("participants")} and {actorKey()}')).toBe(true);
+		expect(hasInterpolation('Item {item("agent")} at {currentVersion("doc.md")}')).toBe(true);
+		expect(interpolationAction('arg("participants")', mapState, allStates, { launchArgs })).toMatchObject({
+			tone: "input",
+			title: expect.stringContaining("Record<string"),
+		});
+		expect(interpolationAction('item("agent")', childState, allStates, {})).toMatchObject({
+			tone: "input",
+			title: "string",
+		});
+		expect(interpolationAction("actorKey()", childState, allStates, {})).toMatchObject({
+			tone: "actorInput",
+			title: "string",
+		});
+		expect(interpolationAction('currentVersion("doc.md")', childState, allStates, {})).toMatchObject({
+			tone: "plain",
+			title: "artifact revision",
+		});
+		expect(interpolationAction('arg("participants")', mapState, allStates, {})).toMatchObject({
+			tone: "input",
+			title: "arg",
+		});
 	});
 });

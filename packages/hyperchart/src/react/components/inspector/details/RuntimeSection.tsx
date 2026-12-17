@@ -7,6 +7,7 @@ import type {
 	HyperchartActorMessageInfo,
 	HyperchartActorSentMessageInfo,
 	HyperchartInspectorDataSource,
+	HyperchartLaunchArgumentInfo,
 	HyperchartStateInfo,
 	HyperchartVisitInfo,
 	HyperchartMapVisitInfo,
@@ -489,7 +490,17 @@ function LazyStateVisits({
 	);
 }
 
-function LazyMapVisits({ history, state }: { history: RuntimeHistoryContext; state: HyperchartStateInfo }) {
+function LazyMapVisits({
+	history,
+	state,
+	allStates,
+	launchArgs,
+}: {
+	history: RuntimeHistoryContext;
+	state: HyperchartStateInfo;
+	allStates: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
+}) {
 	const mapPath = state.runtimeStatePath ?? state.id;
 	const target = useTargetCursor(history, { kind: "map-visits", mapPath });
 	const source = useMemo(
@@ -530,7 +541,13 @@ function LazyMapVisits({ history, state }: { history: RuntimeHistoryContext; sta
 			estimateSize={62}
 			emptyLabel="No map launches in this snapshot."
 			renderItem={(visit) => (
-				<MapVisitHistory visits={[visit]} {...(state.onReenter === undefined ? {} : { onReenter: state.onReenter })} />
+				<MapVisitHistory
+					visits={[visit]}
+					state={state}
+					allStates={allStates}
+					{...(launchArgs === undefined ? {} : { launchArgs })}
+					{...(state.onReenter === undefined ? {} : { onReenter: state.onReenter })}
+				/>
 			)}
 		/>
 	);
@@ -637,6 +654,7 @@ function LazyActorMessages({ history, occurrence }: { history: RuntimeHistoryCon
 export function RuntimeSection({
 	state,
 	allStates = [state],
+	launchArgs,
 	onSteerSession,
 	onHighlightArtifact,
 	onNavigateToState,
@@ -646,6 +664,7 @@ export function RuntimeSection({
 }: {
 	state: HyperchartStateInfo;
 	allStates?: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
 	onSteerSession?: (actionKey: string, message: string) => void | Promise<void>;
 	onHighlightArtifact?: (stateId: string, artifactName: string) => void;
 	onNavigateToState?: (stateId: string) => void;
@@ -835,6 +854,12 @@ export function RuntimeSection({
 								<dd>{actorOccurrence.status}</dd>
 							</div>
 						</dl>
+						{actorOccurrence.input !== undefined && (
+							<div>
+								<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">resolved input</div>
+								<JsonBlock value={actorOccurrence.input} previewLines={7} />
+							</div>
+						)}
 						{actorOccurrence.generationHistory !== undefined && (
 							<VisitHistory
 								visits={actorOccurrence.generationHistory}
@@ -926,7 +951,12 @@ export function RuntimeSection({
 				)}
 				{history !== undefined && state.type === "map" && state.mapConfig?.visitHistory === undefined && (
 					<HistoryDisclosure label="map launch history">
-						<LazyMapVisits history={history} state={state} />
+						<LazyMapVisits
+							history={history}
+							state={state}
+							allStates={allStates}
+							{...(launchArgs === undefined ? {} : { launchArgs })}
+						/>
 					</HistoryDisclosure>
 				)}
 				{history !== undefined && historyLogicalOccurrence !== undefined && (
@@ -949,6 +979,7 @@ export function RuntimeSection({
 						{...(readSession === undefined ? {} : { onReadSession: readSession })}
 						state={state}
 						allStates={allStates}
+						{...(launchArgs === undefined ? {} : { launchArgs })}
 						{...(state.agent === undefined ? {} : { agentName: state.agent })}
 						{...(selectedInvokeSeqId === undefined ? {} : { selectedInvokeSeqId })}
 						{...(history?.snapshot.branchId === undefined ? {} : { currentBranchId: history.snapshot.branchId })}
@@ -963,6 +994,9 @@ export function RuntimeSection({
 								? state.mapConfig.visitHistory
 								: state.mapConfig.visitHistory.filter((visit) => visit.spawnSeqId === selectedInvokeSeqId)
 						}
+						state={state}
+						allStates={allStates}
+						{...(launchArgs === undefined ? {} : { launchArgs })}
 						{...(state.onReenter === undefined ? {} : { onReenter: state.onReenter })}
 					/>
 				)}
@@ -971,7 +1005,7 @@ export function RuntimeSection({
 			{openSessionIdentity === sessionIdentity && session !== undefined && (
 				<AgentSessionDialog
 					key={`session-dialog:${sessionIdentity}`}
-					agentName={state.agent ?? state.id}
+					agentName={session.agent ?? state.agent ?? state.id}
 					session={session}
 					onClose={() => setOpenSessionIdentity(undefined)}
 					{...(onSteerSession === undefined

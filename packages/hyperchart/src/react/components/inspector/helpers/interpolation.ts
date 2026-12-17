@@ -1,6 +1,6 @@
-import type { HyperchartStateInfo } from "../../../types.js";
+import type { HyperchartLaunchArgumentInfo, HyperchartStateInfo } from "../../../types.js";
 import type { PromptInterpolationAction, PromptInterpolationRef, PromptInterpolationTone } from "../types.js";
-import { parseDslCallArgs, stateInputRefSchema } from "./dslRefs.js";
+import { mapForRef, mapItemSchema, parseDslCallArgs, stateInputRefSchema } from "./dslRefs.js";
 import { schemaAtPath, schemaTypeText } from "./schema.js";
 
 function unwrapDslCall(token: string, name: string): string | undefined {
@@ -15,6 +15,10 @@ function unwrapDslCall(token: string, name: string): string | undefined {
 
 function parsePromptInterpolationRef(token: string): PromptInterpolationRef {
 	const sourceToken = unwrapDslCall(token, "json") ?? token;
+	const argArgs = parseDslCallArgs(sourceToken, "arg");
+	if (argArgs?.[0] !== undefined && argArgs.length === 1) {
+		return { kind: "arg", name: argArgs[0] };
+	}
 	const inputArgs = parseDslCallArgs(sourceToken, "input");
 	if (inputArgs?.[0]) {
 		return { kind: "input", name: inputArgs[0], ...(inputArgs[1] === undefined ? {} : { path: inputArgs[1] }) };
@@ -22,6 +26,9 @@ function parsePromptInterpolationRef(token: string): PromptInterpolationRef {
 	const actorInputArgs = parseDslCallArgs(sourceToken, "actorInput");
 	if (actorInputArgs) {
 		return { kind: "actorInput", ...(actorInputArgs[0] === undefined ? {} : { path: actorInputArgs[0] }) };
+	}
+	if (parseDslCallArgs(sourceToken, "actorKey")?.length === 0) {
+		return { kind: "actorKey" };
 	}
 	const messageInputArgs = parseDslCallArgs(sourceToken, "messageInput");
 	if (messageInputArgs?.[0]) {
@@ -42,6 +49,19 @@ function parsePromptInterpolationRef(token: string): PromptInterpolationRef {
 	const keyArgs = parseDslCallArgs(sourceToken, "key");
 	if (keyArgs) {
 		return { kind: "key", ...(keyArgs[0] === undefined ? {} : { state: keyArgs[0] }) };
+	}
+	const itemArgs = parseDslCallArgs(sourceToken, "item");
+	if (itemArgs !== undefined && itemArgs.length <= 2) {
+		const path = itemArgs.at(-1);
+		return {
+			kind: "item",
+			...(itemArgs.length === 2 ? { state: itemArgs[0] } : {}),
+			...(path === undefined ? {} : { path }),
+		};
+	}
+	const versionArgs = parseDslCallArgs(sourceToken, "currentVersion");
+	if (versionArgs?.[0] !== undefined && versionArgs.length === 1) {
+		return { kind: "currentVersion", path: versionArgs[0] };
 	}
 	return { kind: "unknown" };
 }
@@ -144,12 +164,23 @@ export function interpolationAction(
 	state: HyperchartStateInfo,
 	allStates: HyperchartStateInfo[],
 	actions: {
+		launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
 		onHighlightInput?: (name: string) => void;
 		onHighlightReply?: (stateId: string, path: string) => void;
 		onHighlightRef?: (value: string) => void;
 	},
 ): PromptInterpolationAction {
 	const ref = parsePromptInterpolationRef(token);
+	if (ref.kind === "arg") {
+		const schema = actions.launchArgs?.[ref.name]?.schema;
+		return {
+			title: schema === undefined ? "arg" : schemaTypeText(schema),
+			tone: "input",
+		};
+	}
+	if (ref.kind === "actorKey") {
+		return { title: "string", tone: "actorInput" };
+	}
 	const actorLocalInfo = actorLocalRefTypeInfo(state, allStates, ref);
 	if (actorLocalInfo) {
 		return {
@@ -164,6 +195,14 @@ export function interpolationAction(
 			tone: "input",
 			...(actions.onHighlightInput === undefined ? {} : { onClick: () => actions.onHighlightInput?.(inputInfo.name) }),
 		};
+	}
+	if (ref.kind === "item") {
+		const itemSchema = mapItemSchema(mapForRef(state, allStates, ref.state));
+		const selected = schemaAtPath(itemSchema, ref.path) ?? itemSchema;
+		return { title: selected ? schemaTypeText(selected) : "unknown", tone: "input" };
+	}
+	if (ref.kind === "currentVersion") {
+		return { title: "artifact revision", tone: "plain" };
 	}
 	if (ref.kind === "visit") {
 		return { title: "number", tone: "visit" };

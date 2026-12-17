@@ -457,6 +457,7 @@ export interface HyperchartSessionMessageInfo {
 
 export interface HyperchartAgentSessionInfo {
 	actionKey: string;
+	agent?: string;
 	status: string;
 	startedAt?: number;
 	lastActivityAt?: number;

@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { normalizeChartConfig } from "../packages/hyperchart/src/index.js";
-import { agent, arg, chart, final, failed, map, tsAction, tsImport } from "../packages/hyperchart/src/core/dsl.js";
+import {
+	agent,
+	arg,
+	chart,
+	final,
+	failed,
+	map,
+	result,
+	tsAction,
+	tsImport,
+} from "../packages/hyperchart/src/core/dsl.js";
 import type {
 	ActionUID,
 	ChartAst,
@@ -237,5 +247,55 @@ describe("buildRunView", () => {
 		expect(view.rows.some((row) => row.label === "#b" && row.status === "active" && row.instanceOf === "fanout")).toBe(
 			true,
 		);
+	});
+
+	it("resolves dynamic agent names and falls back to template preview instead of <dynamic>", () => {
+		const ast = make(
+			chart({
+				kind: "chart",
+				id: "view-dynamic",
+				initial: "first",
+				states: {
+					first: {
+						kind: "state",
+						action: agent(arg("agentName")),
+						transitions: { DONE: "second" },
+					},
+					second: {
+						kind: "state",
+						action: agent(result("first", "nextAgent")),
+						transitions: { DONE: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		const firstUid = { chart: "view-dynamic", state: "first", action: "agent" };
+		const firstDef = (ast.states.first as Extract<ChartAst["states"][string], { kind: "state" }>).action;
+		const log: DurableLogRecord[] = [
+			{
+				type: "args",
+				args: { agentName: "delegate" },
+				parentId: null,
+				seqId: 1,
+				branchId: "main",
+				timestamp: 100,
+			},
+			{
+				type: "state_action",
+				kind: "invoke",
+				actionUid: firstUid,
+				definition: firstDef,
+				sessionId: "session-dynamic",
+				parentId: 1,
+				seqId: 2,
+				branchId: "main",
+				timestamp: 200,
+			},
+		];
+
+		const view = buildRunView(ast, log, 500);
+		expect(view.graph.find((row) => row.path === "first")?.action).toBe("agent:delegate");
+		expect(view.graph.find((row) => row.path === "second")?.action).toBe('agent:{result("first", "nextAgent")}');
 	});
 });

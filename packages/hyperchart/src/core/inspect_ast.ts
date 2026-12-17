@@ -725,7 +725,9 @@ function actionStateFromAst(
 		const resolvedModel =
 			action.model === undefined
 				? (defaults?.resolvedModel ?? (defaults?.role === undefined ? model : undefined))
-				: agentTextPreview(action.model);
+				: typeof action.model === "string"
+					? action.model
+					: undefined;
 		const thinking = action.thinking === undefined ? defaults?.thinking : agentTextPreview(action.thinking);
 		const toolset = defaults?.toolset;
 		const tools = action.tools ?? defaults?.tools;
@@ -1103,10 +1105,35 @@ function siblingStatePath(parent: string | undefined, localId: string): string {
 function actionRefs(action: StateActionAst): HyperchartInspectRef[] {
 	const refs: HyperchartInspectRef[] = [];
 	if (action.kind === "agent") {
+		if (typeof action.name !== "string") {
+			appendTemplateRefs(refs, action.name);
+		}
+		if (action.model !== undefined && typeof action.model !== "string") {
+			appendTemplateRefs(refs, action.model);
+		}
+		if (action.thinking !== undefined && typeof action.thinking !== "string") {
+			appendTemplateRefs(refs, action.thinking);
+		}
 		for (const read of action.reads ?? []) {
 			appendReadRefs(refs, read);
 		}
 		appendTemplateRefs(refs, action.task);
+		if (action.reentry !== undefined && action.reentry !== "restart") {
+			appendTemplateRefs(refs, action.reentry.resume);
+		}
+		if (action.validation !== undefined) {
+			for (const value of Object.values(action.validation.guard.env ?? {})) {
+				appendReadRefs(refs, value);
+			}
+			if (action.validation.guard.kind === "script") {
+				for (const declared of Object.values(action.validation.guard.artifacts ?? {})) {
+					appendTemplateRefs(refs, declared.path);
+					if (declared.source !== undefined) {
+						appendReadRefs(refs, declared.source);
+					}
+				}
+			}
+		}
 	} else if (action.kind === "script" || action.kind === "tsImport") {
 		for (const value of Object.values(action.env ?? {})) {
 			appendReadRefs(refs, value);
@@ -1118,6 +1145,7 @@ function actionRefs(action: StateActionAst): HyperchartInspectRef[] {
 	}
 	if ("artifacts" in action) {
 		for (const declared of Object.values(action.artifacts ?? {})) {
+			appendTemplateRefs(refs, declared.path);
 			if (declared.source !== undefined) {
 				appendReadRefs(refs, declared.source);
 			}
@@ -1205,11 +1233,11 @@ function templateRefs(value: TemplateAst | undefined): HyperchartInspectRef[] {
 	return value.refs.map(inputRefInfo);
 }
 
-function agentTextPreview(value: string | TemplateAst): string {
+export function agentTextPreview(value: string | TemplateAst): string {
 	return typeof value === "string" ? value : (templatePreview(value) ?? "");
 }
 
-function templatePreview(value: TemplateAst | undefined): string | undefined {
+export function templatePreview(value: TemplateAst | undefined): string | undefined {
 	if (value === undefined) {
 		return undefined;
 	}

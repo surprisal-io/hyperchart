@@ -40,6 +40,7 @@ import {
 	type Runtime,
 } from "../packages/hyperchart/src/index.js";
 import { hyperchartRunFromInspectResult, hyperchartRunFromRuntime } from "../packages/hyperchart/src/host/adapters.js";
+import { overviewOnly } from "../packages/hyperchart/src/inspect/run_inspect.js";
 import { createAsyncQueue } from "../packages/hyperchart/src/utils/async_queue.js";
 import { loop } from "./helpers/execution.js";
 
@@ -379,6 +380,12 @@ describe("actorMap and parametrized agent()", () => {
 		expect(source).toContain("actorKey()");
 		const inspected = inspectChartAst(ast);
 		expect(inspected.actorDeclarations?.find((d) => d.declarationPath === "@participants")?.kind).toBe("actorMap");
+		const staticParticipantWork = inspected.states.find((state) => state.id === "@participants.work");
+		expect(staticParticipantWork?.model).toBe('{actorInput("model")}');
+		expect(staticParticipantWork?.resolvedModel).toBeUndefined();
+		expect(staticParticipantWork?.refs?.map((ref) => ref.preview)).toEqual(
+			expect.arrayContaining(['actorInput("agent")', 'actorInput("model")', 'actorInput("thinking")']),
+		);
 
 		// The runtime Inspector projection targets the member each message actually reached.
 		const run = hyperchartRunFromRuntime(inspected, ast, runtime.records);
@@ -389,8 +396,9 @@ describe("actorMap and parametrized agent()", () => {
 		}
 		expect(stateById.get("@participants#architect.send_dm")?.actorMessageLink).toMatchObject({
 			to: "@participants#skeptic",
-			key: '{result("work", "dmTo")}',
+			key: "skeptic",
 		});
+		expect(stateById.get("@participants#architect.send_dm")?.taskPreview).toBe("INBOX → @participants#skeptic");
 		expect(stateById.get("@participants#skeptic.send_dm")?.actorMessageLink?.to).toBe("@participants#architect");
 		expect(stateById.get("@participants#designer.tick_self")?.actorMessageLink).toMatchObject({
 			to: "@participants#designer",
@@ -402,17 +410,40 @@ describe("actorMap and parametrized agent()", () => {
 			}
 		}
 
-		// Every agent visit records the agent, model, and thinking resolved for it.
+		// Every agent visit records the agent, model, and thinking resolved for it,
+		// and runtime state overlay preserves them even after overviewOnly strips visitHistory.
 		expect(stateById.get("@participants#architect.work")?.visitHistory?.[0]?.invocation).toMatchObject({
 			kind: "agent",
 			agent: "delegate-arch",
 			model: "claude-opus-5-5",
 			thinking: "high",
 		});
+		expect(stateById.get("@participants#architect.work")).toMatchObject({
+			agent: "delegate-arch",
+			model: "claude-opus-5-5",
+			resolvedModel: "claude-opus-5-5",
+			thinking: "high",
+		});
 		expect(stateById.get("@participants#designer.work")?.visitHistory?.[0]?.invocation).toMatchObject({
 			kind: "agent",
 			agent: "delegate-design",
 			model: "gemini-4-neon",
+		});
+		expect(stateById.get("@participants#designer.work")).toMatchObject({
+			agent: "delegate-design",
+			model: "gemini-4-neon",
+			resolvedModel: "gemini-4-neon",
+		});
+		expect(stateById.get("@participants#designer.work")?.thinking).toBeUndefined();
+
+		const bounded = overviewOnly(run, finished.projection);
+		const boundedArchWork = bounded.states.find((state) => state.id === "@participants#architect.work");
+		expect(boundedArchWork?.visitHistory).toBeUndefined();
+		expect(boundedArchWork).toMatchObject({
+			agent: "delegate-arch",
+			model: "claude-opus-5-5",
+			resolvedModel: "claude-opus-5-5",
+			thinking: "high",
 		});
 	});
 
@@ -1027,5 +1058,69 @@ describe("actorMap and parametrized agent()", () => {
 			expect(finished.projection.activeLeaves).toEqual(["done"]);
 			expect(createdOccurrences(runtime.records)).toEqual([]);
 		});
+	});
+
+	it("resolves dynamic actorMap send key and taskPreview pre-send from known args", async () => {
+		const P = protocol({ PING: message({ input: z.object({}) }) });
+		const Worker = actor({
+			input: z.object({ role: z.string() }),
+			protocol: P,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { PING: "ack" } }),
+				ack: reply({ target: "idle" }),
+			},
+		});
+		const team = actorMap(Worker)(arg("team"));
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "pre-send-dynamic-key",
+				initial: "wait",
+				actors: { team },
+				states: {
+					wait: { kind: "state", action: agent("gate"), transitions: { GO: "dispatch" } },
+					dispatch: send({ to: team, key: arg("target"), event: "PING", input: {}, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+		let capturedRecords: DurableLogRecord[] | undefined;
+		const runtime = new ActorMapRuntime(
+			ast,
+			{ team: { alpha: { role: "a" }, beta: { role: "b" } }, target: "beta" },
+			() => {
+				// Snapshot durable records while `wait` is running and `dispatch` has not enqueued yet.
+				capturedRecords = [...runtime.records];
+				return { type: "GO" };
+			},
+		);
+		await loop(runtime);
+		assert(capturedRecords !== undefined);
+		const run = hyperchartRunFromRuntime(inspectChartAst(ast), ast, capturedRecords);
+		const dispatch = run.states.find((state) => state.id === "dispatch");
+		expect(dispatch?.status).toBe("pending");
+		expect(dispatch?.actorMessageLink).toMatchObject({ to: "@team#beta", key: "beta" });
+		expect(dispatch?.taskPreview).toBe("PING → @team#beta");
+	});
+
+	it("fails loudly when single-ref agent model or thinking resolves to a non-primitive object", async () => {
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "non-primitive-model",
+				initial: "work",
+				states: {
+					work: {
+						kind: "state",
+						action: agent("worker", { model: arg("badModel") }),
+						transitions: { DONE: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		const runtime = new ActorMapRuntime(ast, { badModel: { nested: true } }, () => ({ type: "DONE" }));
+		await expect(loop(runtime)).rejects.toThrow(/non-primitive/);
 	});
 });

@@ -10,6 +10,8 @@ import { hyperchartRunFromInspectResult } from "../packages/hyperchart/src/host/
 import { storyScenario } from "../packages/hyperchart/src/react/fixtures/story-scenario.js";
 import { RunOverview } from "../packages/hyperchart/src/react/components/inspector/details/RunOverview.js";
 import { StateDetails } from "../packages/hyperchart/src/react/components/inspector/details/StateDetails.js";
+import { TransitionBindingJson } from "../packages/hyperchart/src/react/components/inspector/details/TransitionBindingJson.js";
+import { MapOverRefBlock } from "../packages/hyperchart/src/react/components/inspector/prompt/MapOverRefBlock.js";
 import { TemplateTextBlock } from "../packages/hyperchart/src/react/components/inspector/prompt/TemplateTextBlock.js";
 import { runningRun } from "../packages/hyperchart/src/react/fixtures/hyperchart-fixtures.js";
 import { emitStoryRun, pendingGateRun } from "../packages/hyperchart/src/react/fixtures/gate-emit-fixtures.js";
@@ -448,5 +450,73 @@ describe("StateDetails", () => {
 		expect(markup).toContain("Inputs &amp; re-entry");
 		expect(markup).toContain("on re-enter: resume");
 		expect(markup).toContain("New inbox event: re-read forum.md");
+	});
+
+	it("renders currentVersion and artifactVersion refs as binding chips instead of raw AST JSON", () => {
+		const state: HyperchartStateInfo = {
+			id: "publish",
+			type: "gate",
+			status: "pending",
+		};
+		const markup = renderToStaticMarkup(
+			createElement(TransitionBindingJson, {
+				state,
+				input: {
+					doc: { kind: "currentVersion", preview: 'currentVersion("doc.md")', path: "doc.md" },
+					pin: { kind: "artifactVersion", preview: 'artifactVersion(currentVersion("doc.md"))' },
+				},
+			}),
+		);
+		expect(markup).toContain("currentVersion(&quot;doc.md&quot;)");
+		expect(markup).toContain("artifactVersion(currentVersion(&quot;doc.md&quot;))");
+		expect(markup).not.toContain("&quot;kind&quot;");
+		expect(markup).not.toContain("&quot;preview&quot;");
+	});
+
+	it("shows the real schema type in MapOverRefBlock tooltip for arg(...) both with and without launchArgs", () => {
+		const schema = {
+			kind: "jsonSchema" as const,
+			schema: {
+				type: "object",
+				additionalProperties: {
+					type: "object",
+					properties: { agent: { type: "string" } },
+					required: ["agent"],
+				},
+			},
+		};
+		const mapState: HyperchartStateInfo = {
+			id: "fanout",
+			type: "map",
+			status: "pending",
+			mapConfig: { over: 'arg("participants")', overSchema: schema },
+		};
+		const { unmount } = render(
+			createElement(MapOverRefBlock, {
+				text: 'arg("participants")',
+				schema,
+				state: mapState,
+				allStates: [mapState],
+			}),
+		);
+		const chip = screen.getByText('arg("participants")');
+		fireEvent.pointerEnter(chip);
+		const tooltip = screen.getByRole("tooltip");
+		expect(tooltip.textContent).toContain("Record<string");
+		expect(tooltip.textContent).not.toBe('arg("participants")');
+		expect(tooltip.textContent).not.toBe("arg");
+		unmount();
+
+		render(
+			createElement(MapOverRefBlock, {
+				text: 'arg("participants")',
+				schema,
+				state: mapState,
+				allStates: [mapState],
+				launchArgs: { participants: { schema } },
+			}),
+		);
+		fireEvent.pointerEnter(screen.getByText('arg("participants")'));
+		expect(screen.getByRole("tooltip").textContent).toContain("Record<string");
 	});
 });

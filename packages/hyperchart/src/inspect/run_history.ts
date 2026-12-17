@@ -222,9 +222,12 @@ export async function createRunInspectorDataSource(
 					)
 					.sort((a, b) => b.invokeSeqId - a.invokeSeqId)[0];
 				const messages = await options.readTranscript?.({ sessionId: record.sessionId });
+				const visitAgent = visit.invocation.kind === "agent" ? visit.invocation.agent : undefined;
+				const sessionAgent = (broken === undefined ? concreteSessionAgent(match?.actionName) : undefined) ?? visitAgent;
 				return {
 					...(match === undefined || broken !== undefined ? {} : sessionFromProgress(match)),
 					actionKey: actionUidKey(record.actionUid),
+					...(sessionAgent === undefined ? {} : { agent: sessionAgent }),
 					status: visit.status === "done" ? "completed" : visit.status,
 					startedAt: visit.startedAt,
 					...(end === undefined ? {} : { lastActivityAt: end }),
@@ -602,9 +605,15 @@ function mapChunk<A, B>(chunk: HistoryChunk<A>, map: (item: A, index: number) =>
 	};
 }
 
+function concreteSessionAgent(name: string | undefined): string | undefined {
+	return name !== undefined && name.length > 0 && name !== "<dynamic>" ? name : undefined;
+}
+
 function sessionFromProgress(session: HyperchartSessionProgress): HyperchartAgentSessionInfo {
+	const agent = concreteSessionAgent(session.actionName);
 	return {
 		actionKey: session.actionKey,
+		...(agent === undefined ? {} : { agent }),
 		status: session.status,
 		startedAt: session.startedAt,
 		lastActivityAt: session.lastActivityAt,

@@ -170,20 +170,20 @@ export function send<
 	const D extends AnyActorTarget,
 	const M extends MessageTypes<ProtocolOf<D>>,
 	const Target extends string,
+	const Key extends AgentTextValueCst = never,
 >(options: {
 	to: D;
-	key?: AgentTextValueCst;
+	key?: Key;
 	event: M;
 	target: Target;
 	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
 }): {
 	kind: "send";
 	to: D;
-	key?: AgentTextValueCst;
 	event: M;
 	target: Target;
 	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
-};
+} & ([Key] extends [never] ? unknown : { key: Key });
 export function send<const M extends string, const Target extends string, const Input>(options: {
 	to: ActorSelfTarget;
 	event: M;
@@ -198,20 +198,20 @@ export function sendBatch<
 	const D extends AnyActorTarget,
 	const M extends MessageTypes<ProtocolOf<D>>,
 	const Target extends string,
+	const Key extends AgentTextValueCst = never,
 >(options: {
 	to: D;
-	key?: AgentTextValueCst;
+	key?: Key;
 	event: M;
 	target: Target;
 	inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>>;
 }): {
 	kind: "sendBatch";
 	to: D;
-	key?: AgentTextValueCst;
 	event: M;
 	target: Target;
 	inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>>;
-};
+} & ([Key] extends [never] ? unknown : { key: Key });
 export function sendBatch<const M extends string, const Target extends string, const Inputs>(options: {
 	to: ActorSelfTarget;
 	event: M;
@@ -236,10 +236,11 @@ export function call<
 	const D extends AnyActorTarget,
 	const M extends MessageTypes<ProtocolOf<D>>,
 	const Routing extends CallRouting<ProtocolOf<D>, M>,
+	const Key extends AgentTextValueCst = never,
 >(
 	options: {
 		to: D;
-		key?: AgentTextValueCst;
+		key?: Key;
 		event: M;
 		input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
 	} & Routing &
@@ -247,36 +248,42 @@ export function call<
 ): {
 	kind: "call";
 	to: D;
-	key?: AgentTextValueCst;
 	event: M;
 	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
-} & Routing & {
+} & ([Key] extends [never] ? unknown : { key: Key }) &
+	Routing & {
 		readonly __result?: ReplyUnion<ProtocolOf<D>, M>;
 	} {
 	return { kind: "call", ...options } as {
 		kind: "call";
 		to: D;
-		key?: AgentTextValueCst;
 		event: M;
 		input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
-	} & Routing & { readonly __result?: ReplyUnion<ProtocolOf<D>, M> };
+	} & ([Key] extends [never] ? unknown : { key: Key }) &
+		Routing & { readonly __result?: ReplyUnion<ProtocolOf<D>, M> };
 }
 
 export function callBatch<
 	const D extends AnyActorTarget,
 	const M extends SingleReplyMessageTypes<ProtocolOf<D>>,
 	const Target extends string,
+	const Key extends AgentTextValueCst = never,
 >(options: {
 	to: D;
-	key?: AgentTextValueCst;
+	key?: Key;
 	event: M;
 	inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>>;
 	target: Target;
-}): CallBatchStateCst & { target: Target; readonly __result?: ReplyOutput<ProtocolOf<D>, M>[] } {
-	return { kind: "callBatch", ...options } as unknown as CallBatchStateCst & {
+}): Omit<CallBatchStateCst, "key"> &
+	([Key] extends [never] ? unknown : { key: Key }) & {
 		target: Target;
 		readonly __result?: ReplyOutput<ProtocolOf<D>, M>[];
-	};
+	} {
+	return { kind: "callBatch", ...options } as unknown as Omit<CallBatchStateCst, "key"> &
+		([Key] extends [never] ? unknown : { key: Key }) & {
+			target: Target;
+			readonly __result?: ReplyOutput<ProtocolOf<D>, M>[];
+		};
 }
 
 export function reply<const O extends Omit<ReplyStateCst, "kind">>(options: O): { kind: "reply" } & O {
