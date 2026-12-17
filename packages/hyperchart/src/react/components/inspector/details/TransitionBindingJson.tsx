@@ -27,6 +27,8 @@ const REF_KINDS = new Set<HyperchartInspectRef["kind"]>([
 	"artifactOf",
 	"joinArtifactOf",
 	"joinResultOf",
+	"currentVersion",
+	"artifactVersion",
 ]);
 
 function isInspectRef(value: HyperchartInspectValue): value is HyperchartInspectRef {

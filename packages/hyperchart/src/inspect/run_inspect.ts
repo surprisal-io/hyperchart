@@ -5,10 +5,15 @@ import { basename, join } from "node:path";
 import { actionUidKey } from "../core/action_uid.js";
 import { templatePath } from "../core/paths.js";
 import { inspectChartAst, parseChartModuleSync, type HyperchartInspectAgentDefaults } from "../core/inspect.js";
+import { agentTextPreview } from "../core/inspect_ast.js";
 import type { ActionUID, ChartAst } from "../core/types.js";
 import type { BranchProjection } from "../core/projection.js";
 import type { BranchId, DurableLogRecord } from "../core/durable_events.js";
-import { hyperchartRunFromReplayIncompatibility, hyperchartRunFromRuntime } from "../host/adapters.js";
+import {
+	hyperchartRunFromReplayIncompatibility,
+	hyperchartRunFromRuntime,
+	runtimeVisitHistoriesForInspector,
+} from "../host/adapters.js";
 import type { HyperchartRunInfo, HyperchartRunOverview, HyperchartSessionMessageInfo } from "../host/index.js";
 import { resolveAgentDefaults } from "../runtime/generic/agent_definitions.js";
 import type { BranchHead } from "../core/durable_events.js";
@@ -160,6 +165,8 @@ export async function hyperchartRunFromRunId(
 	const sessionProgress =
 		broken === undefined && options.includeTranscripts === true
 			? await sessionProgressWithVisitTranscripts(
+					ast,
+					runtimeRecords,
 					historicalTranscriptRecords,
 					branchSessionProgress,
 					options.snapshot === undefined
@@ -182,6 +189,7 @@ export async function hyperchartRunFromRunId(
 					sessionProgress,
 					cwd: meta.workDir,
 					branchWorkspace: join(absoluteRunDir, "workspaces", branchId),
+					...(agentDefaults === undefined ? {} : { agentDefaults }),
 					...(Number.isNaN(createdAt) ? {} : { createdAt }),
 					...(options.now === undefined ? {} : { now: options.now }),
 					...(projection === undefined ? {} : { projection }),
@@ -383,11 +391,13 @@ function withoutMessages(session: NonNullable<HyperchartRunInfo["states"][number
 }
 
 async function sessionProgressWithVisitTranscripts(
+	ast: ChartAst,
+	replayRecords: readonly DurableLogRecord[],
 	records: readonly DurableLogRecord[],
 	progress: HyperchartSessionProgressFile,
 	readTranscript: SessionTranscriptReader,
 ) {
-	const invocations = agentInvocationsByAction(records);
+	const invocations = agentInvocationsByAction(ast, replayRecords, records);
 	const resolvedSessions = await Promise.all(
 		Object.entries(progress.sessions).map(async ([key, session]) => {
 			const invocation = invocations
@@ -396,10 +406,13 @@ async function sessionProgressWithVisitTranscripts(
 			const sessionId = session.sessionId ?? invocation?.sessionId;
 			const messages = sessionId === undefined ? undefined : await readTranscript({ sessionId });
 			const visit = session.visit ?? invocations.get(session.actionKey)?.at(-1)?.visit;
+			const actionName =
+				session.actionName === "<dynamic>" && invocation !== undefined ? invocation.actionName : session.actionName;
 			return [
 				key,
 				{
 					...session,
+					actionName,
 					...(visit === undefined ? {} : { visit }),
 					...(messages === undefined ? {} : { messages }),
 				},
@@ -468,7 +481,19 @@ type AgentInvocationVisit = {
 	startedAt: number;
 };
 
-function agentInvocationsByAction(records: readonly DurableLogRecord[]): Map<string, AgentInvocationVisit[]> {
+function agentInvocationsByAction(
+	ast: ChartAst,
+	replayRecords: readonly DurableLogRecord[],
+	records: readonly DurableLogRecord[],
+): Map<string, AgentInvocationVisit[]> {
+	const resolvedAgentByInvokeSeqId = new Map<number, string>();
+	for (const visits of runtimeVisitHistoriesForInspector(ast, replayRecords).values()) {
+		for (const visit of visits) {
+			if (visit.invocation.kind === "agent" && visit.invocation.agent !== undefined) {
+				resolvedAgentByInvokeSeqId.set(visit.invokeSeqId, visit.invocation.agent);
+			}
+		}
+	}
 	const byAction = new Map<string, AgentInvocationVisit[]>();
 	for (const record of records) {
 		if (record.type !== "state_action" || record.kind !== "invoke" || record.definition.kind !== "agent") {
@@ -476,11 +501,14 @@ function agentInvocationsByAction(records: readonly DurableLogRecord[]): Map<str
 		}
 		const actionKey = actionUidKey(record.actionUid);
 		const visits = byAction.get(actionKey) ?? [];
+		const resolvedName =
+			resolvedAgentByInvokeSeqId.get(record.seqId) ??
+			(typeof record.definition.name === "string" ? record.definition.name : agentTextPreview(record.definition.name));
 		visits.push({
 			branchId: record.branchId,
 			actionUid: record.actionUid,
 			actionKey,
-			actionName: typeof record.definition.name === "string" ? record.definition.name : "<dynamic>",
+			actionName: resolvedName,
 			visit: visits.length + 1,
 			invokeSeqId: record.seqId,
 			sessionId: record.sessionId,

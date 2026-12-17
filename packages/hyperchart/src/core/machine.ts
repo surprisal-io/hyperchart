@@ -1075,6 +1075,9 @@ function resolveAgentText(
 		if (raw === undefined || raw === null) {
 			return undefined;
 		}
+		if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "boolean") {
+			throw new Error(`Agent ${field} in state ${statePath} resolved to a non-primitive value`);
+		}
 		const rendered = String(raw);
 		return rendered.length === 0 ? undefined : rendered;
 	}

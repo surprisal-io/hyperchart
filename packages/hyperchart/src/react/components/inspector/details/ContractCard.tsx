@@ -90,6 +90,7 @@ export function ContractCard({
 											text={artifact.path}
 											state={state}
 											allStates={allStates}
+											{...(launchArgs === undefined ? {} : { launchArgs })}
 											{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
 											{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
 											{...(onHighlightRef === undefined ? {} : { onHighlightRef })}

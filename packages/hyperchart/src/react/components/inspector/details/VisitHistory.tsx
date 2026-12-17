@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronRightIcon, CommandLineIcon } from "@heroicons/react/24/outline";
-import type { HyperchartStateInfo, HyperchartVisitInfo } from "../../../types.js";
+import type { HyperchartLaunchArgumentInfo, HyperchartStateInfo, HyperchartVisitInfo } from "../../../types.js";
 import { formatHyperchartDateTime, hyperchartStatusClasses } from "../../../hyperchart-display.js";
 import { StatusPill } from "../../ui/StatusPill.js";
 import { ExpandablePre } from "../ui/ExpandablePre.js";
@@ -14,6 +14,7 @@ export function VisitHistory({
 	visits,
 	state,
 	allStates,
+	launchArgs,
 	agentName,
 	onSteerSession,
 	onHighlightArtifact,
@@ -25,6 +26,7 @@ export function VisitHistory({
 	visits: HyperchartVisitInfo[];
 	state: HyperchartStateInfo;
 	allStates: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
 	agentName?: string;
 	onSteerSession?: (actionKey: string, message: string) => void | Promise<void>;
 	onHighlightArtifact?: (stateId: string, artifactName: string) => void;
@@ -298,6 +300,7 @@ export function VisitHistory({
 										invocation={visit.invocation}
 										state={state}
 										allStates={allStates}
+										{...(launchArgs === undefined ? {} : { launchArgs })}
 										{...(onHighlightArtifact === undefined ? {} : { onHighlightArtifact })}
 									/>
 									{canReadSession && (
@@ -350,7 +353,12 @@ export function VisitHistory({
 			{openVisit !== undefined && openSession !== undefined && (
 				<AgentSessionDialog
 					key={`visit-session-dialog:${visitSessionIdentity(openVisit)}`}
-					agentName={agentName ?? openSession.actionKey}
+					agentName={
+						openSession.agent ??
+						(openVisit.invocation.kind === "agent" ? openVisit.invocation.agent : undefined) ??
+						agentName ??
+						openSession.actionKey
+					}
 					session={openSession}
 					onClose={() => setOpenSessionIdentity(undefined)}
 					{...(onSteerSession === undefined

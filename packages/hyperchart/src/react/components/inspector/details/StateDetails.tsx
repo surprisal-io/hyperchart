@@ -254,6 +254,7 @@ export function StateDetails({
 								text={state.finalConfig.notify.prompt}
 								state={state}
 								allStates={allStates}
+								{...(launchArgs === undefined ? {} : { launchArgs })}
 								cssCollapse
 								wrapLongLines
 								{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
@@ -373,6 +374,7 @@ export function StateDetails({
 								key={agentState.id}
 								state={agentState}
 								allStates={allStates}
+								{...(launchArgs === undefined ? {} : { launchArgs })}
 								{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
 								{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
 								{...(onHighlightRef === undefined ? {} : { onHighlightRef })}
@@ -386,6 +388,7 @@ export function StateDetails({
 			<PromptSection
 				state={state}
 				allStates={allStates}
+				{...(launchArgs === undefined ? {} : { launchArgs })}
 				{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
 				{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
 				{...(onHighlightRef === undefined ? {} : { onHighlightRef })}
@@ -471,6 +474,7 @@ export function StateDetails({
 								schema={mapOverSchema}
 								state={state}
 								allStates={allStates}
+								{...(launchArgs === undefined ? {} : { launchArgs })}
 								{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
 								{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
 								{...(onHighlightRef === undefined ? {} : { onHighlightRef })}
@@ -529,6 +533,7 @@ export function StateDetails({
 									text={reentry.messagePreview}
 									state={state}
 									allStates={allStates}
+									{...(launchArgs === undefined ? {} : { launchArgs })}
 									collapsedLines={6}
 									{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
 									{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
@@ -560,6 +565,7 @@ export function StateDetails({
 						recordOnly={definitionOnly}
 						state={state}
 						allStates={allStates}
+						{...(launchArgs === undefined ? {} : { launchArgs })}
 						{...(history === undefined ? {} : { history })}
 						{...(selectedInvokeSeqId === undefined ? {} : { selectedInvokeSeqId })}
 						{...(onSteerSession === undefined ? {} : { onSteerSession })}
@@ -591,6 +597,7 @@ export function StateDetails({
 					recordOnly={definitionOnly}
 					state={state}
 					allStates={allStates}
+					{...(launchArgs === undefined ? {} : { launchArgs })}
 					{...(history === undefined ? {} : { history })}
 					{...(selectedInvokeSeqId === undefined ? {} : { selectedInvokeSeqId })}
 					{...(onSteerSession === undefined ? {} : { onSteerSession })}
@@ -624,6 +631,7 @@ export function StateDetails({
 								text={state.commandPreview}
 								state={state}
 								allStates={allStates}
+								{...(launchArgs === undefined ? {} : { launchArgs })}
 								collapsedLines={7}
 								nowrap
 								language="bash"
@@ -657,6 +665,7 @@ export function StateDetails({
 													text={env.value}
 													state={state}
 													allStates={allStates}
+													{...(launchArgs === undefined ? {} : { launchArgs })}
 													compact
 													nowrap
 													{...(onHighlightInput === undefined ? {} : { onHighlightInput })}

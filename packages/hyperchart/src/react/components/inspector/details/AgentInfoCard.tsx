@@ -1,13 +1,62 @@
-import type { HyperchartStateInfo } from "../../../types.js";
-import { hasInterpolation } from "../helpers/interpolation.js";
+import type { ReactNode } from "react";
+import type { HyperchartLaunchArgumentInfo, HyperchartStateInfo } from "../../../types.js";
+import { hasInterpolation, interpolationAction, isPromptInterpolationToken } from "../helpers/interpolation.js";
 import { schemaLabel, schemaTypeText } from "../helpers/schema.js";
 import { ArtifactRow } from "./ArtifactRow.js";
 import { PathChip } from "./PathChip.js";
+import { InterpolationToken } from "../prompt/InterpolationToken.js";
 import { TemplateTextBlock } from "../prompt/TemplateTextBlock.js";
+
+function InlineInterpolatedText({
+	text,
+	state,
+	allStates,
+	launchArgs,
+	onHighlightInput,
+	onHighlightReply,
+	onHighlightRef,
+}: {
+	text: string;
+	state: HyperchartStateInfo;
+	allStates: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
+	onHighlightInput?: (name: string) => void;
+	onHighlightReply?: (stateId: string, path: string) => void;
+	onHighlightRef?: (value: string) => void;
+}) {
+	const parts: ReactNode[] = [];
+	const pattern = /\{([^{}]+)\}/g;
+	let lastIndex = 0;
+	let match = pattern.exec(text);
+	while (match !== null) {
+		if (match.index > lastIndex) {
+			parts.push(text.slice(lastIndex, match.index));
+		}
+		const token = match[1] ?? "";
+		if (isPromptInterpolationToken(token)) {
+			const action = interpolationAction(token, state, allStates, {
+				...(launchArgs === undefined ? {} : { launchArgs }),
+				...(onHighlightInput === undefined ? {} : { onHighlightInput }),
+				...(onHighlightReply === undefined ? {} : { onHighlightReply }),
+				...(onHighlightRef === undefined ? {} : { onHighlightRef }),
+			});
+			parts.push(<InterpolationToken key={`${token}:${match.index}`} token={token} action={action} inline />);
+		} else {
+			parts.push(match[0]);
+		}
+		lastIndex = match.index + match[0].length;
+		match = pattern.exec(text);
+	}
+	if (lastIndex < text.length) {
+		parts.push(text.slice(lastIndex));
+	}
+	return <>{parts}</>;
+}
 
 export function AgentInfoCard({
 	state,
 	allStates,
+	launchArgs,
 	onHighlightInput,
 	onHighlightReply,
 	onHighlightRef,
@@ -15,6 +64,7 @@ export function AgentInfoCard({
 }: {
 	state: HyperchartStateInfo;
 	allStates: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
 	onHighlightInput?: (name: string) => void;
 	onHighlightReply?: (stateId: string, path: string) => void;
 	onHighlightRef?: (value: string) => void;
@@ -28,37 +78,62 @@ export function AgentInfoCard({
 			: effectiveModel === undefined
 				? `Role ${state.role} is not resolved`
 				: `Role ${state.role} resolves to ${effectiveModel}`;
+	const inlineProps = {
+		state,
+		allStates,
+		...(launchArgs === undefined ? {} : { launchArgs }),
+		...(onHighlightInput === undefined ? {} : { onHighlightInput }),
+		...(onHighlightReply === undefined ? {} : { onHighlightReply }),
+		...(onHighlightRef === undefined ? {} : { onHighlightRef }),
+	};
 	return (
 		<div className="rounded-lg border border-blue-500/20 bg-blue-500/10 p-2">
 			<div className="flex min-w-0 flex-wrap items-center gap-1.5">
-				<span
-					className="max-w-full truncate rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--hc-blue-text)]"
-					title={`@${state.agent}`}
-				>
-					@{state.agent}
-				</span>
+				{state.agent !== undefined && hasInterpolation(state.agent) ? (
+					<span className="max-w-full rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--hc-blue-text)]">
+						@<InlineInterpolatedText text={state.agent} {...inlineProps} />
+					</span>
+				) : (
+					<span
+						className="max-w-full truncate rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--hc-blue-text)]"
+						title={`@${state.agent}`}
+					>
+						@{state.agent}
+					</span>
+				)}
 				{state.role && (
 					<span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-[var(--hc-purple-text)]">
 						role {state.role}
 					</span>
 				)}
 				{effectiveModel !== undefined ? (
-					<span
-						className="max-w-full truncate rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)]"
-						title={modelTitle}
-					>
-						{effectiveModel}
-					</span>
+					hasInterpolation(effectiveModel) ? (
+						<span className="max-w-full rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)]">
+							<InlineInterpolatedText text={effectiveModel} {...inlineProps} />
+						</span>
+					) : (
+						<span
+							className="max-w-full truncate rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)]"
+							title={modelTitle}
+						>
+							{effectiveModel}
+						</span>
+					)
 				) : state.role !== undefined ? (
 					<span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-[var(--hc-amber-text)]">
 						model unresolved
 					</span>
 				) : null}
-				{state.thinking && (
-					<span className="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)]">
-						think {state.thinking}
-					</span>
-				)}
+				{state.thinking &&
+					(hasInterpolation(state.thinking) ? (
+						<span className="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)]">
+							think <InlineInterpolatedText text={state.thinking} {...inlineProps} />
+						</span>
+					) : (
+						<span className="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)]">
+							think {state.thinking}
+						</span>
+					))}
 				{state.artifacts?.length ? (
 					<span className="rounded border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 text-[10px] text-[var(--hc-purple-text)]">
 						{state.artifacts.length} artifacts
@@ -162,6 +237,7 @@ export function AgentInfoCard({
 										text={read}
 										state={state}
 										allStates={allStates}
+										{...(launchArgs === undefined ? {} : { launchArgs })}
 										nowrap
 										compact
 										{...(onHighlightInput === undefined ? {} : { onHighlightInput })}

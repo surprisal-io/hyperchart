@@ -1,14 +1,32 @@
 import { useState } from "react";
-import type { HyperchartMapVisitInfo, HyperchartOnReenterInfo } from "../../../types.js";
+import type {
+	HyperchartLaunchArgumentInfo,
+	HyperchartMapVisitInfo,
+	HyperchartOnReenterInfo,
+	HyperchartStateInfo,
+} from "../../../types.js";
 import { formatHyperchartDateTime } from "../../../hyperchart-display.js";
+import { TemplateTextBlock } from "../prompt/TemplateTextBlock.js";
 import { JsonBlock } from "../ui/JsonBlock.js";
 
 export function MapVisitHistory({
 	visits,
 	onReenter,
+	state,
+	allStates,
+	launchArgs,
+	onHighlightInput,
+	onHighlightReply,
+	onHighlightRef,
 }: {
 	visits: HyperchartMapVisitInfo[];
 	onReenter?: HyperchartOnReenterInfo;
+	state?: HyperchartStateInfo;
+	allStates?: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
+	onHighlightInput?: (name: string) => void;
+	onHighlightReply?: (stateId: string, path: string) => void;
+	onHighlightRef?: (value: string) => void;
 }) {
 	const [expandedVisits, setExpandedVisits] = useState<Record<number, boolean>>({});
 	if (visits.length === 0) {
@@ -27,9 +45,22 @@ export function MapVisitHistory({
 			{onReenter?.messagePreview !== undefined && (
 				<div className="rounded-lg border border-amber-500/20 bg-amber-500/5 px-2.5 py-2">
 					<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--hc-amber-text)]">re-entry message</div>
-					<div className="whitespace-pre-wrap break-words text-[11px] text-[var(--text-secondary)]">
-						{onReenter.messagePreview}
-					</div>
+					{state !== undefined ? (
+						<TemplateTextBlock
+							text={onReenter.messagePreview}
+							state={state}
+							allStates={allStates ?? [state]}
+							{...(launchArgs === undefined ? {} : { launchArgs })}
+							collapsedLines={6}
+							{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
+							{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
+							{...(onHighlightRef === undefined ? {} : { onHighlightRef })}
+						/>
+					) : (
+						<div className="whitespace-pre-wrap break-words text-[11px] text-[var(--text-secondary)]">
+							{onReenter.messagePreview}
+						</div>
+					)}
 				</div>
 			)}
 			{visits.map((visit) => {

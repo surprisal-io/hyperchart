@@ -9,17 +9,19 @@ export function MapOverRefBlock({
 	schema,
 	state,
 	allStates,
+	launchArgs,
 	onHighlightInput,
 	onHighlightReply,
 	onHighlightRef,
 }: InterpolatedTextProps & { schema?: HyperchartStateInfo["replySchema"] }) {
 	const baseAction = interpolationAction(text, state, allStates, {
+		...(launchArgs === undefined ? {} : { launchArgs }),
 		...(onHighlightInput === undefined ? {} : { onHighlightInput }),
 		...(onHighlightReply === undefined ? {} : { onHighlightReply }),
 		...(onHighlightRef === undefined ? {} : { onHighlightRef }),
 	});
 	const action =
-		baseAction.title === "unknown" && schema !== undefined
+		schema !== undefined && (baseAction.title === "unknown" || baseAction.title === "arg" || baseAction.title === text)
 			? { ...baseAction, title: schemaTypeText(schema) }
 			: baseAction;
 	return (

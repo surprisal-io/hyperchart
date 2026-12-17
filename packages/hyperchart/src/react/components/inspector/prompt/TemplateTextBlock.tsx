@@ -9,6 +9,7 @@ export function TemplateTextBlock({
 	text,
 	state,
 	allStates,
+	launchArgs,
 	onHighlightInput,
 	onHighlightReply,
 	onHighlightRef,
@@ -34,6 +35,7 @@ export function TemplateTextBlock({
 				text={text}
 				state={state}
 				allStates={allStates}
+				{...(launchArgs === undefined ? {} : { launchArgs })}
 				{...(collapsedLines === undefined ? {} : { collapsedLines })}
 				nowrap={nowrap}
 				compact={compact}

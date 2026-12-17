@@ -20,6 +20,7 @@ import type {
 	HyperchartUsageInfo,
 } from "../../../types.js";
 import type { HeroIcon } from "../types.js";
+import { hasInterpolation } from "./interpolation.js";
 
 export function localStateId(stateId: string): string {
 	const dot = stateId.lastIndexOf(".");
@@ -309,13 +310,15 @@ export function agentStatesForSelection(
 	return allStates.filter((candidate) => {
 		if (
 			!candidate.agent ||
-			(!candidate.id.startsWith(childPrefix) &&
-				!(state.type === "map" && candidate.id.startsWith(mapInstancePrefix))) ||
-			seenAgents.has(candidate.agent)
+			(!candidate.id.startsWith(childPrefix) && !(state.type === "map" && candidate.id.startsWith(mapInstancePrefix)))
 		) {
 			return false;
 		}
-		seenAgents.add(candidate.agent);
+		const dedupKey = hasInterpolation(candidate.agent) ? `${candidate.id}\0${candidate.agent}` : candidate.agent;
+		if (seenAgents.has(dedupKey)) {
+			return false;
+		}
+		seenAgents.add(dedupKey);
 		return true;
 	});
 }

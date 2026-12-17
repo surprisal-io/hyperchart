@@ -85,7 +85,7 @@ export function AgentSessionDialog({
 						</div>
 						<div className="min-w-0 flex-1">
 							<div id={titleId} className="truncate text-sm font-semibold text-[var(--text-primary)]">
-								@{agentName} session
+								@{session.agent ?? agentName} session
 							</div>
 							<div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-tertiary)]">
 								<span className="inline-flex items-center gap-1">

@@ -395,6 +395,11 @@ type SelectorValid<Value, P extends ProtocolCst, I, S, Id extends keyof S & stri
 										: true
 									: true;
 type TemplateValues<Value> = Value extends { readonly __actorRefs?: infer Refs } ? Refs : never;
+type AgentTextValues<Value> = Value extends { readonly __actorRefs?: infer Refs }
+	? Refs
+	: Value extends InputRef
+		? Value
+		: never;
 type ArtifactPathValues<Artifacts> =
 	Artifacts extends Record<string, infer Artifact>
 		? Artifact extends { path: infer Path }
@@ -403,6 +408,10 @@ type ArtifactPathValues<Artifacts> =
 		: never;
 type ActionValues<Action> = Action extends { kind: "agent" }
 	?
+			| AgentTextValues<Action extends { name: infer Name } ? Name : never>
+			| AgentTextValues<Action extends { model?: infer Model } ? Model : never>
+			| AgentTextValues<Action extends { thinking?: infer Thinking } ? Thinking : never>
+			| TemplateValues<Action extends { reentry?: { resume: infer Resume } } ? Resume : never>
 			| TemplateValues<Action extends { task: infer Task } ? Task : never>
 			| (Action extends { reads: infer Reads } ? Reads : never)
 			| ArtifactPathValues<Action extends { artifacts: infer Artifacts } ? Artifacts : never>
@@ -418,13 +427,13 @@ type ActionValues<Action> = Action extends { kind: "agent" }
 type NodeValues<Node> = Node extends { kind: "reply"; output: infer Output }
 	? Output
 	: Node extends { kind: "send"; input: infer Input }
-		? Input
+		? Input | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
 		: Node extends { kind: "sendBatch"; inputs: infer Inputs }
-			? Inputs
+			? Inputs | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
 			: Node extends { kind: "call"; input: infer Input }
-				? Input
+				? Input | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
 				: Node extends { kind: "callBatch"; inputs: infer Inputs }
-					? Inputs
+					? Inputs | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
 					: Node extends { kind: "state"; action: infer Action; emit?: infer Emits }
 						?
 								| ActionValues<Action>

@@ -3,9 +3,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { HyperchartStateInfo } from "../packages/hyperchart/src/host/models.js";
 import { AgentInfoCard } from "../packages/hyperchart/src/react/components/inspector/details/AgentInfoCard.js";
+import { AgentSessionDialog } from "../packages/hyperchart/src/react/components/inspector/details/AgentSessionDialog.js";
 import { MapResolvedInputList } from "../packages/hyperchart/src/react/components/inspector/details/MapResolvedInputList.js";
 import { MapVisitHistory } from "../packages/hyperchart/src/react/components/inspector/details/MapVisitHistory.js";
 import { VisitHistory } from "../packages/hyperchart/src/react/components/inspector/details/VisitHistory.js";
+import { VisitInvocationDetails } from "../packages/hyperchart/src/react/components/inspector/details/VisitInvocationDetails.js";
 import { RuntimeSection } from "../packages/hyperchart/src/react/components/inspector/details/RuntimeSection.js";
 import { agentStatesForSelection } from "../packages/hyperchart/src/react/components/inspector/helpers/state.js";
 import { createTextPreview } from "../packages/hyperchart/src/react/components/inspector/helpers/textPreview.js";
@@ -360,5 +362,67 @@ describe("Runtime inspector section", () => {
 		expect(createTextPreview("one\ntwo\nthree", 2)).toEqual({ text: "one\ntwo\n…", truncated: true });
 		expect(createTextPreview("123456789", 10, 5)).toEqual({ text: "12345\n…", truncated: true });
 		expect(createTextPreview("one\ntwo", 2)).toEqual({ text: "one\ntwo", truncated: false });
+	});
+
+	it("prefers concrete session.agent over static state.agent in AgentSessionDialog", () => {
+		const markup = renderToStaticMarkup(
+			createElement(AgentSessionDialog, {
+				agentName: '{actorInput("agent")}',
+				session: {
+					actionKey: "chart:work:agent",
+					agent: "delegate",
+					status: "running",
+					model: "claude-opus",
+				},
+				onClose: () => undefined,
+			}),
+		);
+		expect(markup).toContain("@delegate session");
+		expect(markup).not.toContain("actorInput(&quot;agent&quot;)");
+	});
+
+	it("renders resolved runtime agent prompts as plain text and template prompts with interpolation in recordOnly mode", () => {
+		const literalText = 'Literal prompt with {actorInput("agent")} and {key()}';
+		const resolvedMarkup = renderToStaticMarkup(
+			createElement(VisitInvocationDetails, {
+				invocation: { kind: "agent", agent: "delegate", task: literalText },
+				state: runtimeState,
+				allStates: [runtimeState],
+			}),
+		);
+		expect(resolvedMarkup).toContain("resolved prompt");
+		expect(resolvedMarkup).toContain("Literal prompt with {actorInput(&quot;agent&quot;)} and {key()}");
+		expect(resolvedMarkup).not.toContain("cursor-help");
+
+		const recordedMarkup = renderToStaticMarkup(
+			createElement(VisitInvocationDetails, {
+				recordOnly: true,
+				invocation: { kind: "agent", agent: '{actorInput("agent")}', task: literalText },
+				state: runtimeState,
+				allStates: [runtimeState],
+			}),
+		);
+		expect(recordedMarkup).toContain("Recorded prompt template");
+		expect(recordedMarkup).toContain("cursor-help");
+	});
+
+	it("renders MapVisitHistory onReenter.messagePreview through TemplateTextBlock when state is provided", () => {
+		const mapState: HyperchartStateInfo = {
+			id: "fanout",
+			type: "map",
+			status: "running",
+			inputs: [{ name: "reason", schema: { schema: { type: "string" } } }],
+		};
+		const markup = renderToStaticMarkup(
+			createElement(MapVisitHistory, {
+				visits: [{ visit: 1, spawnSeqId: 10, startedAt: 1000, instances: { a: 1 } }],
+				onReenter: { mode: "resume", messagePreview: 'Re-enter because {input("reason")}' },
+				state: mapState,
+				allStates: [mapState],
+			}),
+		);
+		expect(markup).toContain("re-entry message");
+		expect(markup).toContain("input(&quot;reason&quot;)");
+		expect(markup).toContain("cursor-help");
 	});
 });

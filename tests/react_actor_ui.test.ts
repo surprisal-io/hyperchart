@@ -937,5 +937,71 @@ describe("React actor inspector structure", () => {
 			expect(markup).toContain("Visit 1");
 			expect(markup).toContain("map item · actor_1");
 		});
+
+		it("renders interpolated member keys with TemplateTextBlock and exposes actorOccurrence.input and actor inputSource", () => {
+			const dynamicKeyState: HyperchartStateInfo = {
+				id: "dispatch",
+				type: "send",
+				status: "pending",
+				actorMessageDefinition: {
+					kind: "send",
+					to: "@team",
+					targetKind: "actor",
+					key: '{arg("target")}',
+					event: "PING",
+					target: "done",
+				},
+			};
+			const keyMarkup = renderToStaticMarkup(
+				createElement(StateDetails, {
+					state: dynamicKeyState,
+					allStates: [dynamicKeyState],
+					launchArgs: {
+						target: { schema: { kind: "jsonSchema", schema: { type: "string" } } },
+					},
+				}),
+			);
+			expect(keyMarkup).toContain("member key");
+			expect(keyMarkup).toContain("arg(&quot;target&quot;)");
+			expect(keyMarkup).toContain("cursor-help");
+
+			const boundedActorOccurrence: HyperchartStateInfo = {
+				id: "@worker",
+				type: "actor-occurrence",
+				status: "running",
+				actorDeclaration: {
+					kind: "actor",
+					declarationPath: "@worker",
+					inputSchema: { schema: { type: "object", properties: { agent: { type: "string" } } } },
+					inputValue: { agent: "delegate" },
+					inputSource: '{ agent: arg("agent") }',
+					initialReceive: "idle",
+					protocol: [],
+				},
+				actorOccurrence: {
+					kind: "actor",
+					declarationPath: "@worker",
+					occurrencePath: "@worker",
+					logicalPath: "@worker",
+					generation: 1,
+					input: { agent: "delegate", model: "claude-opus" },
+					status: "busy",
+					currentState: "work",
+					mailbox: { totalCount: 0 },
+					mailboxInstances: [],
+				},
+			};
+			const actorMarkup = renderToStaticMarkup(
+				createElement(StateDetails, {
+					state: boundedActorOccurrence,
+					allStates: [boundedActorOccurrence],
+				}),
+			);
+			expect(actorMarkup).toContain("input expression");
+			expect(actorMarkup).toContain("arg(&quot;agent&quot;)");
+			expect(actorMarkup).toContain("resolved input");
+			expect(actorMarkup).toContain("delegate");
+			expect(actorMarkup).toContain("claude-opus");
+		});
 	});
 });

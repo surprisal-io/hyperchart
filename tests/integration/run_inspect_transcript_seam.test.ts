@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { actionUidDirName, actionUidKey, sanitizeSegment } from "../../packages/hyperchart/src/core/action_uid.js";
+import { parseChartModuleSync } from "../../packages/hyperchart/src/core/inspect.js";
 import { branchSessionSegment } from "../../packages/hyperchart/src/runtime/generic/executor_helpers.js";
 import { JsonlLogStore } from "../../packages/hyperchart/src/runtime/generic/log_store.js";
 import { saveRunMeta } from "../../packages/hyperchart/src/runtime/generic/run_dir.js";
@@ -418,6 +419,71 @@ export default chart({ kind: "chart", id: "configured", initial: "work", states:
 		const escapeLink = join(sessionsDir, "escape.jsonl");
 		symlinkSync(outside, escapeLink);
 		expect(resolveContainedSessionFile(sessionsDir, escapeLink)).toBeUndefined();
+	});
+
+	it("resolves dynamic agent names via replay when backfilling transcript-only sessions", async () => {
+		const root = mkdtempSync(join(tmpdir(), "hyperchart-dynamic-transcript-"));
+		roots.push(root);
+		const chartPath = join(root, "dynamic.chart.ts");
+		writeFileSync(
+			chartPath,
+			`import { agent, arg, chart, final } from "@surprisal/hyperchart";
+export default chart({
+	kind: "chart",
+	id: "dynamic-transcript",
+	initial: "work",
+	states: {
+		work: { kind: "state", action: agent(arg("agentName")), transitions: { DONE: "done" } },
+		done: final(),
+	},
+});
+`,
+		);
+		const runDir = join(root, "run");
+		mkdirSync(join(runDir, "sessions"), { recursive: true });
+		const store = new JsonlLogStore(join(runDir, "log.jsonl"));
+		await store.writeRunMeta({
+			chartPath,
+			workDir: root,
+			chartId: "dynamic-transcript",
+			createdAt: new Date().toISOString(),
+		});
+		await store.initializeRootBranch();
+		const parsed = parseChartModuleSync(chartPath);
+		if (!parsed.ok) {
+			throw new Error(JSON.stringify(parsed.diagnostics));
+		}
+		const workDef = (parsed.ast.states.work as Extract<(typeof parsed.ast.states)[string], { kind: "state" }>).action;
+		await store.appendDrafts([
+			{ type: "args", args: { agentName: "delegate" } },
+			{
+				type: "state_action",
+				kind: "invoke",
+				actionUid: { chart: "dynamic-transcript", state: "work", action: "agent" },
+				definition: workDef,
+				sessionId: "dynamic-session-1",
+			},
+			{
+				type: "state_action",
+				kind: "complete",
+				actionUid: { chart: "dynamic-transcript", state: "work", action: "agent" },
+				event: { type: "DONE" },
+			},
+		]);
+
+		const run = await withRunStorage(fixtureStorage(runDir), () =>
+			hyperchartRunFromRunId(fixtureRunId(runDir), {
+				includeTranscripts: true,
+				readTranscript: async ({ sessionId }) =>
+					sessionId === "dynamic-session-1"
+						? [{ id: "m1", role: "assistant", text: "finished", timestamp: Date.now() }]
+						: undefined,
+			}),
+		);
+		const work = run.states.find((candidate) => candidate.id === "work");
+		expect(work?.agent).toBe("delegate");
+		expect(work?.session?.agent).toBe("delegate");
+		expect(work?.session?.agent).not.toBe("<dynamic>");
 	});
 });
 

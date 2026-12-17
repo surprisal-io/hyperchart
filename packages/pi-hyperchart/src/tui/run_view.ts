@@ -1,11 +1,15 @@
-import type { ChartAst, StateAst } from "@surprisal/hyperchart/internal/core/types";
+import type { ChartAst, StateAst, TemplateAst } from "@surprisal/hyperchart/internal/core/types";
 import type { DurableLogRecord } from "@surprisal/hyperchart/internal/core/durable_events";
+import { renderPendingActionInvocation } from "@surprisal/hyperchart/internal/core/machine";
 import {
+	type BranchProjection,
 	createBranchProjection,
 	isFinalState,
 	type PendingAction,
 	projectBranch,
+	resolveTemplate,
 } from "@surprisal/hyperchart/internal/core/projection";
+import { hyperchartValueSource } from "@surprisal/hyperchart/internal/core/source";
 import type { BranchExecutionOverview } from "@surprisal/hyperchart/inspect";
 import { underScope } from "@surprisal/hyperchart/internal/core/paths";
 
@@ -75,6 +79,16 @@ export function buildRunView(
 	} = {},
 ): RunView {
 	const projection = branch.execution ?? projectBranch(createBranchProjection(ast), ast, log);
+	const resolutionProjection: BranchProjection =
+		branch.execution === undefined
+			? (projection as BranchProjection)
+			: {
+					...createBranchProjection(ast),
+					...(projection.args === undefined ? {} : { args: { ...projection.args } }),
+					spawns: { ...projection.spawns },
+					results: { ...projection.results },
+					pendingActions: [...projection.pendingActions],
+				};
 	const final = "final" in projection ? projection.final : isFinalState(projection, ast);
 	const finalLeaf = projection.activeLeaves[0];
 	return {
@@ -97,6 +111,7 @@ export function buildRunView(
 		graph: buildGraphRows(
 			ast,
 			log,
+			resolutionProjection,
 			projection.activeLeaves,
 			projection.spawns,
 			projection.pendingActions,
@@ -176,6 +191,7 @@ type ActionTimeline = {
 function buildGraphRows(
 	ast: ChartAst,
 	log: readonly DurableLogRecord[],
+	projection: BranchProjection,
 	activeLeaves: readonly string[],
 	spawns: Record<string, Readonly<Record<string, unknown>>>,
 	pendingActions: readonly PendingAction[],
@@ -193,7 +209,21 @@ function buildGraphRows(
 		actualPath = templatePath,
 		instanceOf?: string,
 	) => {
-		rows.push(graphRow(state, actualPath, depth, activeLeaves, pendingByPath, timelines, results, now, instanceOf));
+		rows.push(
+			graphRow(
+				ast,
+				projection,
+				state,
+				actualPath,
+				depth,
+				activeLeaves,
+				pendingByPath,
+				timelines,
+				results,
+				now,
+				instanceOf,
+			),
+		);
 		if (state.kind === "map" && spawns[templatePath] !== undefined) {
 			for (const key of Object.keys(spawns[templatePath] ?? {})) {
 				const instancePath = `${templatePath}#${key}`;
@@ -245,6 +275,8 @@ function childMap(ast: ChartAst): Map<string | undefined, Array<[string, StateAs
 }
 
 function graphRow(
+	ast: ChartAst,
+	projection: BranchProjection,
 	state: StateAst,
 	path: string,
 	depth: number,
@@ -265,7 +297,7 @@ function graphRow(
 		label: state.id,
 		kind: state.kind,
 		status,
-		...(state.kind === "state" ? { action: actionLabel(state) } : {}),
+		...(state.kind === "state" ? { action: actionLabel(ast, projection, state, path, pending) } : {}),
 		...(timeline?.event === undefined ? {} : { event: timeline.event }),
 		...(pending?.phase === "running" ? { sinceMs: Math.max(0, now - pending.timestamp) } : {}),
 		...(timeline?.invokedAt !== undefined && timeline.completedAt !== undefined
@@ -340,11 +372,57 @@ function actionTimelines(log: readonly DurableLogRecord[]): Map<string, ActionTi
 	return timelines;
 }
 
-function actionLabel(state: Extract<StateAst, { kind: "state" }>): string {
+function resolvedAgentActionLabel(
+	ast: ChartAst,
+	projection: BranchProjection,
+	action: Extract<Extract<StateAst, { kind: "state" }>["action"], { kind: "agent" }>,
+	path: string,
+	pending: PendingAction | undefined,
+): string {
+	if (typeof action.name === "string") {
+		return action.name;
+	}
+	if (pending?.phase === "running") {
+		try {
+			const effect = renderPendingActionInvocation(ast, projection, pending);
+			if (effect.kind === "agent" && effect.action.name.length > 0) {
+				return effect.action.name;
+			}
+		} catch {
+			// Fall back to template resolution or preview below.
+		}
+	}
+	try {
+		const rendered = resolveTemplate({ ast, projection }, action.name, path);
+		if (rendered.length > 0) {
+			return rendered;
+		}
+	} catch {
+		// Unresolvable in current projection; fall back to template preview.
+	}
+	return templatePreview(action.name);
+}
+
+function templatePreview(value: TemplateAst): string {
+	return value.strings
+		.reduce((acc, chunk, index) => {
+			const ref = value.refs[index];
+			return ref === undefined ? `${acc}${chunk}` : `${acc}${chunk}{${hyperchartValueSource(ref)}}`;
+		}, "")
+		.trim();
+}
+
+function actionLabel(
+	ast: ChartAst,
+	projection: BranchProjection,
+	state: Extract<StateAst, { kind: "state" }>,
+	path: string,
+	pending: PendingAction | undefined,
+): string {
 	const action = state.action;
 	switch (action.kind) {
 		case "agent":
-			return `agent:${typeof action.name === "string" ? action.name : "<dynamic>"}`;
+			return `agent:${resolvedAgentActionLabel(ast, projection, action, path, pending)}`;
 		case "script":
 			return `script:${[action.command, ...action.args].join(" ")}`;
 		case "tsImport":

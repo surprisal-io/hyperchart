@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { HyperchartStateInfo } from "../packages/hyperchart/src/host/models.js";
 import { AgentInfoCard } from "../packages/hyperchart/src/react/components/inspector/details/AgentInfoCard.js";
 import { VisitInvocationDetails } from "../packages/hyperchart/src/react/components/inspector/details/VisitInvocationDetails.js";
+import { agentStatesForSelection } from "../packages/hyperchart/src/react/components/inspector/helpers/state.js";
 
 describe("Agent inspector details", () => {
 	it("explains declared reads and renders their artifact contract", () => {
@@ -194,5 +195,67 @@ describe("Agent inspector details", () => {
 		expect(markup).toContain("this state cannot run");
 		expect(markup).toContain("unavailable");
 		expect(markup).not.toContain("all tools allowed");
+	});
+
+	it("renders dynamic agent, model, and thinking headers with interpolation tokens", () => {
+		const actorDeclaration: HyperchartStateInfo = {
+			id: "@team",
+			type: "actor-declaration",
+			status: "pending",
+			actorDeclaration: {
+				kind: "actorMap",
+				declarationPath: "@team",
+				inputSchema: {
+					schema: {
+						type: "object",
+						properties: {
+							agent: { type: "string" },
+							model: { type: "string" },
+							thinking: { type: "string" },
+						},
+						required: ["agent"],
+					},
+				},
+				inputValue: {},
+				initialReceive: "idle",
+				protocol: [],
+			},
+		};
+		const dynamicState: HyperchartStateInfo = {
+			id: "@team.work",
+			type: "agent",
+			status: "pending",
+			agent: '{actorInput("agent")}',
+			model: '{actorInput("model")}',
+			thinking: '{actorInput("thinking")}',
+			actorInternal: { declarationPath: "@team", localState: "work" },
+		};
+		const markup = renderToStaticMarkup(
+			createElement(AgentInfoCard, { state: dynamicState, allStates: [actorDeclaration, dynamicState] }),
+		);
+		expect(markup).toContain("actorInput(&quot;agent&quot;)");
+		expect(markup).toContain("actorInput(&quot;model&quot;)");
+		expect(markup).toContain("actorInput(&quot;thinking&quot;)");
+		expect(markup).toContain("cursor-help");
+	});
+
+	it("does not collapse distinct unresolved dynamic agent instances in agentStatesForSelection", () => {
+		const mapState: HyperchartStateInfo = { id: "fanout", type: "map", status: "running" };
+		const first: HyperchartStateInfo = {
+			id: "fanout#a.work",
+			type: "agent",
+			status: "pending",
+			agent: '{item("agent")}',
+		};
+		const second: HyperchartStateInfo = {
+			id: "fanout#b.work",
+			type: "agent",
+			status: "pending",
+			agent: '{item("agent")}',
+		};
+		expect(agentStatesForSelection(mapState, [mapState, first, second]).map((s) => s.id)).toEqual([
+			"fanout#a.work",
+			"fanout#b.work",
+		]);
 	});
 });

@@ -529,7 +529,12 @@ function stateVisitItems(ancestry: readonly DurableLogRecord[], state: StatePath
 			current.set(actionUidKey(record.actionUid), item);
 			continue;
 		}
-		const actionUid = "actionUid" in record ? record.actionUid : undefined;
+		const actionUid =
+			"actionUid" in record
+				? record.actionUid
+				: record.type === "completion" && record.kind === "notified"
+					? record.source.actionUid
+					: undefined;
 		if (actionUid !== undefined && actionUid.state === state) {
 			current.get(actionUidKey(actionUid))?.records.push(record);
 		} else if (record.type === "failure_intent" && record.origin === state) {

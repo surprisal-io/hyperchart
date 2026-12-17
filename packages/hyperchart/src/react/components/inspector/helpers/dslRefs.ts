@@ -1,5 +1,5 @@
 import type { HyperchartStateInfo } from "../../../types.js";
-import { schemaAtPath } from "./schema.js";
+import { asSchemaRecord, schemaAtPath } from "./schema.js";
 
 export function parseDslCallArgs(token: string, name: string): string[] | undefined {
 	const trimmed = token.trim();
@@ -38,4 +38,46 @@ export function stateInputRefSchema(
 		return undefined;
 	}
 	return schemaAtPath(schema, path) ?? schema;
+}
+
+export function mapForRef(
+	state: HyperchartStateInfo,
+	allStates: HyperchartStateInfo[],
+	mapId: string | undefined,
+): HyperchartStateInfo | undefined {
+	if (mapId !== undefined) {
+		return allStates.find(
+			(candidate) => candidate.type === "map" && (candidate.id === mapId || candidate.runtimeStatePath === mapId),
+		);
+	}
+	let candidateId = state.scopeParentId ?? state.id;
+	while (candidateId.length > 0) {
+		const direct = allStates.find((candidate) => candidate.type === "map" && candidate.id === candidateId);
+		if (direct !== undefined) {
+			return direct;
+		}
+		const materialized = /^(.*)#[^.]+(?:\..*)?$/.exec(candidateId)?.[1];
+		if (materialized !== undefined) {
+			const map = allStates.find((candidate) => candidate.type === "map" && candidate.id === materialized);
+			if (map !== undefined) {
+				return map;
+			}
+		}
+		const dot = candidateId.lastIndexOf(".");
+		if (dot < 0) {
+			break;
+		}
+		candidateId = candidateId.slice(0, dot);
+	}
+	return undefined;
+}
+
+export function mapItemSchema(map: HyperchartStateInfo | undefined): HyperchartStateInfo["replySchema"] | undefined {
+	const over = asSchemaRecord(map?.mapConfig?.overSchema?.schema);
+	if (over === undefined) {
+		return undefined;
+	}
+	const item = over.type === "array" ? over.items : over.additionalProperties;
+	const itemSchema = asSchemaRecord(item);
+	return itemSchema === undefined ? undefined : { schema: itemSchema };
 }

@@ -1,14 +1,39 @@
-import type { HyperchartStateInfo, HyperchartVisitInvocationInfo } from "../../../types.js";
+import type {
+	HyperchartLaunchArgumentInfo,
+	HyperchartStateInfo,
+	HyperchartVisitInvocationInfo,
+} from "../../../types.js";
+import { createBufferedTextPreview } from "../helpers/textPreview.js";
+import { CssExpandableBlock } from "../ui/CssExpandableBlock.js";
 import { ExpandablePre } from "../ui/ExpandablePre.js";
 import { schemaTypeText } from "../helpers/schema.js";
 import { TemplateTextBlock } from "../prompt/TemplateTextBlock.js";
 import { JsonBlock } from "../ui/JsonBlock.js";
 import { ArtifactRow } from "./ArtifactRow.js";
 
+function ResolvedPromptBlock({ text }: { text: string }) {
+	const preview = createBufferedTextPreview(text);
+	return (
+		<CssExpandableBlock
+			contentTruncated={preview.truncated}
+			previewText={preview.text}
+			fullText={text}
+			render={(value, full) => (
+				<div
+					className={`min-w-0 max-w-full p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)] [overflow-wrap:anywhere] ${full ? "whitespace-pre-wrap" : "whitespace-normal"}`}
+				>
+					{value}
+				</div>
+			)}
+		/>
+	);
+}
+
 export function VisitInvocationDetails({
 	invocation,
 	state,
 	allStates,
+	launchArgs,
 	onHighlightArtifact,
 	recordOnly = false,
 }: {
@@ -16,6 +41,7 @@ export function VisitInvocationDetails({
 	invocation: HyperchartVisitInvocationInfo;
 	state: HyperchartStateInfo;
 	allStates: HyperchartStateInfo[];
+	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>;
 	onHighlightArtifact?: (stateId: string, artifactName: string) => void;
 }) {
 	if (invocation.kind === "actor") {
@@ -141,7 +167,17 @@ export function VisitInvocationDetails({
 					<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
 						{recordOnly ? "Recorded prompt template" : "resolved prompt"}
 					</div>
-					<TemplateTextBlock text={invocation.task} state={state} allStates={allStates} cssCollapse />
+					{recordOnly ? (
+						<TemplateTextBlock
+							text={invocation.task}
+							state={state}
+							allStates={allStates}
+							{...(launchArgs === undefined ? {} : { launchArgs })}
+							cssCollapse
+						/>
+					) : (
+						<ResolvedPromptBlock text={invocation.task} />
+					)}
 				</div>
 			)}
 			{invocation.resumeMessage !== undefined && (

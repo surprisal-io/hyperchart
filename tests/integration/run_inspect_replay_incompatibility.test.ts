@@ -181,7 +181,7 @@ it("recovers a changed action identity as definition-only while preserving inher
 			status: "unknown",
 			originBranchId: "main",
 			inputs: { topic: "durable evidence" },
-			invocation: { task: "Record {{…}}" },
+			invocation: { kind: "agent", agent: "recorder", task: 'Record {input("topic")}' },
 		});
 		const experiment = await source.readStateVisits({ runId: f.runId, snapshot: f.snapshot, stateId: "experiment" });
 		expect(experiment.items[0]).toMatchObject({
