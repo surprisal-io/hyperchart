@@ -35,13 +35,15 @@ export async function main(argv = process.argv.slice(2), preloadedConfig?: unkno
 		throw new Error(`Invalid hyperchart runner config: ${source} (agentDir is required)`);
 	}
 	await runHyperchartRunner(config, async ({ config: runnerConfig, schemaRegistry, sessionsDir, sessionProgress }) => {
-		const modelRuntime = await createModelRuntime(agentDir);
 		return new PiAgentExecutor({
 			workDir: runnerConfig.workDir,
 			projectDir: runnerConfig.projectDir,
 			agentDir,
 			definitionDirs: resolvePiSubagentDefinitionDirs(runnerConfig.projectDir, agentDir, runnerConfig.chartPath),
-			modelRuntime,
+			// Each concurrent session loads its own ambient extension instances (such as
+			// pi-antigravity-bridge / pi-claude-bridge) and registers stateful providers,
+			// so each session must receive an isolated ModelRuntime.
+			modelRuntime: () => createModelRuntime(agentDir),
 			sessionsDir,
 			sessionProgress,
 			branchId: runnerConfig.branchId,

@@ -135,3 +135,109 @@ it("reports provider registration diagnostics instead of hiding them as a missin
 		await f.executor.dispose();
 	}
 });
+
+it("isolates stateful ambient extension providers across concurrent sessions when using a modelRuntime factory", async () => {
+	const root = await mkdtemp(join(tmpdir(), "hyperchart-provider-concurrent-"));
+	roots.push(root);
+	await mkdir(join(root, "extensions"));
+	await mkdir(join(root, "sessions"));
+	await writeFile(join(root, "worker.md"), "---\ndescription: concurrent provider fixture\n---\nCall finish.\n");
+	const model = {
+		id: "stateful-only",
+		name: "Stateful only",
+		provider: "stateful-provider",
+		api: "openai-completions",
+		baseUrl: "https://fixture.invalid/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 32000,
+		maxTokens: 1000,
+	};
+	await writeFile(
+		join(root, "extensions", "stateful-provider.ts"),
+		`const key = Symbol.for("hyperchart-test:stateful-provider-seq");
+export default async function(pi) {
+	const id = ((globalThis[key] ?? 0) + 1);
+	globalThis[key] = id;
+	pi.registerProvider("stateful-provider", {
+		api: "openai-completions",
+		baseUrl: "https://fixture.invalid/v1",
+		apiKey: "instance-" + id,
+		models: [${JSON.stringify(model)}],
+	});
+}`,
+	);
+	const executor = new PiAgentExecutor({
+		workDir: root,
+		agentDir: root,
+		definitionDirs: [root],
+		sessionsDir: join(root, "sessions"),
+		branchId: "main",
+		modelRuntime: () =>
+			ModelRuntime.create({
+				authPath: join(root, "auth.json"),
+				modelsPath: join(root, "models.json"),
+				modelsStorePath: join(root, "models-store.json"),
+				allowModelNetwork: false,
+			}),
+		extensionPolicy: "ambient",
+	});
+
+	let entered = 0;
+	let releaseBoth!: () => void;
+	const bothEntered = new Promise<void>((resolve) => {
+		releaseBoth = resolve;
+	});
+	const observedProviderKeys = new Map<string, string | undefined>();
+
+	vi.spyOn(AgentSession.prototype, "prompt").mockImplementation(async function (this: AgentSession) {
+		const sessionId = this.sessionManager.getSessionId();
+		entered += 1;
+		if (entered === 2) {
+			releaseBoth();
+		}
+		await bothEntered;
+		observedProviderKeys.set(sessionId, this.modelRuntime.getRegisteredProviderConfig("stateful-provider")?.apiKey);
+		const finish = this.agent.state.tools.find((tool) => tool.name === "finish");
+		if (finish === undefined) {
+			throw new Error("Missing finish tool");
+		}
+		await finish.execute("finish-call", { event: "DONE" });
+	});
+
+	const makeEffect = (state: string, sessionId: string): AgentEffect => {
+		const actionUid = { chart: "providers", state, action: "worker" };
+		return {
+			kind: "agent",
+			id: `providers:${state}:worker:1:1`,
+			actionUid,
+			action: {
+				kind: "agent",
+				uid: actionUid,
+				name: "worker",
+				model: "stateful-provider/stateful-only",
+				tools: ["finish"],
+				onFail: { nudge: 0, restart: 0 },
+			},
+			events: ["DONE", "FAILED"],
+			sessionId,
+		};
+	};
+
+	try {
+		const [outcomeA, outcomeB] = await Promise.all([
+			new Promise<AgentOutcome>((resolve) => executor.start(makeEffect("a", "session-a"), resolve)),
+			new Promise<AgentOutcome>((resolve) => executor.start(makeEffect("b", "session-b"), resolve)),
+		]);
+		expect(outcomeA, JSON.stringify(outcomeA)).toMatchObject({ kind: "completed", event: { type: "DONE" } });
+		expect(outcomeB, JSON.stringify(outcomeB)).toMatchObject({ kind: "completed", event: { type: "DONE" } });
+		const keyA = observedProviderKeys.get("session-a");
+		const keyB = observedProviderKeys.get("session-b");
+		expect(keyA).toMatch(/^instance-\d+$/);
+		expect(keyB).toMatch(/^instance-\d+$/);
+		expect(keyA).not.toBe(keyB);
+	} finally {
+		await executor.dispose();
+	}
+});

@@ -107,7 +107,11 @@ type PiExecutorOptionsBase = {
 	sessionsDir: string;
 	sessionProgress?: SessionProgressSink;
 	branchId: string;
-	modelRuntime: ModelRuntime;
+	/**
+	 * Model runtime for agent sessions. Pass a factory (or omit to let Pi create one per session)
+	 * whenever concurrent sessions load ambient extensions that register stateful providers.
+	 */
+	modelRuntime?: ModelRuntime | (() => Promise<ModelRuntime> | ModelRuntime);
 	defaultModel?: string;
 	modelRoles?: Record<string, string>;
 	toolsets?: Record<string, string[]>;
@@ -522,10 +526,12 @@ export class PiAgentExecutor implements AgentExecutor {
 		];
 		// Services load extensions and register their providers before model lookup,
 		// matching Pi startup. Reloading a loader alone only queues registrations.
+		const sessionModelRuntime =
+			typeof this.options.modelRuntime === "function" ? await this.options.modelRuntime() : this.options.modelRuntime;
 		const services = await createAgentSessionServices({
 			cwd: this.options.workDir,
 			agentDir: this.agentDir,
-			modelRuntime: this.options.modelRuntime,
+			...(sessionModelRuntime === undefined ? {} : { modelRuntime: sessionModelRuntime }),
 			resourceLoaderOptions: {
 				noExtensions: this.options.extensionPolicy === "isolated",
 				// Inline extensions load under either policy.
