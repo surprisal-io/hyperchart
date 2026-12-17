@@ -120,11 +120,20 @@ export function AgentInfoCard({
 					)}
 				</div>
 			</div>
+			{state.onFail !== undefined && (
+				<div className="mt-2 text-[11px] text-[var(--text-secondary)]">
+					<span className="text-[var(--text-muted)]">Agent onFail: </span>
+					{state.onFail.nudge === 0 && state.onFail.restart === 0
+						? "fail immediately"
+						: `nudges/session: ${state.onFail.nudge} · restarts: ${state.onFail.restart}`}
+				</div>
+			)}
 			{state.reads?.length ? (
 				<div className="mt-2">
 					<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">reads</div>
 					<div className="grid min-w-0 gap-1.5">
 						{state.readArtifacts?.map((artifact) => {
+							const { sourceState } = artifact;
 							const typeName =
 								artifact.name
 									.split(/[^A-Za-z0-9_$]+/)
@@ -133,13 +142,13 @@ export function AgentInfoCard({
 									.join("") || "Artifact";
 							return (
 								<ArtifactRow
-									key={`${artifact.sourceState ?? ""}:${artifact.name}`}
+									key={`${sourceState ?? ""}:${artifact.name}`}
 									kind={artifact.readKind === "join" ? "join" : "single"}
-									label={`${artifact.sourceState ?? "artifact"} → ${artifact.name}`}
+									label={`${sourceState ?? "artifact"} → ${artifact.name}`}
 									{...(artifact.path ? { detail: artifact.path } : {})}
 									typeText={`type ${typeName} = ${schemaTypeText(artifact.schema)};`}
-									{...(artifact.sourceState !== undefined && onHighlightArtifact !== undefined
-										? { onClick: () => onHighlightArtifact(artifact.sourceState!, artifact.name) }
+									{...(sourceState !== undefined && onHighlightArtifact !== undefined
+										? { onClick: () => onHighlightArtifact(sourceState, artifact.name) }
 										: {})}
 								/>
 							);

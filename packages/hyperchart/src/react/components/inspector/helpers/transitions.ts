@@ -7,7 +7,7 @@ function parsedRef(binding: string, name: string): string[] | undefined {
 	return parseDslCallArgs(binding, name);
 }
 
-function inputBindingDisplay(binding: string): TransitionBindingDisplay | undefined {
+function inputBindingDisplay(binding: string): HyperchartInspectRef | undefined {
 	const args = parsedRef(binding, "input");
 	if (args?.[0] === undefined || args.length > 2) {
 		return undefined;
@@ -20,7 +20,7 @@ function inputBindingDisplay(binding: string): TransitionBindingDisplay | undefi
 	};
 }
 
-function simpleBindingDisplay(binding: string): TransitionBindingDisplay | undefined {
+function simpleBindingDisplay(binding: string): HyperchartInspectRef | undefined {
 	const argArgs = parsedRef(binding, "arg");
 	if (argArgs?.[0] !== undefined && argArgs.length === 1) {
 		return { kind: "arg", name: argArgs[0], preview: binding };
@@ -49,6 +49,20 @@ function simpleBindingDisplay(binding: string): TransitionBindingDisplay | undef
 			...(keyArgs[0] === undefined ? {} : { state: keyArgs[0] }),
 			preview: binding,
 		};
+	}
+	const itemArgs = parsedRef(binding, "item");
+	if (itemArgs !== undefined && itemArgs.length <= 2) {
+		const path = itemArgs.at(-1);
+		return {
+			kind: "item",
+			...(itemArgs.length === 2 ? { state: itemArgs[0] } : {}),
+			...(path === undefined ? {} : { path }),
+			preview: binding,
+		};
+	}
+	const versionArgs = parsedRef(binding, "currentVersion");
+	if (versionArgs?.[0] !== undefined && versionArgs.length === 1) {
+		return { kind: "currentVersion", path: versionArgs[0], preview: binding };
 	}
 	const actorInputArgs = parsedRef(binding, "actorInput");
 	if (actorInputArgs !== undefined && actorInputArgs.length <= 1) {
@@ -80,7 +94,13 @@ export function transitionBindingDisplay(binding: string | HyperchartInspectRef)
 	if (binding.startsWith("event:")) {
 		return { kind: "event", path: binding.slice("event:".length) };
 	}
-	return inputBindingDisplay(binding) ?? simpleBindingDisplay(binding) ?? { kind: "unknown", preview: binding };
+	const json = binding.startsWith("json(") && binding.endsWith(")");
+	const source = json ? binding.slice(5, -1).trim() : binding;
+	const ref = inputBindingDisplay(source) ?? simpleBindingDisplay(source);
+	if (ref === undefined) {
+		return { kind: "unknown", preview: binding };
+	}
+	return json ? { ...ref, json: true, preview: binding } : ref;
 }
 
 export function transitionBindingLabel(binding: TransitionBindingDisplay): string {
@@ -189,15 +209,20 @@ function mapItemSchema(map: HyperchartStateInfo | undefined): HyperchartStateInf
 }
 
 function artifactRefSchema(
+	state: HyperchartStateInfo,
 	allStates: HyperchartStateInfo[],
 	binding: HyperchartInspectRef,
 ): HyperchartStateInfo["replySchema"] | undefined {
-	const producer = allStates.find((candidate) => candidate.id === binding.state);
+	const producerId =
+		state.actorInternal === undefined
+			? binding.state
+			: `${state.id.slice(0, -state.actorInternal.localState.length)}${binding.state}`;
+	const artifacts = allStates.find((candidate) => candidate.id === producerId)?.artifacts;
 	const path = binding.path;
 	if (path === undefined) {
-		return undefined;
+		return artifacts?.length === 1 ? artifacts[0]?.schema : undefined;
 	}
-	const artifact = producer?.artifacts
+	const artifact = artifacts
 		?.filter((candidate) => path === candidate.name || path.startsWith(`${candidate.name}.`))
 		.sort((left, right) => right.name.length - left.name.length)[0];
 	if (artifact?.schema === undefined) {
@@ -212,6 +237,7 @@ export function transitionBindingTitle(
 	binding: TransitionBindingDisplay,
 	allStates: HyperchartStateInfo[] = [state],
 	launchArgs?: Readonly<Record<string, HyperchartLaunchArgumentInfo>>,
+	transitionEvent?: string,
 ): string {
 	switch (binding.kind) {
 		case "currentVersion":
@@ -219,7 +245,12 @@ export function transitionBindingTitle(
 		case "artifactVersion":
 			return "artifact revision path";
 		case "event": {
-			const sourceSchema = schemaAtPath(state.replySchema, binding.path);
+			const reply = state.type === "call" ? state.actorMessageDefinition?.contracts?.[0]?.reply : undefined;
+			const schema =
+				state.replySchema ??
+				reply?.schema ??
+				(transitionEvent === undefined ? undefined : reply?.schemas?.[transitionEvent]);
+			const sourceSchema = schemaAtPath(schema, binding.path);
 			return sourceSchema ? schemaTypeText(sourceSchema) : "unknown";
 		}
 		case "input": {
@@ -262,11 +293,11 @@ export function transitionBindingTitle(
 			return selected ? schemaTypeText(selected) : "unknown";
 		}
 		case "artifactOf": {
-			const schema = artifactRefSchema(allStates, binding);
+			const schema = artifactRefSchema(state, allStates, binding);
 			return schema ? schemaTypeText(schema) : "artifact";
 		}
 		case "joinArtifactOf": {
-			const schema = artifactRefSchema(allStates, binding);
+			const schema = artifactRefSchema(state, allStates, binding);
 			return schema ? `Array<${schemaTypeText(schema)}>` : "joined artifacts";
 		}
 		case "unknown":

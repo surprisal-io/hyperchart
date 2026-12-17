@@ -5,7 +5,6 @@ import { hyperchartSource, hyperchartValueSource } from "./source.js";
 import type {
 	ArtifactAst,
 	ArtifactOfAst,
-	AgentActionAst,
 	ActorDefinitionAst,
 	ActorEndpointDeclarationAst,
 	ActorWorkflowStateAst,
@@ -456,7 +455,10 @@ function actorDefinitionStates(
 			...(localState === definition.initial ? { initial: true } : {}),
 		};
 		if (state.kind === "state") {
-			const inspected = actionStateFromAst(ast, path, state as Extract<StateAst, { kind: "state" }>, options);
+			const inspected = actionStateFromAst(ast, path, state, options, {
+				definition,
+				actorBase,
+			});
 			return {
 				...inspected,
 				...common,
@@ -573,7 +575,8 @@ function stateFromAst(
 	if (state.kind === "map") {
 		const refs = [inputRefInfo(state.over)];
 		const inputs = inputDefinitions(state.input);
-		const overSchema = inputRefSchema(state.over, ast, path);
+		const overSchema =
+			state.over.kind === "arg" ? ast.args?.[state.over.name]?.schema?.schema : inputRefSchema(state.over, ast, path);
 		return {
 			id: path,
 			kind: "map",
@@ -620,11 +623,14 @@ function branchInfos(ast: ChartAst, _path: string, regions: string[]): Hyperchar
 	});
 }
 
+type ActorArtifactScope = { definition: ActorDefinitionAst; actorBase: string };
+
 function actionStateFromAst(
 	ast: ChartAst,
 	path: string,
 	state: Extract<StateAst, { kind: "state" }>,
 	options: { agentDefaults?: (agentName: string) => HyperchartInspectAgentDefaults | undefined } = {},
+	actorScope?: ActorArtifactScope,
 ): HyperchartInspectState {
 	const action = state.action;
 	const refs = actionRefs(action);
@@ -640,7 +646,7 @@ function actionStateFromAst(
 					)
 					.filter((read): read is string => read !== undefined)
 			: [];
-	const readArtifacts = action.kind === "agent" ? referencedReadArtifacts(action, ast) : [];
+	const readArtifacts = action.kind === "agent" ? referencedArtifacts(action.reads ?? [], ast, actorScope) : [];
 	const validation = action.kind === "agent" ? action.validation : undefined;
 	const artifacts = actionArtifacts(action, validation?.guard);
 	const inputs = inputDefinitions(state.input);
@@ -965,19 +971,17 @@ function actionArtifactsFromMap(
 	return Object.entries(artifacts ?? {}).map(([name, artifact]) => artifactInfo(name, artifact));
 }
 
-function referencedReadArtifacts(action: AgentActionAst, ast: ChartAst): HyperchartInspectArtifact[] {
-	return referencedArtifacts(action.reads ?? [], ast);
-}
-
 function referencedArtifacts(
 	reads: readonly (TemplateAst | ArtifactVersionAst | ArtifactOfAst | JoinArtifactOfAst)[],
 	ast: ChartAst,
+	actorScope?: ActorArtifactScope,
 ): HyperchartInspectArtifact[] {
+	const states = actorScope?.definition.states ?? ast.states;
 	const artifacts = reads.flatMap((read) => {
 		if (read.kind !== "artifactOf" && read.kind !== "joinArtifactOf") {
 			return [];
 		}
-		const producer = ast.states[read.state];
+		const producer = states[read.state];
 		if (producer?.kind !== "state") {
 			return [];
 		}
@@ -994,7 +998,7 @@ function referencedArtifacts(
 			: [
 					{
 						...artifact,
-						sourceState: read.state,
+						sourceState: actorScope === undefined ? read.state : `${actorScope.actorBase}.${read.state}`,
 						...(read.kind === "joinArtifactOf" ? { readKind: "join" as const } : {}),
 					},
 				];

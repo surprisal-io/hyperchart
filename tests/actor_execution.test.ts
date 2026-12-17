@@ -14,10 +14,13 @@ import {
 	agent,
 	arg,
 	call,
+	callBatch,
 	chart,
 	compound,
 	failed,
 	final,
+	gate,
+	user,
 	item,
 	map,
 	message,
@@ -335,7 +338,7 @@ describe("explicit event-sourced actors", () => {
 					},
 					settle: reply({ target: "idle", output: { ok: true } }),
 				},
-			} as any);
+			});
 			const client = Client({});
 			return chart({
 				kind: "chart",
@@ -849,6 +852,162 @@ describe("explicit event-sourced actors", () => {
 		const runtime = new ActorRuntime(normalized.ast);
 		const state = await loop(runtime);
 		expect(state.projection.actors["@placed"]).toMatchObject({ input: { meta: { kind: "unit" } }, status: "stopped" });
+	});
+
+	it("projects transient compound finals reached by direct, named and batch calls", async () => {
+		const Ping = actor({
+			input: z.object({}),
+			protocol: protocol({ PING: message({ input: z.object({}), reply: z.boolean() }) }),
+			initial: "idle",
+			states: { idle: receive({ on: { PING: "ack" } }), ack: reply({ target: "idle", output: true }) },
+		});
+		const ping = Ping({});
+		const editor = Editor({ file: "a.ts" });
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "call-finals",
+				actors: { ping, editor },
+				initial: "single",
+				states: {
+					single: compound({
+						initial: "ask",
+						onDone: "named",
+						states: {
+							ask: call({ to: ping, event: "PING", input: {}, target: "done" }),
+							done: final(),
+						},
+					}),
+					named: compound({
+						initial: "ask",
+						onDone: "batch",
+						states: {
+							ask: call({
+								to: editor,
+								event: "APPLY",
+								input: { patch: "test" },
+								transitions: { APPLIED: "done", REJECTED: "rejected" },
+							}),
+							done: final(),
+							rejected: failed(),
+						},
+					}),
+					batch: compound({
+						initial: "ask",
+						onDone: "end",
+						states: {
+							ask: callBatch({ to: ping, event: "PING", inputs: [{}], target: "done" }),
+							done: final(),
+						},
+					}),
+					end: final(),
+				},
+			}),
+		);
+		const runtime = new ActorRuntime(ast);
+		await loop(runtime);
+		const run = hyperchartRunFromRuntime(inspectChartAst(ast), ast, runtime.records);
+		for (const scope of ["single", "named", "batch"]) {
+			expect(run.states.find((state) => state.id === scope)?.status).toBe("done");
+			expect(run.states.find((state) => state.id === `${scope}.done`)?.status).toBe("done");
+		}
+		expect(run.states.find((state) => state.id === "named.rejected")?.status).toBe("pending");
+	});
+
+	it("marks fired action and compound deadlines taken and reaches their transient finals", async () => {
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "timer-finals",
+				initial: "actionTimer",
+				states: {
+					actionTimer: compound({
+						initial: "slow",
+						onDone: "scopeTimer",
+						states: {
+							slow: { kind: "state", action: agent("slow"), transitions: {}, after: { delayMs: 10, target: "done" } },
+							done: final(),
+						},
+					}),
+					scopeTimer: compound({
+						initial: "slow",
+						onDone: "end",
+						states: {
+							slow: compound({
+								initial: "work",
+								onDone: "other",
+								after: { delayMs: 10, target: "done" },
+								states: {
+									work: { kind: "state", action: agent("slow"), transitions: { DONE: "finished" } },
+									finished: final(),
+								},
+							}),
+							done: final(),
+							other: final(),
+						},
+					}),
+					end: final(),
+				},
+			}),
+		);
+		const runtime = new ActorRuntime(ast);
+		await loop(runtime);
+		const run = hyperchartRunFromRuntime(inspectChartAst(ast), ast, runtime.records);
+		for (const scope of ["actionTimer", "scopeTimer"]) {
+			expect(run.states.find((state) => state.id === `${scope}.slow`)?.transitions).toContainEqual({
+				event: "after:10ms",
+				target: `${scope}.done`,
+				taken: true,
+			});
+			expect(run.states.find((state) => state.id === `${scope}.done`)?.status).toBe("done");
+			expect(run.states.find((state) => state.id === scope)?.status).toBe("done");
+		}
+		expect(run.states.find((state) => state.id === "scopeTimer.other")?.status).toBe("pending");
+	});
+
+	it.each([
+		user({ prompt: "Continue?", options: ["OK"] }),
+		gate({ event: "asked", payload: {} }),
+	])("shows a live actor $kind action as waiting", async (action) => {
+		const Reviewer = actor({
+			input: z.object({}),
+			protocol: AuditProtocol,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { RECORD: "confirm" } }),
+				confirm: { kind: "state", action, transitions: { OK: "settle" } },
+				settle: reply({ target: "idle" }),
+			},
+		});
+		const reviewer = Reviewer({});
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "waiting-actor",
+				actors: { reviewer },
+				initial: "ask",
+				states: {
+					ask: send({ to: reviewer, event: "RECORD", input: { path: "test" }, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+		const runtime = new ActorRuntime(ast);
+		const running = loop(runtime);
+		await waitFor(
+			() =>
+				runtime.records.find(
+					(record) =>
+						record.type === "state_action" &&
+						record.kind === "invoke" &&
+						record.actionUid.state === "@reviewer.confirm",
+				),
+			"missing actor invocation",
+		);
+		runtime.queue.close();
+		await expect(running).rejects.toThrow("Event queue closed before reaching a final state");
+		const run = hyperchartRunFromRuntime(inspectChartAst(ast), ast, runtime.records);
+		expect(run.states.find((state) => state.id === "@reviewer.confirm")?.status).toBe("waiting");
 	});
 
 	it("settles an actor message through an after-only timer path", async () => {

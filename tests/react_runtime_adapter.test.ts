@@ -106,6 +106,9 @@ describe("React runtime adapter", () => {
 			"projects#a.@workers.$worker.work",
 			"projects#a.@workers.$worker.settle",
 		]);
+		const work = actorPoolMapReentryRun.states.find((state) => state.id === "projects#a.@workers.$worker.work");
+		expect(work?.actorInternal?.generations?.map((generation) => generation.visitHistory?.length ?? 0)).toEqual([1, 0]);
+		expect(work?.visitHistory).toBeUndefined();
 		expect(new Set(actorPoolMapReentryRun.states.map((state) => state.id)).size).toBe(
 			actorPoolMapReentryRun.states.length,
 		);
