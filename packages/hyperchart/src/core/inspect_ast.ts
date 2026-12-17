@@ -525,12 +525,21 @@ function actorTransitionEntries(actorBase: string, state: ActorWorkflowStateAst)
 		return Object.entries(state.transitions).map(([event, transition]) => ({
 			event,
 			target: `${actorBase}.${transition.target}`,
+			...(transition.input === undefined ? {} : { input: transitionInputsInfo(transition.input) }),
 		}));
 	}
-	return Object.entries(state.transitions).map(([event, transition]) => ({
+	const entries: HyperchartInspectTransition[] = Object.entries(state.transitions).map(([event, transition]) => ({
 		event,
 		target: `${actorBase}.${transition.target}`,
+		...(transition.input === undefined ? {} : { input: transitionInputsInfo(transition.input) }),
 	}));
+	if (state.kind === "state" && state.after !== undefined) {
+		entries.push({
+			event: `after:${state.after.delayMs}ms`,
+			target: `${actorBase}.${state.after.target}`,
+		});
+	}
+	return entries;
 }
 
 function isInitialState(ast: ChartAst, path: string, state: StateAst): boolean {

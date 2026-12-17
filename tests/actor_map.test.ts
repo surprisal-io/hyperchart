@@ -11,9 +11,11 @@ import {
 	chart,
 	compound,
 	createBranchProjection,
+	event,
 	explainReplay,
 	final,
 	hyperchartSource,
+	input,
 	inspectChartAst,
 	key,
 	map,
@@ -705,5 +707,60 @@ describe("actorMap and parametrized agent()", () => {
 		expect(replayInfo.broken).toBeUndefined();
 		expect(replayInfo.stale).toEqual([]);
 		expect(replayInfo.skipped).toEqual([]);
+	});
+
+	it("preserves transition input bindings in inspectChartAst for actor workflow states", () => {
+		const P = protocol({ PING: message({ input: z.object({}).strict() }) });
+		const ReplySchema = z.object({ next: z.string(), waitSeconds: z.number().int() }).strict();
+		const Worker = actor({
+			input: z.object({}).strict(),
+			protocol: P,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { PING: "work" } }),
+				work: {
+					kind: "state",
+					action: agent("worker", { task: "Decide", reply: ReplySchema }),
+					transitions: {
+						ACT: { target: "route", input: { decision: event(), wait: event("waitSeconds") } },
+						DONE: "ack",
+					},
+				},
+				route: {
+					kind: "state",
+					input: { decision: ReplySchema, wait: z.number().int() },
+					action: agent("worker", { task: t`Route ${input("wait")}` }),
+					transitions: { DONE: "ack" },
+				},
+				ack: reply({ target: "idle" }),
+			},
+		});
+		const team = actorMap(Worker)(arg("team"));
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "actor-transition-inputs",
+				actors: { team },
+				initial: "send_ping",
+				states: {
+					send_ping: send({ to: team, key: "a", event: "PING", input: {}, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+
+		const inspected = inspectChartAst(ast);
+		const workState = inspected.states.find((state) => state.id === "@team.work");
+		expect(workState?.transitions).toEqual([
+			{
+				event: "ACT",
+				target: "@team.route",
+				input: { decision: "event()", wait: "event:waitSeconds" },
+			},
+			{
+				event: "DONE",
+				target: "@team.ack",
+			},
+		]);
 	});
 });
