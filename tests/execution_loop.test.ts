@@ -2925,6 +2925,223 @@ describe("execution loop", () => {
 		expect(replayed.queuedMapInstances).toEqual({});
 	});
 
+	it("replays legacy event outputs missing additive fields using target input defaults", async () => {
+		const oldParsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "legacy-event-fields",
+				initial: "produce",
+				states: {
+					produce: {
+						kind: "state",
+						action: agent("producer"),
+						transitions: {
+							OK: {
+								target: "consume",
+								input: {
+									batch: event("batch"),
+									nullableField: event("nullableField"),
+								},
+							},
+						},
+					},
+					consume: {
+						kind: "state",
+						input: {
+							batch: z.string(),
+							nullableField: z.string().nullable().default("fallback-null"),
+						},
+						action: agent("consumer"),
+						transitions: { OK: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		if (!oldParsed.ok) {
+			throw new Error(oldParsed.diagnostics.map((d) => d.message).join("; "));
+		}
+
+		const events: MachineEvent[] = [];
+		const runtime = new MockRuntime({
+			ast: oldParsed.ast,
+			events,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						const output = effect.actionUid.state === "produce" ? { output: { batch: "b1", nullableField: null } } : {};
+						events.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: "OK", ...output } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						events.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+		const finished = await loop(runtime);
+		expect(finished.projection.activeLeaves).toEqual(["done"]);
+
+		// Updated chart binds newly added event fields into defaulted inputs (top-level, nested, and
+		// on a completion whose legacy event had no output payload at all).
+		const newParsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "legacy-event-fields",
+				initial: "produce",
+				states: {
+					produce: {
+						kind: "state",
+						action: agent("producer"),
+						transitions: {
+							OK: {
+								target: "consume",
+								input: {
+									batch: event("batch"),
+									counts: event("counts"),
+									tag: event("meta.tag"),
+									nullableField: event("nullableField"),
+								},
+							},
+						},
+					},
+					consume: {
+						kind: "state",
+						input: {
+							batch: z.string(),
+							counts: z.array(z.number()).default([]),
+							tag: z.string().default("legacy"),
+							nullableField: z.string().nullable().default("fallback-null"),
+						},
+						action: agent("consumer"),
+						transitions: {
+							OK: {
+								target: "finalize",
+								input: {
+									note: event("note"),
+								},
+							},
+						},
+					},
+					finalize: {
+						kind: "state",
+						input: {
+							note: z.string().default("none"),
+						},
+						action: agent("finalizer"),
+						transitions: { OK: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		if (!newParsed.ok) {
+			throw new Error(newParsed.diagnostics.map((d) => d.message).join("; "));
+		}
+
+		const log = await runtime.loadLogs();
+		const skipped: unknown[] = [];
+		const replayed = projectBranch(createBranchProjection(newParsed.ast), newParsed.ast, log, [], skipped as never);
+		expect(skipped).toEqual([]);
+		expect(replayed.activeLeaves).toEqual(["finalize"]);
+		expect(replayed.inputs.consume).toEqual({
+			batch: "b1",
+			counts: [],
+			tag: "legacy",
+			nullableField: null,
+		});
+		expect(replayed.inputs.finalize).toEqual({
+			note: "none",
+		});
+	});
+
+	it("still fails when a missing event field has no default on the target input", async () => {
+		const oldParsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "missing-required-event-field",
+				initial: "produce",
+				states: {
+					produce: {
+						kind: "state",
+						action: agent("producer"),
+						transitions: { OK: { target: "consume", input: { batch: event("batch") } } },
+					},
+					consume: {
+						kind: "state",
+						input: { batch: z.string() },
+						action: agent("consumer"),
+						transitions: { OK: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		if (!oldParsed.ok) {
+			throw new Error(oldParsed.diagnostics.map((d) => d.message).join("; "));
+		}
+
+		const events: MachineEvent[] = [];
+		const runtime = new MockRuntime({
+			ast: oldParsed.ast,
+			events,
+			onRunEffects(effects) {
+				for (const effect of effects) {
+					if (effect.kind === "agent") {
+						const output = effect.actionUid.state === "produce" ? { output: { batch: "b1" } } : {};
+						events.push({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event: { type: "OK", ...output } },
+						});
+					}
+					if (effect.kind === "durable_records") {
+						events.push(durableRecordsAdded(effect.records, effect.id));
+					}
+				}
+			},
+		});
+		await loop(runtime);
+
+		const strictParsed = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "missing-required-event-field",
+				initial: "produce",
+				states: {
+					produce: {
+						kind: "state",
+						action: agent("producer"),
+						transitions: {
+							OK: {
+								target: "consume",
+								input: { batch: event("batch"), requiredCounts: event("requiredCounts") },
+							},
+						},
+					},
+					consume: {
+						kind: "state",
+						input: { batch: z.string(), requiredCounts: z.array(z.number()) },
+						action: agent("consumer"),
+						transitions: { OK: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		if (!strictParsed.ok) {
+			throw new Error(strictParsed.diagnostics.map((d) => d.message).join("; "));
+		}
+
+		const log = await runtime.loadLogs();
+		expect(() => projectBranch(createBranchProjection(strictParsed.ast), strictParsed.ast, log)).toThrow(
+			"Input 'requiredCounts' for state consume: event output has no 'requiredCounts'",
+		);
+	});
+
 	it("fans instance artifacts back in: files for agent reads, a JSON path array for script env", async () => {
 		const parsed = normalizeChartConfig(
 			chart({
