@@ -156,8 +156,15 @@ export function watchRunnerControl(
 					signal: controller.signal,
 					persistent: true,
 				});
-				await drainControlRequests(store, attemptId, deliver, controller.signal);
-				await wait.changed;
+				// Attach a rejection handler immediately: stopping while drainControlRequests is
+				// awaiting I/O rejects wait.changed before execution reaches `await wait.changed`.
+				void wait.changed.catch(() => undefined);
+				try {
+					await drainControlRequests(store, attemptId, deliver, controller.signal);
+					await wait.changed;
+				} finally {
+					wait.cancel();
+				}
 			}
 		} catch (error) {
 			if (!controller.signal.aborted) {
