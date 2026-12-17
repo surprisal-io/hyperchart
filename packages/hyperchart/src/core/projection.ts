@@ -2352,12 +2352,12 @@ function resolveInputValues(
 		if (entry !== undefined && binding !== undefined) {
 			values[name] =
 				binding.kind === "event"
-					? selectEventValue(entry.event, binding.path, name, statePath)
+					? selectEventValue(entry.event, binding.path, name, statePath, schema)
 					: resolveRef({ ast, projection }, binding, entry.scope, "Transition input");
 			continue;
 		}
 		if (schemaHasDefault(schema)) {
-			values[name] = structuredClone((schema.schema as Record<string, unknown>).default);
+			values[name] = cloneSchemaDefault(schema);
 		}
 	}
 	return values;
@@ -2401,28 +2401,42 @@ function selectEventValue(
 	path: string | undefined,
 	inputName: string,
 	statePath: StatePath,
+	schema: SchemaAst,
 ): unknown {
 	if (!("output" in event)) {
+		if (schemaHasDefault(schema)) {
+			return cloneSchemaDefault(schema);
+		}
 		if (path === undefined) {
 			return undefined;
 		}
 		throw new Error(`Input '${inputName}' for state ${statePath}: event ${event.type} has no output`);
 	}
 	if (path === undefined) {
-		return event.output;
+		return event.output === undefined && schemaHasDefault(schema) ? cloneSchemaDefault(schema) : event.output;
 	}
 	let current = event.output;
 	for (const segment of path.split(".")) {
 		if (typeof current !== "object" || current === null || !(segment in current)) {
+			if (schemaHasDefault(schema)) {
+				return cloneSchemaDefault(schema);
+			}
 			throw new Error(`Input '${inputName}' for state ${statePath}: event output has no '${path}'`);
 		}
 		current = (current as Record<string, unknown>)[segment];
+	}
+	if (current === undefined && schemaHasDefault(schema)) {
+		return cloneSchemaDefault(schema);
 	}
 	return current;
 }
 
 function schemaHasDefault(schema: SchemaAst): boolean {
 	return typeof schema.schema === "object" && schema.schema !== null && "default" in schema.schema;
+}
+
+function cloneSchemaDefault(schema: SchemaAst): unknown {
+	return structuredClone((schema.schema as Record<string, unknown>).default);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
