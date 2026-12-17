@@ -50,6 +50,12 @@ export function ActorDetailsSection({
 					</div>
 					{declaration !== undefined && (
 						<div>
+							<dt className="text-[var(--text-muted)]">kind</dt>
+							<dd className="font-mono">{declaration.kind}</dd>
+						</div>
+					)}
+					{declaration !== undefined && (
+						<div>
 							<dt className="text-[var(--text-muted)]">owner</dt>
 							<dd className="break-all font-mono">{declaration.ownerPath ?? "chart root"}</dd>
 						</div>
@@ -61,9 +67,21 @@ export function ActorDetailsSection({
 						</div>
 					)}
 				</dl>
+				{declaration?.kind === "actorMap" && declaration.inputSource !== undefined && (
+					<div>
+						<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
+							members (key → input)
+						</div>
+						<pre className="whitespace-pre-wrap break-all rounded border border-[var(--border-secondary)] bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[10px] text-[var(--text-primary)]">
+							{declaration.inputSource}
+						</pre>
+					</div>
+				)}
 				{declaration !== undefined && (
 					<div>
-						<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">immutable input</div>
+						<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
+							{declaration.kind === "actorMap" ? "immutable input per member" : "immutable input"}
+						</div>
 						<TypeBlock schema={declaration.inputSchema} name="ActorInput" />
 					</div>
 				)}

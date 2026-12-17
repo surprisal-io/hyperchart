@@ -17,6 +17,7 @@ import {
 	hyperchartSource,
 	input,
 	inspectChartAst,
+	item,
 	key,
 	map,
 	message,
@@ -38,6 +39,7 @@ import {
 	type MachineEvent,
 	type Runtime,
 } from "../packages/hyperchart/src/index.js";
+import { hyperchartRunFromInspectResult, hyperchartRunFromRuntime } from "../packages/hyperchart/src/host/adapters.js";
 import { createAsyncQueue } from "../packages/hyperchart/src/utils/async_queue.js";
 import { loop } from "./helpers/execution.js";
 
@@ -377,6 +379,41 @@ describe("actorMap and parametrized agent()", () => {
 		expect(source).toContain("actorKey()");
 		const inspected = inspectChartAst(ast);
 		expect(inspected.actorDeclarations?.find((d) => d.declarationPath === "@participants")?.kind).toBe("actorMap");
+
+		// The runtime Inspector projection targets the member each message actually reached.
+		const run = hyperchartRunFromRuntime(inspected, ast, runtime.records);
+		const stateById = new Map(run.states.map((state) => [state.id, state]));
+		for (const member of ["architect", "skeptic", "designer"]) {
+			expect(stateById.get(`kickoff#${member}.send_start`)?.actorMessageLink?.to).toBe(`@participants#${member}`);
+			expect(stateById.get(`sync_all#${member}.sync_one`)?.actorMessageLink?.to).toBe(`@participants#${member}`);
+		}
+		expect(stateById.get("@participants#architect.send_dm")?.actorMessageLink).toMatchObject({
+			to: "@participants#skeptic",
+			key: '{result("work", "dmTo")}',
+		});
+		expect(stateById.get("@participants#skeptic.send_dm")?.actorMessageLink?.to).toBe("@participants#architect");
+		expect(stateById.get("@participants#designer.tick_self")?.actorMessageLink).toMatchObject({
+			to: "@participants#designer",
+			self: true,
+		});
+		for (const state of run.states.filter((candidate) => candidate.actorMessageLink !== undefined)) {
+			if (state.status !== "pending") {
+				expect(stateById.has(state.actorMessageLink?.to ?? "")).toBe(true);
+			}
+		}
+
+		// Every agent visit records the agent, model, and thinking resolved for it.
+		expect(stateById.get("@participants#architect.work")?.visitHistory?.[0]?.invocation).toMatchObject({
+			kind: "agent",
+			agent: "delegate-arch",
+			model: "claude-opus-5-5",
+			thinking: "high",
+		});
+		expect(stateById.get("@participants#designer.work")?.visitHistory?.[0]?.invocation).toMatchObject({
+			kind: "agent",
+			agent: "delegate-design",
+			model: "gemini-4-neon",
+		});
 	});
 
 	it("fails fast when a dynamic send targets an unknown actorMap key", async () => {
@@ -762,5 +799,233 @@ describe("actorMap and parametrized agent()", () => {
 				target: "@team.ack",
 			},
 		]);
+	});
+
+	it("keeps the after edge of an actor action state in inspectChartAst", () => {
+		const P = protocol({ PING: message({ input: z.object({}).strict() }) });
+		const Worker = actor({
+			input: z.object({}).strict(),
+			protocol: P,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { PING: "work" } }),
+				work: {
+					kind: "state",
+					action: agent("worker", { task: "Work" }),
+					after: { delayMs: 5000, target: "ack" },
+					transitions: { DONE: "ack" },
+				},
+				ack: reply({ target: "idle" }),
+			},
+		});
+		const team = actorMap(Worker)(arg("team"));
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "actor-after-edge",
+				actors: { team },
+				initial: "send_ping",
+				states: {
+					send_ping: send({ to: team, key: "a", event: "PING", input: {}, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+
+		const workState = inspectChartAst(ast).states.find((state) => state.id === "@team.work");
+		expect(workState?.transitions).toEqual([
+			{ event: "DONE", target: "@team.ack" },
+			{ event: "after:5000ms", target: "@team.ack" },
+		]);
+	});
+
+	it("keeps the actorMap member key of messaging states in inspectChartAst", () => {
+		const P = protocol({
+			PING: message({ input: z.object({ who: z.string() }) }),
+			ASK: message({ input: z.object({}), reply: z.object({ ok: z.boolean() }) }),
+		});
+		const Worker = actor({
+			input: z.object({ role: z.string() }),
+			protocol: P,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { PING: "ack", ASK: "answer" } }),
+				ack: reply({ target: "idle" }),
+				answer: reply({ target: "idle", output: { ok: true } }),
+			},
+		});
+		const team = actorMap(Worker)(arg("team"));
+		const ast = parsed(
+			chart({
+				kind: "chart",
+				id: "actor-map-message-keys",
+				actors: { team },
+				initial: "ping_literal",
+				states: {
+					ping_literal: send({ to: team, key: "b", event: "PING", input: { who: "b" }, target: "ping_dynamic" }),
+					ping_dynamic: send({
+						to: team,
+						key: t`${arg("who")}`,
+						event: "PING",
+						input: { who: arg("who") },
+						target: "ask",
+					}),
+					ask: call({ to: team, key: "b", event: "ASK", input: {}, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+
+		const inspected = inspectChartAst(ast);
+		const byId = new Map(inspected.states.map((state) => [state.id, state]));
+		expect(byId.get("ping_literal")).toMatchObject({
+			task: "PING → @team#b",
+			actorMessageLink: { kind: "send", to: "@team", event: "PING", key: "b" },
+			actorMessageDefinition: { kind: "send", to: "@team", key: "b" },
+		});
+		expect(byId.get("ping_literal")?.refs).toBeUndefined();
+		expect(byId.get("ping_dynamic")).toMatchObject({
+			task: 'PING → @team#{arg("who")}',
+			actorMessageLink: { key: '{arg("who")}' },
+			actorMessageDefinition: { key: '{arg("who")}' },
+			refs: [expect.objectContaining({ kind: "arg", name: "who" })],
+		});
+		expect(byId.get("ask")).toMatchObject({
+			task: "ASK → @team#b",
+			actorMessageLink: { kind: "call", key: "b" },
+			actorMessageDefinition: { kind: "call", key: "b" },
+		});
+
+		const staticRun = hyperchartRunFromInspectResult(inspected);
+		const staticPing = staticRun.states.find((state) => state.id === "ping_literal");
+		expect(staticPing?.actorMessageDefinition?.key).toBe("b");
+		expect(staticPing?.actorMessageLink?.key).toBe("b");
+		const declaration = staticRun.actorDeclarations?.find((candidate) => candidate.declarationPath === "@team");
+		expect(declaration).toMatchObject({ kind: "actorMap", inputSource: 'arg("team")' });
+	});
+	describe("empty actorMap", () => {
+		const P = protocol({ PING: message({ input: z.object({}) }) });
+		const Worker = actor({
+			input: z.object({ role: z.string() }),
+			protocol: P,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { PING: "ack" } }),
+				ack: reply({ target: "idle" }),
+			},
+		});
+
+		function pingEveryMember(team: ReturnType<ReturnType<typeof actorMap>>, over: Parameters<typeof map>[0]["over"]) {
+			return map({
+				over,
+				initial: "ping",
+				onDone: "done",
+				states: {
+					ping: send({ to: team, key: key(), event: "PING", input: {}, target: "sent" }),
+					sent: final(),
+				},
+			});
+		}
+
+		async function runToEnd(ast: ReturnType<typeof parsed>, args: Readonly<Record<string, unknown>>) {
+			const runtime = new ActorMapRuntime(ast, args, () => ({ type: "OK", output: {} }));
+			const finished = await loop(runtime);
+			expect(finished.projection.failure).toBeUndefined();
+			const replayInfo = explainReplay(ast, runtime.records);
+			expect(replayInfo.broken).toBeUndefined();
+			expect(replayInfo.stale).toEqual([]);
+			return { finished, runtime };
+		}
+
+		function createdOccurrences(records: readonly DurableLogRecord[]): string[] {
+			return records
+				.filter((record) => record.type === "actor_created")
+				.map((record) => (record.type === "actor_created" ? record.occurrence : ""))
+				.sort();
+		}
+
+		function stoppedOccurrences(records: readonly DurableLogRecord[]): string[] {
+			return records
+				.filter((record) => record.type === "actor_scope" && record.kind === "stopped")
+				.map((record) => (record.type === "actor_scope" ? record.occurrence : ""))
+				.sort();
+		}
+
+		function rootChart(id: string) {
+			const team = actorMap(Worker)(arg("team"));
+			return parsed(
+				chart({
+					kind: "chart",
+					id,
+					actors: { team },
+					initial: "pings",
+					states: { pings: pingEveryMember(team, arg("team")), done: final() },
+				}),
+			);
+		}
+
+		it("finishes a root run whose actorMap resolves to no members", async () => {
+			const ast = rootChart("empty-root-actor-map");
+			const { finished, runtime } = await runToEnd(ast, { team: {} });
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(createdOccurrences(runtime.records)).toEqual([]);
+		});
+
+		it("still stops every member of a non-empty root actorMap before finishing", async () => {
+			const ast = rootChart("non-empty-root-actor-map");
+			const { finished, runtime } = await runToEnd(ast, { team: { a: { role: "a" }, b: { role: "b" } } });
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(stoppedOccurrences(runtime.records)).toEqual(["@team#a", "@team#b"]);
+		});
+
+		it("joins a map whose instance-owned actorMap resolves to no members", async () => {
+			const team = actorMap(Worker)(item("members"));
+			const ast = parsed(
+				chart({
+					kind: "chart",
+					id: "empty-map-owned-actor-map",
+					initial: "groups",
+					states: {
+						groups: map({
+							over: arg("groups"),
+							actors: { team },
+							initial: "pings",
+							onDone: "done",
+							states: { pings: pingEveryMember(team, item("members")), done: final() },
+						}),
+						done: final(),
+					},
+				}),
+			);
+			const { finished, runtime } = await runToEnd(ast, {
+				groups: { empty: { members: {} }, full: { members: { x: { role: "x" } } } },
+			});
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(createdOccurrences(runtime.records)).toEqual(["groups#full.@team#x"]);
+			expect(stoppedOccurrences(runtime.records)).toEqual(["groups#full.@team#x"]);
+		});
+
+		it("leaves a compound whose actorMap resolves to no members", async () => {
+			const team = actorMap(Worker)(arg("team"));
+			const ast = parsed(
+				chart({
+					kind: "chart",
+					id: "empty-compound-actor-map",
+					initial: "scope",
+					states: {
+						scope: compound({
+							actors: { team },
+							initial: "pings",
+							onDone: "done",
+							states: { pings: pingEveryMember(team, arg("team")), done: final() },
+						}),
+						done: final(),
+					},
+				}),
+			);
+			const { finished, runtime } = await runToEnd(ast, { team: {} });
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(createdOccurrences(runtime.records)).toEqual([]);
+		});
 	});
 });

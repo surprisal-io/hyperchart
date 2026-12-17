@@ -2,16 +2,42 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { z } from "zod";
 import { describe, expect, it } from "vitest";
-import { actor, chart, final, message, protocol, receive, reply, send } from "../packages/hyperchart/src/core/dsl.js";
+import {
+	actor,
+	actorMap,
+	arg,
+	chart,
+	final,
+	message,
+	protocol,
+	receive,
+	reply,
+	send,
+} from "../packages/hyperchart/src/core/dsl.js";
 import type { DurableLogRecord } from "../packages/hyperchart/src/core/durable_events.js";
-import type { HyperchartStateInfo } from "../packages/hyperchart/src/host/models.js";
+import { inspectChartAst } from "../packages/hyperchart/src/core/inspect_ast.js";
+import { normalizeChartConfig } from "../packages/hyperchart/src/core/normalize.js";
+import {
+	actorTargetForInspectorState,
+	hyperchartRunFromInspectResult,
+} from "../packages/hyperchart/src/host/adapters.js";
+import type {
+	HyperchartActorOccurrenceInfo,
+	HyperchartStateInfo,
+	HyperchartVisitInvocationInfo,
+} from "../packages/hyperchart/src/host/models.js";
 import { HyperchartInspectorSidePanel } from "../packages/hyperchart/src/react/components/inspector/HyperchartInspectorSidePanel.js";
 import { ActorMailboxCard } from "../packages/hyperchart/src/react/components/inspector/details/ActorMailboxCard.js";
 import { ActorInternalMessageHistory } from "../packages/hyperchart/src/react/components/inspector/details/RuntimeSection.js";
 import { StateDetails } from "../packages/hyperchart/src/react/components/inspector/details/StateDetails.js";
+import { VisitInvocationDetails } from "../packages/hyperchart/src/react/components/inspector/details/VisitInvocationDetails.js";
 import { buildGraph } from "../packages/hyperchart/src/react/components/inspector/graph/graphModel.js";
 import { visibleStateIdsForScope } from "../packages/hyperchart/src/react/components/inspector/helpers/scope.js";
 import { stateKindMeta } from "../packages/hyperchart/src/react/components/inspector/helpers/state.js";
+import {
+	transitionBindingDisplay,
+	transitionBindingTitle,
+} from "../packages/hyperchart/src/react/components/inspector/helpers/transitions.js";
 import { actorDrainingRun, actorReentryRun } from "../packages/hyperchart/src/react/fixtures/actor-fixtures.js";
 import {
 	actorRuntimeAdapterRun,
@@ -750,5 +776,138 @@ describe("React actor inspector structure", () => {
 		expect(internalMarkup).not.toContain("Actor definition / input");
 		expect(internalMarkup).toContain("@editor");
 		expect(internalMarkup).toContain("actor-editor");
+	});
+
+	describe("actorMap presentation", () => {
+		const P = protocol({ PING: message({ input: z.object({ who: z.string() }) }) });
+		const Worker = actor({
+			input: z.object({ role: z.string() }),
+			protocol: P,
+			initial: "idle",
+			states: {
+				idle: receive({ on: { PING: "ack" } }),
+				ack: reply({ target: "idle" }),
+			},
+		});
+		const team = actorMap(Worker)(arg("team"));
+		const normalized = normalizeChartConfig(
+			chart({
+				kind: "chart",
+				id: "actor-map-presentation",
+				actors: { team },
+				initial: "ping",
+				states: {
+					ping: send({ to: team, key: "b", event: "PING", input: { who: "b" }, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+		if (!normalized.ok) {
+			throw new Error(normalized.diagnostics.map((diagnostic) => diagnostic.message).join("\n"));
+		}
+		const staticRun = hyperchartRunFromInspectResult(inspectChartAst(normalized.ast));
+		function staticState(id: string): HyperchartStateInfo {
+			const state = staticRun.states.find((candidate) => candidate.id === id);
+			if (state === undefined) {
+				throw new Error(`missing static state ${id}`);
+			}
+			return state;
+		}
+
+		function memberOccurrence(key: string, ownerPath?: string): HyperchartActorOccurrenceInfo {
+			const base = ownerPath === undefined ? "@team" : `${ownerPath}.@team`;
+			return {
+				kind: "actorMap",
+				declarationPath: "@team",
+				...(ownerPath === undefined ? {} : { ownerPath }),
+				occurrencePath: `${base}#${key}`,
+				logicalPath: `${base}#${key}`,
+				generation: 1,
+				input: { role: key },
+				status: "idle",
+				currentState: "idle",
+				mailbox: { totalCount: 0 },
+				mailboxInstances: [],
+			};
+		}
+		const members = [memberOccurrence("a"), memberOccurrence("b"), memberOccurrence("c")];
+
+		it("resolves actorMap link targets from sent messages, self-sends, and literal keys", () => {
+			const sent = {
+				messageId: "m1",
+				enqueueSeqId: 7,
+				enqueuedAt: 7,
+				producerVisit: 1,
+				batchIndex: 0,
+				status: "queued" as const,
+				targetOccurrencePath: "@team#c",
+				targetLogicalPath: "@team#c",
+				targetGeneration: 1,
+			};
+			expect(
+				actorTargetForInspectorState("ping", { to: "@team", key: '{arg("who")}', messages: [sent] }, members),
+			).toBe("@team#c");
+			expect(actorTargetForInspectorState("@team#a.tick", { to: "@team", self: true }, members, "@team#a")).toBe(
+				"@team#a",
+			);
+			expect(actorTargetForInspectorState("ping", { to: "@team", key: "b" }, members)).toBe("@team#b");
+			expect(actorTargetForInspectorState("ping", { to: "@team", key: "ghost" }, members)).toBeUndefined();
+			expect(actorTargetForInspectorState("ping", { to: "@team", key: '{arg("who")}' }, members)).toBeUndefined();
+			expect(actorTargetForInspectorState("ping", { to: "@team", key: '{arg("who")}' }, [memberOccurrence("a")])).toBe(
+				"@team#a",
+			);
+			expect(
+				actorTargetForInspectorState("groups#x.ping", { to: "@team", key: "a" }, [
+					memberOccurrence("a", "groups#x"),
+					memberOccurrence("a", "groups#y"),
+				]),
+			).toBe("groups#x.@team#a");
+		});
+
+		it("renders the member key, actorMap kind, and member placement", () => {
+			const ping = staticState("ping");
+			const pingMarkup = renderToStaticMarkup(
+				createElement(StateDetails, { state: ping, allStates: staticRun.states, onNavigateToState: () => undefined }),
+			);
+			expect(pingMarkup).toContain("member key");
+			expect(pingMarkup).toContain(">b<");
+
+			const declaration = staticState("@team");
+			expect(stateKindMeta(declaration).label).toBe("actorMap");
+			const declarationMarkup = renderToStaticMarkup(
+				createElement(StateDetails, {
+					state: declaration,
+					allStates: staticRun.states,
+					onNavigateToState: () => undefined,
+				}),
+			);
+			expect(declarationMarkup).toContain("actorMap");
+			expect(declarationMarkup).toContain("members (key → input)");
+			expect(declarationMarkup).toContain("arg(&quot;team&quot;)");
+			expect(declarationMarkup).toContain("immutable input per member");
+		});
+
+		it("renders the resolved agent, model, and thinking of an agent visit", () => {
+			const invocation: HyperchartVisitInvocationInfo = {
+				kind: "agent",
+				agent: "delegate-arch",
+				model: "claude-opus-5-5",
+				thinking: "high",
+				task: "Work",
+			};
+			const ping = staticState("ping");
+			const markup = renderToStaticMarkup(
+				createElement(VisitInvocationDetails, { invocation, state: ping, allStates: staticRun.states }),
+			);
+			expect(markup).toContain("resolved agent");
+			expect(markup).toContain("@delegate-arch · claude-opus-5-5 · thinking high");
+		});
+
+		it("types actorKey() transition bindings as strings", () => {
+			const binding = transitionBindingDisplay("actorKey()");
+			expect(binding).toEqual({ kind: "actorKey", preview: "actorKey()" });
+			const ping = staticState("ping");
+			expect(transitionBindingTitle(ping, binding, staticRun.states)).toBe("string");
+		});
 	});
 });

@@ -140,6 +140,8 @@ export interface HyperchartActorMessageDefinitionInfo {
 	to?: string;
 	resolvedTo?: string;
 	targetKind?: "actor" | "self";
+	/** actorMap member key as authored: a literal key or a template preview. */
+	key?: string;
 	event?: string;
 	target?: string;
 	payload?: {
@@ -159,6 +161,8 @@ export interface HyperchartActorDeclarationInfo {
 	inputSchema: HyperchartSchemaInfo;
 	/** Concrete configured placement value/expression; runtime occurrences expose their resolved input separately. */
 	inputValue: unknown;
+	/** Authored source of inputValue; for actorMap it is the member key → input record. */
+	inputSource?: string;
 	protocol: HyperchartActorMessageContractInfo[];
 	initialReceive: string;
 	concurrency?: number;
@@ -375,6 +379,10 @@ export interface HyperchartRenderedArtifactInfo {
 export type HyperchartVisitInvocationInfo =
 	| {
 			kind: "agent";
+			/** Agent, model, and thinking resolved for this visit; dynamic agent() templates differ per visit. */
+			agent?: string;
+			model?: string;
+			thinking?: string;
 			task?: string;
 			resumeMessage?: string;
 			reads?: HyperchartRenderedArtifactInfo[];
@@ -592,6 +600,8 @@ export interface HyperchartStateInfo {
 		to: string;
 		event?: string;
 		self?: true;
+		/** actorMap member key as authored: a literal key or a template preview. */
+		key?: string;
 		pending?: boolean;
 		messages?: HyperchartActorSentMessageInfo[];
 	};

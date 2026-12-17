@@ -3,7 +3,6 @@ import type {
 	ActionStateAst,
 	ActionUID,
 	ActorEndpointDeclarationAst,
-	ActorDeclarationAst,
 	ActorPoolDeclarationAst,
 	ChartAst,
 	ChartEvent,
@@ -16,7 +15,9 @@ import type {
 	StateAst,
 	StatePath,
 	TransitionAst,
+	ValueAst,
 } from "./types.js";
+import { isInputRef } from "./types.js";
 import type {
 	ActorMessageEnvelope,
 	AgentRecoveryScope,
@@ -1629,7 +1630,7 @@ function countInProgressMapInstances(projection: BranchProjection, ast: ChartAst
 		list.push(leaf);
 		leavesByKey.set(key, list);
 	}
-	const mapOwnedActorCount = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(mapPath)).length;
+	const mapOwnedDeclarations = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(mapPath));
 	const hasActors = Object.keys(ast.actors).length > 0;
 	let inProgress = 0;
 	for (const [key, leaves] of leavesByKey) {
@@ -1645,7 +1646,11 @@ function countInProgressMapInstances(projection: BranchProjection, ast: ChartAst
 			const actors = projectedActorEndpoints(projection).filter(
 				(actor) => actor.owner !== undefined && underScope(actor.owner, instancePath),
 			);
-			if (actors.length < mapOwnedActorCount || actors.some((actor) => actor.status !== "stopped")) {
+			const expectedActors = mapOwnedDeclarations.reduce(
+				(count, declaration) => count + actorEndpointCountForOwner({ ast, projection }, declaration, instancePath),
+				0,
+			);
+			if (actors.length < expectedActors || actors.some((actor) => actor.status !== "stopped")) {
 				inProgress++;
 			}
 		}
@@ -1704,7 +1709,12 @@ function findCompletedParallel(
 			(actor) => actor.owner !== undefined && underScope(actor.owner, path),
 		);
 		const mapOwnedDeclarations = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(path));
-		const expectedActors = mapOwnedDeclarations.length * Object.keys(projection.spawns[path] ?? {}).length;
+		let expectedActors = 0;
+		for (const key of Object.keys(projection.spawns[path] ?? {})) {
+			for (const declaration of mapOwnedDeclarations) {
+				expectedActors += actorEndpointCountForOwner({ ast, projection }, declaration, `${path}#${key}`);
+			}
+		}
 		return actors.length >= expectedActors && actors.every((actor) => actor.status === "stopped");
 	});
 }
@@ -1738,6 +1748,41 @@ function findCompletedCompound(
 		}
 	}
 	return candidates.sort((left, right) => right.path.length - left.path.length)[0];
+}
+
+/**
+ * Endpoints one actor declaration places in one owner occurrence (`scope` resolves its input):
+ * one for actor and actorPool, one per resolved member key for actorMap, so an empty actorMap
+ * places none. An actorMap input that is not a key → input record still counts as one endpoint;
+ * the machine records an admission failure for it, so its scope must not join meanwhile.
+ */
+export function actorEndpointCountForOwner(
+	state: RefResolutionState,
+	declaration: ActorEndpointDeclarationAst,
+	scope: StatePath,
+): number {
+	if (declaration.kind !== "actorMap") {
+		return 1;
+	}
+	const members = resolveActorInputValue(state, declaration.inputValue, scope);
+	return typeof members === "object" && members !== null && !Array.isArray(members)
+		? canonicalMapKeys(members as Record<string, unknown>).length
+		: 1;
+}
+
+function resolveActorInputValue(state: RefResolutionState, value: ValueAst, scope: StatePath): unknown {
+	if (value === null || typeof value !== "object") {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.map((entry) => resolveActorInputValue(state, entry, scope));
+	}
+	if (isInputRef(value)) {
+		return resolveRef(state, value, scope);
+	}
+	return Object.fromEntries(
+		Object.entries(value).map(([key, entry]) => [key, resolveActorInputValue(state, entry, scope)]),
+	);
 }
 
 type ActorCreatedRecord = Extract<DurableLogRecord, { type: "actor_created" }>;

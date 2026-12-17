@@ -121,8 +121,21 @@ export function VisitInvocationDetails({
 			</div>
 		);
 	}
+	const resolvedAgent = [
+		invocation.agent === undefined ? undefined : `@${invocation.agent}`,
+		invocation.model,
+		invocation.thinking === undefined ? undefined : `thinking ${invocation.thinking}`,
+	].filter((part): part is string => part !== undefined);
 	return (
 		<div className="space-y-2">
+			{resolvedAgent.length > 0 && (
+				<div>
+					<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
+						{recordOnly ? "Recorded agent" : "resolved agent"}
+					</div>
+					<div className="break-all font-mono text-[10px] text-[var(--text-primary)]">{resolvedAgent.join(" · ")}</div>
+				</div>
+			)}
 			{invocation.task !== undefined && (
 				<div>
 					<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">

@@ -35,11 +35,16 @@ export function ActorMessageDefinitionSection({
 				? "Reply definition"
 				: "Outgoing message definition";
 	const targetPath = state.actorMessageLink?.to ?? definition.resolvedTo ?? definition.to;
+	// An unresolved actorMap target places several members; never pick one of them arbitrarily.
+	const declarationStates =
+		targetPath === undefined
+			? []
+			: allStates.filter((candidate) => candidate.actorDeclaration?.declarationPath === targetPath);
 	const targetState =
 		targetPath === undefined
 			? undefined
 			: (allStates.find((candidate) => candidate.id === targetPath) ??
-				allStates.find((candidate) => candidate.actorDeclaration?.declarationPath === targetPath));
+				(declarationStates.length === 1 ? declarationStates[0] : undefined));
 	const targetStateId = targetState?.id ?? targetPath;
 	return (
 		<Section title={title} icon={ArrowsRightLeftIcon} defaultOpen>
@@ -68,6 +73,12 @@ export function ActorMessageDefinitionSection({
 									{definition.targetKind === "self" ? "Self()" : definition.to}
 								</button>
 							</TypeTooltip>
+						</div>
+					)}
+					{definition.key !== undefined && (
+						<div>
+							<div className="text-[var(--text-muted)]">member key</div>
+							<div className="break-all font-mono text-[var(--hc-cyan-text)]">{definition.key}</div>
 						</div>
 					)}
 					{definition.target !== undefined && (

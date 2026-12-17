@@ -66,6 +66,7 @@ import { batchInvocationAppends } from "./invocation_batch.js";
 import { declaredArtifactsForState } from "./normalize.js";
 import {
 	type ActiveCompoundTimer,
+	actorEndpointCountForOwner,
 	allowedEventsForAction,
 	type BranchProjection,
 	hasTransition,
@@ -2944,10 +2945,16 @@ function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 function actorsTerminalForRun(state: MachineState): boolean {
 	const rootDeclarations = Object.values(state.ast.actors).filter((actor) => actor.owner === undefined);
 	const endpoints = projectedActorEndpoints(state.projection);
+	const scope = state.projection.activeLeaves[0] ?? state.ast.initial;
 	if (
-		rootDeclarations.some(
-			(declaration) => !endpoints.some((actor) => actor.declaration === declaration.path && actor.status === "stopped"),
-		)
+		rootDeclarations.some((declaration) => {
+			const stopped = new Set(
+				endpoints
+					.filter((actor) => actor.declaration === declaration.path && actor.status === "stopped")
+					.map((actor) => actor.logicalOccurrence),
+			);
+			return stopped.size < actorEndpointCountForOwner(state, declaration, scope);
+		})
 	) {
 		return false;
 	}

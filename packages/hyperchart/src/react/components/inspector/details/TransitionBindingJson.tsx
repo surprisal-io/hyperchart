@@ -22,6 +22,7 @@ const REF_KINDS = new Set<HyperchartInspectRef["kind"]>([
 	"input",
 	"visit",
 	"actorInput",
+	"actorKey",
 	"messageInput",
 	"artifactOf",
 	"joinArtifactOf",

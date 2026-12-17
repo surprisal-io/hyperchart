@@ -58,6 +58,9 @@ function simpleBindingDisplay(binding: string): TransitionBindingDisplay | undef
 			preview: binding,
 		};
 	}
+	if (parsedRef(binding, "actorKey")?.length === 0) {
+		return { kind: "actorKey", preview: binding };
+	}
 	const messageInputArgs = parsedRef(binding, "messageInput");
 	if (messageInputArgs?.[0] !== undefined && messageInputArgs.length <= 2) {
 		return {
