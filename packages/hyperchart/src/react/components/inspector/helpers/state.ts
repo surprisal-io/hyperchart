@@ -73,7 +73,7 @@ export function stateKindMeta(state: HyperchartStateInfo): {
 		case "actor-declaration":
 		case "actor-occurrence":
 			return {
-				label: "actor",
+				label: (state.actorDeclaration?.kind ?? state.actorOccurrence?.kind) === "actorMap" ? "actorMap" : "actor",
 				Icon: QueueListIcon,
 				className: "border-amber-500/45 bg-amber-500/10 text-[var(--hc-amber-text)]",
 				iconClassName: "text-[var(--hc-amber-text)]",

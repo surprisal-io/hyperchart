@@ -221,10 +221,12 @@ function staleRecordsFor(
 		const ownerMatches =
 			(actor.owner === undefined) === (record.owner === undefined) &&
 			(actor.owner === undefined || (record.owner !== undefined && templatePath(record.owner) === actor.owner));
+		const keyMatches = (actor.kind === "actorMap") === (record.key !== undefined);
 		const logicalOccurrence = actorLogicalOccurrencePath(record.occurrence, record.generation);
-		const expectedLogicalOccurrence = actorOccurrencePath(actor, record.owner);
+		const expectedLogicalOccurrence = actorOccurrencePath(actor, record.owner, record.key);
 		if (
 			!ownerMatches ||
+			!keyMatches ||
 			logicalOccurrence !== expectedLogicalOccurrence ||
 			record.occurrence !== actorGenerationPath(logicalOccurrence, record.generation)
 		) {

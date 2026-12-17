@@ -3,6 +3,7 @@ import type { ArtifactVersionCst } from "./types.js";
 import type {
 	ActorArtifactRefMarker,
 	ActorInputRefMarker,
+	ActorKeyRefMarker,
 	AnyActorTarget,
 	ActorMessageInputRefMarker,
 	ActorResultRefMarker,
@@ -10,6 +11,7 @@ import type {
 	ActorPlacement,
 	ActorTemplate,
 	ActorPoolTemplate,
+	ActorMapTemplate,
 	ActorVerification,
 	ActorSelfTarget,
 	CallRouting,
@@ -25,8 +27,10 @@ import type {
 	NonEmptyActorBatch,
 	SingleReplyMessageTypes,
 	AgentActionCst,
+	AgentTextValueCst,
 	ActorDefinitionCst,
 	ActorPoolDefinitionCst,
+	ActorMapDefinitionCst,
 	ActorWorkflowStateCst,
 	CallBatchStateCst,
 	ChartCst,
@@ -137,6 +141,22 @@ export function actorPool<const P extends ProtocolCst, I, Brand>(options: {
 	return template;
 }
 
+export function actorMap<const P extends ProtocolCst, I, Brand>(
+	worker: ActorTemplate<P, I, Brand>,
+): ActorMapTemplate<P, I, Brand> {
+	const definition: ActorMapDefinitionCst = {
+		kind: "actorMapTemplate",
+		worker: worker.definition,
+	};
+	const template = ((input: ActorPlacement<Record<string, I>>) => ({
+		kind: "actorMapDeclaration" as const,
+		definition,
+		input: input as ValueExpr<Record<string, I>>,
+	})) as ActorMapTemplate<P, I, Brand>;
+	Object.defineProperty(template, "definition", { enumerable: false, value: definition });
+	return template;
+}
+
 export function receive<const O extends Omit<ReceiveStateCst, "kind">>(options: O): { kind: "receive" } & O {
 	return { kind: "receive", ...options };
 }
@@ -152,10 +172,18 @@ export function send<
 	const Target extends string,
 >(options: {
 	to: D;
+	key?: AgentTextValueCst;
 	event: M;
 	target: Target;
 	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
-}): { kind: "send"; to: D; event: M; target: Target; input: ActorPlacement<MessageInput<ProtocolOf<D>, M>> };
+}): {
+	kind: "send";
+	to: D;
+	key?: AgentTextValueCst;
+	event: M;
+	target: Target;
+	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
+};
 export function send<const M extends string, const Target extends string, const Input>(options: {
 	to: ActorSelfTarget;
 	event: M;
@@ -172,10 +200,18 @@ export function sendBatch<
 	const Target extends string,
 >(options: {
 	to: D;
+	key?: AgentTextValueCst;
 	event: M;
 	target: Target;
 	inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>>;
-}): { kind: "sendBatch"; to: D; event: M; target: Target; inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>> };
+}): {
+	kind: "sendBatch";
+	to: D;
+	key?: AgentTextValueCst;
+	event: M;
+	target: Target;
+	inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>>;
+};
 export function sendBatch<const M extends string, const Target extends string, const Inputs>(options: {
 	to: ActorSelfTarget;
 	event: M;
@@ -203,16 +239,24 @@ export function call<
 >(
 	options: {
 		to: D;
+		key?: AgentTextValueCst;
 		event: M;
 		input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
 	} & Routing &
 		ExactNamedCallRoutes<ProtocolOf<D>, M, Routing>,
-): { kind: "call"; to: D; event: M; input: ActorPlacement<MessageInput<ProtocolOf<D>, M>> } & Routing & {
+): {
+	kind: "call";
+	to: D;
+	key?: AgentTextValueCst;
+	event: M;
+	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
+} & Routing & {
 		readonly __result?: ReplyUnion<ProtocolOf<D>, M>;
 	} {
 	return { kind: "call", ...options } as {
 		kind: "call";
 		to: D;
+		key?: AgentTextValueCst;
 		event: M;
 		input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
 	} & Routing & { readonly __result?: ReplyUnion<ProtocolOf<D>, M> };
@@ -224,6 +268,7 @@ export function callBatch<
 	const Target extends string,
 >(options: {
 	to: D;
+	key?: AgentTextValueCst;
 	event: M;
 	inputs: NonEmptyActorBatch<MessageInput<ProtocolOf<D>, M>>;
 	target: Target;
@@ -265,10 +310,10 @@ export function map<const O extends Omit<MapStateCst, "kind">>(options: O): { ki
 // Const type parameters throughout the DSL: the literal types of options (zod replies, artifact
 // shapes, nested states) survive into the chart literal, so the typed layer can extract the
 // registry from the definition itself.
-export function agent<const O extends Omit<AgentActionCst, "kind" | "name">>(
-	name: string,
+export function agent<const Name extends AgentTextValueCst, const O extends Omit<AgentActionCst, "kind" | "name">>(
+	name: Name,
 	options: O = {} as O,
-): { kind: "agent"; name: string } & O {
+): { kind: "agent"; name: Name } & O {
 	return { kind: "agent", name, ...options };
 }
 
@@ -400,6 +445,11 @@ export function actorInput(): InputRef<unknown> & ActorInputRefMarker<undefined>
 export function actorInput<const Path extends string>(path: Path): InputRef<unknown> & ActorInputRefMarker<Path>;
 export function actorInput(path?: string): InputRef {
 	return { kind: "actorInput", ...(path === undefined ? {} : { path }) };
+}
+
+/** Member key of the current actor inside an actorMap(). */
+export function actorKey(): InputRef<string> & ActorKeyRefMarker {
+	return { kind: "actorKey" } as InputRef<string> & ActorKeyRefMarker;
 }
 
 /** Input of the current mailbox message; actor() checks message and selector. */

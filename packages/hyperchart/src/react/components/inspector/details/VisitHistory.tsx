@@ -258,7 +258,7 @@ export function VisitHistory({
 											<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
 												map item · {visit.mapItem.key}
 											</div>
-											<JsonBlock value={visit.mapItem.value} previewLines={9} />
+											{visit.mapItem.value !== undefined && <JsonBlock value={visit.mapItem.value} previewLines={9} />}
 										</div>
 									)}
 									{visit.artifactPins !== undefined && visit.artifactPins.length > 0 && (

@@ -65,14 +65,30 @@ function actorOccurrenceInspectorId(occurrencePath: StatePath): string {
 	return occurrencePath;
 }
 
+const ACTOR_MAP_MEMBER_KEY = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Runtime Inspector target of an outgoing actor message link. Self-sends target the sending
+ * occurrence; otherwise the latest durably enqueued message names the receiving occurrence.
+ * Before anything was sent, the declaration resolves through the sender's owner scope, and an
+ * actorMap only resolves through a literal member key or a single placed member.
+ */
 export function actorTargetForInspectorState(
 	stateId: string,
-	declarationPath: string,
+	link: Pick<NonNullable<HyperchartStateInfo["actorMessageLink"]>, "to" | "self" | "key" | "messages">,
 	occurrences: readonly HyperchartActorOccurrenceInfo[],
+	senderLogicalPath?: string,
 ): string | undefined {
-	const target = occurrences
+	if (link.self === true && senderLogicalPath !== undefined) {
+		return senderLogicalPath;
+	}
+	const latestSent = [...(link.messages ?? [])].sort((left, right) => right.enqueueSeqId - left.enqueueSeqId)[0];
+	if (latestSent !== undefined) {
+		return latestSent.targetLogicalPath;
+	}
+	const candidates = occurrences
 		.filter((occurrence) => {
-			if (occurrence.declarationPath !== declarationPath) {
+			if (occurrence.declarationPath !== link.to) {
 				return false;
 			}
 			const owner = occurrence.ownerPath;
@@ -80,8 +96,21 @@ export function actorTargetForInspectorState(
 				owner === undefined || stateId === owner || stateId.startsWith(`${owner}.`) || stateId.startsWith(`${owner}#`)
 			);
 		})
-		.sort((left, right) => (right.ownerPath?.length ?? 0) - (left.ownerPath?.length ?? 0))[0];
-	return target?.logicalPath ?? target?.occurrencePath;
+		.sort((left, right) => (right.ownerPath?.length ?? 0) - (left.ownerPath?.length ?? 0));
+	const nearest = candidates[0];
+	if (nearest === undefined) {
+		return undefined;
+	}
+	const placement = (occurrence: HyperchartActorOccurrenceInfo) => occurrence.logicalPath ?? occurrence.occurrencePath;
+	if (nearest.kind !== "actorMap") {
+		return placement(nearest);
+	}
+	const members = candidates.filter((occurrence) => occurrence.ownerPath === nearest.ownerPath);
+	if (link.key !== undefined && ACTOR_MAP_MEMBER_KEY.test(link.key)) {
+		const member = members.find((occurrence) => placement(occurrence).endsWith(`#${link.key}`));
+		return member === undefined ? undefined : placement(member);
+	}
+	return members.length === 1 ? placement(nearest) : undefined;
 }
 
 export type HyperchartRunFromInspectOptions = {
@@ -153,6 +182,7 @@ export function hyperchartRunFromInspectResult(
 		...(actor.definitionSource === undefined ? {} : { definitionSource: actor.definitionSource }),
 		inputSchema: { schema: actor.inputSchema },
 		inputValue: actor.inputValue,
+		inputSource: actor.inputSource,
 		initialReceive: actor.initialReceive,
 		...(actor.concurrency === undefined ? {} : { concurrency: actor.concurrency }),
 		protocol: actor.protocol.map(actorMessageContractInfo),
@@ -707,8 +737,14 @@ export function hyperchartRunFromRuntime(
 			if (latest?.state.actorInternal === undefined) {
 				return templateState;
 			}
+			const link = latest.state.actorMessageLink;
+			const linkTarget =
+				link === undefined
+					? undefined
+					: actorTargetForInspectorState(latest.state.id, link, actorOccurrences, occurrenceId);
 			return {
 				...latest.state,
+				...(link === undefined || linkTarget === undefined ? {} : { actorMessageLink: { ...link, to: linkTarget } }),
 				actorInternal: {
 					...latest.state.actorInternal,
 					generations: generationStates.map(({ candidate, state }) => ({
@@ -736,7 +772,7 @@ export function hyperchartRunFromRuntime(
 		if (link === undefined) {
 			return state;
 		}
-		const logicalTarget = actorTargetForInspectorState(state.id, link.to, actorOccurrences);
+		const logicalTarget = actorTargetForInspectorState(state.id, link, actorOccurrences);
 		return logicalTarget === undefined ? state : { ...state, actorMessageLink: { ...link, to: logicalTarget } };
 	});
 	// Map materialization already expands static actor workflow templates, while
@@ -948,6 +984,7 @@ function stateFromInspectState(
 						...(state.actorMessageDefinition.targetKind === undefined
 							? {}
 							: { targetKind: state.actorMessageDefinition.targetKind }),
+						...(state.actorMessageDefinition.key === undefined ? {} : { key: state.actorMessageDefinition.key }),
 						...(state.actorMessageDefinition.event === undefined ? {} : { event: state.actorMessageDefinition.event }),
 						...(state.actorMessageDefinition.target === undefined
 							? {}
@@ -2050,6 +2087,9 @@ function visitInvocationInfo(effect: ActionEffect): HyperchartVisitInvocationInf
 		case "agent":
 			return {
 				kind: "agent",
+				agent: effect.action.name,
+				...(effect.action.model === undefined ? {} : { model: effect.action.model }),
+				...(effect.action.thinking === undefined ? {} : { thinking: effect.action.thinking }),
 				...(effect.task === undefined ? {} : { task: effect.task }),
 				...(effect.resume?.message === undefined ? {} : { resumeMessage: effect.resume.message }),
 				...(effect.reads === undefined ? {} : { reads: effect.reads.map(renderedArtifactInfo) }),

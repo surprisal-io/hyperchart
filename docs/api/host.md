@@ -267,6 +267,7 @@ interface HyperchartStateInfo {
     to: string;
     event?: string;
     self?: true;
+    key?: string; // actorMap member key: literal key or template preview
   };
   actorDeclaration?: HyperchartActorDeclarationInfo;
   actorOccurrence?: HyperchartActorOccurrenceInfo;
@@ -343,6 +344,9 @@ interface HyperchartVisitInfo {
 type HyperchartVisitInvocationInfo =
   | {
       kind: "agent";
+      agent?: string; // agent, model, and thinking resolved for this visit
+      model?: string;
+      thinking?: string;
       task?: string;
       resumeMessage?: string;
       reads?: HyperchartRenderedArtifactInfo[];
@@ -366,7 +370,7 @@ interface HyperchartRenderedArtifactInfo {
 }
 ```
 
-Visit histories are append-only views derived from durable records. `completedOutput` is the reply carried by the visit's durable accepted completion. `emits` preserves the matching emit records appended atomically after that completion in ascending `seqId` order; neither field is used to infer acceptance when semantic replay is unavailable. `inputs` prefers the optional resolved-input provenance copied onto `state_action` phases and `user_interaction/opened`; for older journals without those fields, the adapter retains the replay-derived input fallback. The React Inspector renders a present input as structured JSON in the visit detail and adds no block when input is absent. Session progress records that include a durable `visit` number are joined to the matching entry. Run-directory inspection also reconstructs older per-action progress files from the persisted per-visit invocation directories; when several visits resumed one transcript, timestamped messages are segmented by each visit's durable start/end range. Updating a run snapshot must not rewrite previously returned snapshot objects.
+An agent visit's `invocation.agent`, `model`, and `thinking` are the values resolved for that visit, so a parametrized `agent()` shows which agent actually ran. Visit histories are append-only views derived from durable records. `completedOutput` is the reply carried by the visit's durable accepted completion. `emits` preserves the matching emit records appended atomically after that completion in ascending `seqId` order; neither field is used to infer acceptance when semantic replay is unavailable. `inputs` prefers the optional resolved-input provenance copied onto `state_action` phases and `user_interaction/opened`; for older journals without those fields, the adapter retains the replay-derived input fallback. The React Inspector renders a present input as structured JSON in the visit detail and adds no block when input is absent. Session progress records that include a durable `visit` number are joined to the matching entry. Run-directory inspection also reconstructs older per-action progress files from the persisted per-visit invocation directories; when several visits resumed one transcript, timestamped messages are segmented by each visit's durable start/end range. Updating a run snapshot must not rewrite previously returned snapshot objects.
 
 ## Transitions, inputs, refs, and schemas
 
@@ -413,11 +417,12 @@ interface HyperchartOnReenterInfo {
 
 ```ts
 interface HyperchartActorDeclarationInfo {
-  kind: "actor" | "actorPool";
+  kind: "actor" | "actorPool" | "actorMap";
   declarationPath: string;
   ownerPath?: string;
   inputSchema: HyperchartSchemaInfo;
   inputValue: unknown; // configured placement value/expression
+  inputSource?: string; // authored source of inputValue
   protocol: HyperchartActorMessageContractInfo[];
   initialReceive: string;
   concurrency?: number;
@@ -455,7 +460,7 @@ interface HyperchartActorOccurrenceInfo {
 }
 ```
 
-`inputSchema` is the immutable actor input type, while `inputValue` is the declaration's configured placement value/expression. An occurrence's `input` is the actual resolved runtime value. `mailbox` is the latest generation's live FIFO view; `mailboxInstances` preserves every durable generation separately, including its current/queued messages and processed-message history. Live mailbox/current/pending-call control comes from `BranchProjection`; processed-message history is reconstructed from durable record groups and is not accumulated in actor projection arrays. Mailbox entries preserve durable order and expose message id, producer visit, optional call id, receive/reply status, reply schema provenance, and validation status. Runtime messages projected onto `send`, `sendBatch`, `call`, and `callBatch` states also retain `targetOccurrencePath`, `targetLogicalPath`, and `targetGeneration`, so a message id is never mistaken for the concrete actor instance that received it. Materialized actor-internal states expose `actorInternal.generations`; each entry identifies its parent actor occurrence/generation and keeps that generation's action visits, receive/reply history, and internal send/call messages separate. Static declarations, concrete map-local occurrences, and each occurrence's ordinary internal state graph have distinct inspector ids.
+`inputSchema` is the immutable actor input type, while `inputValue` is the declaration's configured placement value/expression and `inputSource` its authored source. For an `actorMap`, `inputSchema` types one member while `inputValue` resolves to the member key → input record; an empty record places no members, and the owning scope (or the run) completes without waiting for any. An occurrence's `input` is the actual resolved runtime value. `mailbox` is the latest generation's live FIFO view; `mailboxInstances` preserves every durable generation separately, including its current/queued messages and processed-message history. Live mailbox/current/pending-call control comes from `BranchProjection`; processed-message history is reconstructed from durable record groups and is not accumulated in actor projection arrays. Mailbox entries preserve durable order and expose message id, producer visit, optional call id, receive/reply status, reply schema provenance, and validation status. Runtime messages projected onto `send`, `sendBatch`, `call`, and `callBatch` states also retain `targetOccurrencePath`, `targetLogicalPath`, and `targetGeneration`, so a message id is never mistaken for the concrete actor instance that received it. Materialized actor-internal states expose `actorInternal.generations`; each entry identifies its parent actor occurrence/generation and keeps that generation's action visits, receive/reply history, and internal send/call messages separate. Static declarations, concrete map-local occurrences, and each occurrence's ordinary internal state graph have distinct inspector ids.
 
 ## Artifacts and environment
 
@@ -703,7 +708,7 @@ RunInspectSummary
 
 `HyperchartActorDeclarationInfo.kind` is `"actor" | "actorPool"` and pool declarations include `concurrency`. `HyperchartActorOccurrenceInfo` has the same discriminator plus optional `concurrency`, `activeCount`, `idleCount`, `workers`, and `batchCalls`. A `HyperchartActorPoolWorkerInfo` carries concrete `occurrencePath`, canonical navigable `currentStateId`, current/next message, worker-local messages, visits/session, and projected results. A `HyperchartActorBatchCallInfo` carries caller state, ordered ids/items, item `batchIndex`/status/worker, and settled/total progress.
 
-`HyperchartActorMessageInfo` preserves optional `batchIndex`, `workerIndex`, and `workerOccurrencePath`. `HyperchartStateType` and `actorMessageLink.kind` preserve `sendBatch` and `callBatch`; adapters do not collapse them into singleton operations. A self-send keeps `actorMessageLink.self: true` while `to` remains the navigable logical endpoint. Its message definition exposes `targetKind: "self"`, author-facing `to: "self()"`, and `resolvedTo` for the concrete static placement, allowing details and graph views to distinguish self-addressing without losing navigation.
+`HyperchartActorMessageInfo` preserves optional `batchIndex`, `workerIndex`, and `workerOccurrencePath`. `HyperchartStateType` and `actorMessageLink.kind` preserve `sendBatch` and `callBatch`; adapters do not collapse them into singleton operations. A self-send keeps `actorMessageLink.self: true` while `to` remains the navigable logical endpoint. Its message definition exposes `targetKind: "self"`, author-facing `to: "self()"`, and `resolvedTo` for the concrete static placement, allowing details and graph views to distinguish self-addressing without losing navigation. A keyed `actorMap` send or call keeps `key` on both its link and message definition. At runtime, `actorMessageLink.to` is the sender's own occurrence for a self-send and otherwise the `targetLogicalPath` of the latest durably enqueued message; before anything was sent, an `actorMap` link resolves only through a literal member key or a single placed member, so no edge points at an arbitrary member.
 
 ## Branch navigation metadata
 

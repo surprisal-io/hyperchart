@@ -72,6 +72,9 @@ function simpleBindingDisplay(binding: string): HyperchartInspectRef | undefined
 			preview: binding,
 		};
 	}
+	if (parsedRef(binding, "actorKey")?.length === 0) {
+		return { kind: "actorKey", preview: binding };
+	}
 	const messageInputArgs = parsedRef(binding, "messageInput");
 	if (messageInputArgs?.[0] !== undefined && messageInputArgs.length <= 2) {
 		return {
@@ -285,6 +288,8 @@ export function transitionBindingTitle(
 			const selected = schemaAtPath(schema, binding.path) ?? schema;
 			return selected ? schemaTypeText(selected) : "unknown";
 		}
+		case "actorKey":
+			return "string";
 		case "messageInput": {
 			const schema = actorDeclarationForState(state, allStates)?.protocol.find(
 				(message) => message.event === binding.name,

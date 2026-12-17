@@ -480,7 +480,7 @@ function agentInvocationsByAction(records: readonly DurableLogRecord[]): Map<str
 			branchId: record.branchId,
 			actionUid: record.actionUid,
 			actionKey,
-			actionName: record.definition.name,
+			actionName: typeof record.definition.name === "string" ? record.definition.name : "<dynamic>",
 			visit: visits.length + 1,
 			invokeSeqId: record.seqId,
 			sessionId: record.sessionId,

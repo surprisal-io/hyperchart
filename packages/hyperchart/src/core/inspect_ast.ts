@@ -140,6 +140,8 @@ export type HyperchartInspectActorMessageDefinition = {
 	to?: string;
 	resolvedTo?: string;
 	targetKind?: "actor" | "self";
+	/** actorMap member key as authored: a literal key or a template preview. */
+	key?: string;
 	event?: string;
 	target?: string;
 	payload?: {
@@ -212,7 +214,14 @@ export type HyperchartInspectState = {
 	regions?: string[];
 	branches?: HyperchartInspectBranch[];
 	transitions?: HyperchartInspectTransition[];
-	actorMessageLink?: { kind: "send" | "sendBatch" | "call" | "callBatch"; to: string; event: string; self?: true };
+	actorMessageLink?: {
+		kind: "send" | "sendBatch" | "call" | "callBatch";
+		to: string;
+		event: string;
+		self?: true;
+		/** actorMap member key as authored: a literal key or a template preview. */
+		key?: string;
+	};
 	actorMessageDefinition?: HyperchartInspectActorMessageDefinition;
 	finalConfig?: {
 		outcome: "complete" | "failed";
@@ -221,13 +230,15 @@ export type HyperchartInspectState = {
 };
 
 export type HyperchartInspectActorDeclaration = {
-	kind: "actor" | "actorPool";
+	kind: "actor" | "actorPool" | "actorMap";
 	declarationPath: string;
 	ownerPath?: string;
 	definitionSource?: string;
 	inputSchema: JsonSchema;
 	/** Concrete placement value/expression, before runtime reference resolution. */
 	inputValue: ValueAst;
+	/** Authored source of inputValue; for actorMap it is the member key → input record. */
+	inputSource: string;
 	initialReceive: string;
 	concurrency?: number;
 	protocol: HyperchartInspectActorMessageContract[];
@@ -282,6 +293,7 @@ export function inspectChartAst(
 						definitionSource: hyperchartSource(ast, actor.path),
 						inputSchema: actor.input.schema,
 						inputValue: actor.inputValue,
+						inputSource: hyperchartValueSource(actor.inputValue),
 						initialReceive: actorDefinition(actor).initial,
 						...(actor.kind === "actorPool" ? { concurrency: actor.concurrency } : {}),
 						protocol: Object.entries(actor.protocol).map(([event, message]) =>
@@ -332,7 +344,7 @@ function statesFromAst(
 }
 
 function actorDefinition(actor: ActorEndpointDeclarationAst): ActorDefinitionAst {
-	return actor.kind === "actorPool"
+	return actor.kind === "actorPool" || actor.kind === "actorMap"
 		? actor.worker
 		: { input: actor.input, protocol: actor.protocol, initial: actor.initial, states: actor.states };
 }
@@ -366,9 +378,14 @@ function callBatchResultSchema(
 	return reply?.kind === "single" ? { type: "array", items: reply.schema.schema } : undefined;
 }
 
+type OutgoingMessagingStateAst = Extract<
+	StateAst | ActorWorkflowStateAst,
+	{ kind: "send" | "sendBatch" | "call" | "callBatch" }
+>;
+
 function outgoingActorMessageDefinition(
 	ast: ChartAst,
-	state: Extract<StateAst | ActorWorkflowStateAst, { kind: "send" | "sendBatch" | "call" | "callBatch" }>,
+	state: OutgoingMessagingStateAst,
 ): HyperchartInspectActorMessageDefinition {
 	const message = ast.actors[state.to]?.protocol[state.event];
 	const source = hyperchartValueSource(state.kind === "send" || state.kind === "call" ? state.input : state.inputs);
@@ -377,6 +394,7 @@ function outgoingActorMessageDefinition(
 		kind: state.kind,
 		to: authoredSelf ? "self()" : state.to,
 		...(authoredSelf ? { resolvedTo: state.to, targetKind: "self" as const } : { targetKind: "actor" as const }),
+		...(state.key === undefined ? {} : { key: agentTextPreview(state.key) }),
 		event: state.event,
 		...(state.target === undefined ? {} : { target: state.target }),
 		payload: {
@@ -386,6 +404,28 @@ function outgoingActorMessageDefinition(
 			...(message === undefined ? {} : { schema: message.input.schema }),
 		},
 		...(message === undefined ? {} : { contracts: [inspectActorMessageContract(state.event, message)] }),
+	};
+}
+
+/** Link, task label, and key refs shared by chart-level and actor-internal outgoing messaging states. */
+function outgoingActorMessageFields(state: OutgoingMessagingStateAst): {
+	task: string;
+	actorMessageLink: NonNullable<HyperchartInspectState["actorMessageLink"]>;
+	refs?: HyperchartInspectRef[];
+} {
+	const authoredSelf = (state.kind === "send" || state.kind === "sendBatch") && state.self === true;
+	const key = state.key === undefined ? undefined : agentTextPreview(state.key);
+	const refs = state.key === undefined || typeof state.key === "string" ? [] : uniqueRefs(templateRefs(state.key));
+	return {
+		task: `${state.event} → ${authoredSelf ? "self()" : state.to}${key === undefined ? "" : `#${key}`}`,
+		actorMessageLink: {
+			kind: state.kind,
+			to: state.to,
+			event: state.event,
+			...(authoredSelf ? { self: true as const } : {}),
+			...(key === undefined ? {} : { key }),
+		},
+		...(refs.length === 0 ? {} : { refs }),
 	};
 }
 
@@ -482,17 +522,10 @@ function actorDefinitionStates(
 			};
 		}
 		if (state.kind === "send" || state.kind === "sendBatch") {
-			const targetLabel = state.self === true ? "self()" : state.to;
 			return {
 				...common,
 				kind: state.kind,
-				task: `${state.event} → ${targetLabel}`,
-				actorMessageLink: {
-					kind: state.kind,
-					to: state.to,
-					event: state.event,
-					...(state.self === true ? { self: true as const } : {}),
-				},
+				...outgoingActorMessageFields(state),
 				actorMessageDefinition: outgoingActorMessageDefinition(ast, state),
 				transitions: [{ event: "ENQUEUED", target: `${actorBase}.${state.target}` }],
 			};
@@ -501,8 +534,7 @@ function actorDefinitionStates(
 		return {
 			...common,
 			kind: state.kind,
-			task: `${state.event} → ${state.to}`,
-			actorMessageLink: { kind: state.kind, to: state.to, event: state.event },
+			...outgoingActorMessageFields(state),
 			actorMessageDefinition: outgoingActorMessageDefinition(ast, state),
 			...(batchReply === undefined ? {} : { reply: batchReply }),
 			transitions: actorTransitionEntries(actorBase, state),
@@ -527,12 +559,21 @@ function actorTransitionEntries(actorBase: string, state: ActorWorkflowStateAst)
 		return Object.entries(state.transitions).map(([event, transition]) => ({
 			event,
 			target: `${actorBase}.${transition.target}`,
+			...(transition.input === undefined ? {} : { input: transitionInputsInfo(transition.input) }),
 		}));
 	}
-	return Object.entries(state.transitions).map(([event, transition]) => ({
+	const entries: HyperchartInspectTransition[] = Object.entries(state.transitions).map(([event, transition]) => ({
 		event,
 		target: `${actorBase}.${transition.target}`,
+		...(transition.input === undefined ? {} : { input: transitionInputsInfo(transition.input) }),
 	}));
+	if (state.kind === "state" && state.after !== undefined) {
+		entries.push({
+			event: `after:${state.after.delayMs}ms`,
+			target: `${actorBase}.${state.after.target}`,
+		});
+	}
+	return entries;
 }
 
 function isInitialState(ast: ChartAst, path: string, state: StateAst): boolean {
@@ -556,8 +597,7 @@ function stateFromAst(
 		return {
 			id: path,
 			kind: state.kind,
-			task: `${state.event} → ${state.to}`,
-			actorMessageLink: { kind: state.kind, to: state.to, event: state.event },
+			...outgoingActorMessageFields(state),
 			actorMessageDefinition: outgoingActorMessageDefinition(ast, state),
 		};
 	}
@@ -566,8 +606,7 @@ function stateFromAst(
 		return {
 			id: path,
 			kind: state.kind,
-			task: `${state.event} → ${state.to}`,
-			actorMessageLink: { kind: state.kind, to: state.to, event: state.event },
+			...outgoingActorMessageFields(state),
 			actorMessageDefinition: outgoingActorMessageDefinition(ast, state),
 			...(batchReply === undefined ? {} : { reply: batchReply }),
 		};
@@ -617,7 +656,7 @@ function branchInfos(ast: ChartAst, _path: string, regions: string[]): Hyperchar
 									: templatePreview(action.kind === "agent" ? action.task : action.prompt);
 		return {
 			id: regionPath,
-			...(action?.kind === "agent" ? { agent: action.name } : {}),
+			...(action?.kind === "agent" ? { agent: agentTextPreview(action.name) } : {}),
 			...(task === undefined ? {} : { task }),
 		};
 	});
@@ -678,12 +717,16 @@ function actionStateFromAst(
 	};
 	if (action.kind === "agent") {
 		const task = templatePreview(action.task);
-		const defaults = options.agentDefaults?.(action.name);
+		const agentLabel = agentTextPreview(action.name);
+		const defaults = typeof action.name === "string" ? options.agentDefaults?.(action.name) : undefined;
 		const description = defaults?.description;
 		const role = defaults?.role;
-		const model = action.model ?? defaults?.model;
-		const resolvedModel = action.model ?? defaults?.resolvedModel ?? (defaults?.role === undefined ? model : undefined);
-		const thinking = action.thinking ?? defaults?.thinking;
+		const model = action.model === undefined ? defaults?.model : agentTextPreview(action.model);
+		const resolvedModel =
+			action.model === undefined
+				? (defaults?.resolvedModel ?? (defaults?.role === undefined ? model : undefined))
+				: agentTextPreview(action.model);
+		const thinking = action.thinking === undefined ? defaults?.thinking : agentTextPreview(action.thinking);
 		const toolset = defaults?.toolset;
 		const tools = action.tools ?? defaults?.tools;
 		const resolvedTools =
@@ -694,7 +737,7 @@ function actionStateFromAst(
 		return {
 			...base,
 			kind: "agent",
-			agent: action.name,
+			agent: agentLabel,
 			...(description === undefined ? {} : { description }),
 			...(task === undefined ? {} : { task }),
 			...(role === undefined ? {} : { role }),
@@ -876,6 +919,7 @@ function inputRefSchema(ref: InputRef, ast: ChartAst, statePath: string): JsonSc
 		case "visit":
 			return { type: "integer" };
 		case "key":
+		case "actorKey":
 			return { type: "string" };
 		case "actorInput": {
 			const schema = actorContext?.definition.input.schema;
@@ -1161,6 +1205,10 @@ function templateRefs(value: TemplateAst | undefined): HyperchartInspectRef[] {
 	return value.refs.map(inputRefInfo);
 }
 
+function agentTextPreview(value: string | TemplateAst): string {
+	return typeof value === "string" ? value : (templatePreview(value) ?? "");
+}
+
 function templatePreview(value: TemplateAst | undefined): string | undefined {
 	if (value === undefined) {
 		return undefined;
@@ -1196,6 +1244,8 @@ function inputRefInfo(ref: InputRef): HyperchartInspectRef {
 			return { ...common, ...(ref.state === undefined ? {} : { state: ref.state }) };
 		case "actorInput":
 			return { ...common, ...(ref.path === undefined ? {} : { path: ref.path }) };
+		case "actorKey":
+			return common;
 		case "messageInput":
 			return { ...common, name: ref.message, ...(ref.path === undefined ? {} : { path: ref.path }) };
 	}
@@ -1257,6 +1307,8 @@ function inputRefPreviewBase(ref: InputRef): string {
 			return ref.state === undefined ? "visit()" : `visit(${literal(ref.state)})`;
 		case "actorInput":
 			return ref.path === undefined ? "actorInput()" : `actorInput(${literal(ref.path)})`;
+		case "actorKey":
+			return "actorKey()";
 		case "messageInput":
 			return ref.path === undefined
 				? `messageInput(${literal(ref.message)})`

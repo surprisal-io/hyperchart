@@ -11,6 +11,8 @@ import type {
 	ActorEndpointDeclarationAst,
 	ActorWorkflowStateAst,
 	AgentActionAst,
+	AgentTextValueAst,
+	ResolvedAgentActionAst,
 	ChartAst,
 	CompletionDeclarationAst,
 	GuardOutcome,
@@ -64,6 +66,7 @@ import { batchInvocationAppends } from "./invocation_batch.js";
 import { declaredArtifactsForState } from "./normalize.js";
 import {
 	type ActiveCompoundTimer,
+	actorEndpointCountForOwner,
 	allowedEventsForAction,
 	type BranchProjection,
 	hasTransition,
@@ -163,7 +166,7 @@ export type AgentEffect = Readonly<{
 	kind: "agent";
 	id: EffectId;
 	actionUid: ActionUID;
-	action: AgentActionAst;
+	action: ResolvedAgentActionAst;
 	task?: string;
 	// The artifact channel: named deliverable files to produce (with shapes), files to read first.
 	artifacts?: readonly RenderedArtifact[];
@@ -311,6 +314,8 @@ export type ActorCreateEffect = Readonly<{
 	id: EffectId;
 	declaration: ActorEndpointDeclarationAst;
 	occurrence: StatePath;
+	/** Map member key when declaration.kind === "actorMap". */
+	key?: string;
 	generation: number;
 	owner?: StatePath;
 	input: unknown;
@@ -1046,6 +1051,55 @@ function actionInvocationForAction(
 	}
 }
 
+function resolveAgentText(
+	state: MachineState,
+	value: AgentTextValueAst,
+	statePath: StatePath,
+	field: "name" | "model" | "thinking",
+): string | undefined {
+	if (typeof value === "string") {
+		if (value.length === 0) {
+			assert(field !== "name", `Agent action name in state ${statePath} resolved to an empty string`);
+			return undefined;
+		}
+		return value;
+	}
+	if (field !== "name" && value.refs.length === 1 && value.strings[0] === "" && value.strings[1] === "") {
+		const raw = resolveRef(
+			{ ast: state.ast, projection: state.projection },
+			value.refs[0] as InputRef,
+			statePath,
+			`Agent ${field}`,
+			true,
+		);
+		if (raw === undefined || raw === null) {
+			return undefined;
+		}
+		const rendered = String(raw);
+		return rendered.length === 0 ? undefined : rendered;
+	}
+	const rendered = renderTemplate(state, value, statePath);
+	if (rendered.length === 0) {
+		assert(field !== "name", `Agent action name in state ${statePath} resolved to an empty string`);
+		return undefined;
+	}
+	return rendered;
+}
+
+function resolveAgentAction(state: MachineState, action: AgentActionAst, statePath: StatePath): ResolvedAgentActionAst {
+	const name = resolveAgentText(state, action.name, statePath, "name") as string;
+	const model = action.model === undefined ? undefined : resolveAgentText(state, action.model, statePath, "model");
+	const thinking =
+		action.thinking === undefined ? undefined : resolveAgentText(state, action.thinking, statePath, "thinking");
+	const { model: _rawModel, thinking: _rawThinking, ...rest } = action;
+	return {
+		...rest,
+		name,
+		...(model === undefined ? {} : { model }),
+		...(thinking === undefined ? {} : { thinking }),
+	};
+}
+
 function agentInvocationForAction(
 	state: MachineState,
 	actionUid: ActionUID,
@@ -1055,11 +1109,12 @@ function agentInvocationForAction(
 	recovery?: PendingAction["lastRetry"],
 ): AgentEffect {
 	const resume = resumeRequestForAction(state, actionUid, id);
+	const resolvedAction = resolveAgentAction(state, action, actionUid.state);
 	return {
 		kind: "agent",
 		id,
 		actionUid,
-		action,
+		action: resolvedAction,
 		sessionId,
 		events: allowedEventsForAction(state.ast, actionUid.state),
 		...(action.reply === undefined ? {} : { reply: action.reply }),
@@ -1320,8 +1375,8 @@ function onReenterForAction(
 	ast: ChartAst,
 	statePath: StatePath,
 ): { policy: OnReenterAst; scope: StatePath } | undefined {
-	const own = nodeAt(ast, statePath);
-	if (own?.kind === "state" && own.action.kind === "agent" && own.action.reentry !== undefined) {
+	const own = actionStateAtMachine(ast, statePath);
+	if (own !== undefined && own.action.kind === "agent" && own.action.reentry !== undefined) {
 		const policy: OnReenterAst =
 			own.action.reentry === "restart" ? "restart" : { kind: "resume", message: own.action.reentry.resume };
 		return { policy, scope: statePath };
@@ -1772,6 +1827,7 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 								type: "actor_created",
 								declaration: effect.declaration.path,
 								occurrence: effect.occurrence,
+								...(effect.key === undefined ? {} : { key: effect.key }),
 								generation: effect.generation,
 								...(effect.owner === undefined ? {} : { owner: effect.owner }),
 								input: effect.input,
@@ -2202,10 +2258,59 @@ function ownerOccurrencesForActor(
 	return [...occurrences];
 }
 
+const ACTOR_MAP_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveMessagingKey(state: MachineState, node: MessagingNode, producerState: StatePath): string | undefined {
+	if (node.key === undefined) {
+		return undefined;
+	}
+	return typeof node.key === "string" ? node.key : renderTemplate(state, node.key, producerState);
+}
+
 function dueActorCreates(state: MachineState): ActorCreateEffect[] {
 	const effects: ActorCreateEffect[] = [];
 	for (const declaration of Object.values(state.ast.actors)) {
 		for (const owner of ownerOccurrencesForActor(state, declaration)) {
+			const scope = owner ?? state.projection.activeLeaves[0] ?? state.ast.initial;
+			if (declaration.kind === "actorMap") {
+				const raw = resolveValueAst(state, declaration.inputValue, scope);
+				if (!isPlainRecord(raw)) {
+					continue;
+				}
+				for (const key of canonicalMapKeys(raw)) {
+					if (!ACTOR_MAP_KEY_PATTERN.test(key)) {
+						continue;
+					}
+					const logicalOccurrence = actorOccurrencePath(declaration, owner, key);
+					const generations = projectedActorEndpoints(state.projection)
+						.filter((actor) => actor.logicalOccurrence === logicalOccurrence)
+						.sort((left, right) => right.generation - left.generation);
+					const latest = generations[0];
+					if (
+						latest !== undefined &&
+						(declaration.owner === undefined || latest.status !== "stopped" || actorOwnerIsClosing(state, latest))
+					) {
+						continue;
+					}
+					const generation = (latest?.generation ?? 0) + 1;
+					const occurrence = actorGenerationPath(logicalOccurrence, generation);
+					effects.push({
+						kind: "actor_create",
+						id: `actor:create:${occurrence}`,
+						declaration,
+						occurrence,
+						key,
+						generation,
+						...(owner === undefined ? {} : { owner }),
+						input: raw[key],
+					});
+				}
+				continue;
+			}
 			const logicalOccurrence = actorOccurrencePath(declaration, owner);
 			const generations = projectedActorEndpoints(state.projection)
 				.filter((actor) => actor.logicalOccurrence === logicalOccurrence)
@@ -2219,7 +2324,6 @@ function dueActorCreates(state: MachineState): ActorCreateEffect[] {
 			}
 			const generation = (latest?.generation ?? 0) + 1;
 			const occurrence = actorGenerationPath(logicalOccurrence, generation);
-			const scope = owner ?? state.projection.activeLeaves[0] ?? state.ast.initial;
 			effects.push({
 				kind: "actor_create",
 				id: `actor:create:${occurrence}`,
@@ -2261,10 +2365,29 @@ function messagingStates(state: MachineState): Array<{ path: StatePath; node: Me
 
 function targetActorForProducer(
 	state: MachineState,
-	declaration: StatePath,
+	node: MessagingNode,
 	producerState: StatePath,
+	memberKey?: string,
 ): ProjectedActorEndpointOccurrence | undefined {
-	const logicalOccurrence = instancePathFor(declaration, producerState);
+	if ("self" in node && node.self === true) {
+		const context = actorContextForState(state.ast, producerState);
+		if (context === undefined) {
+			return undefined;
+		}
+		const selfActor = projectedActorEndpoint(state.projection, context.endpointOccurrence);
+		if (
+			selfActor === undefined ||
+			selfActor.status === "stopped" ||
+			selfActor.status === "failed" ||
+			selfActor.status === "cancelled"
+		) {
+			return undefined;
+		}
+		return selfActor;
+	}
+	const scoped = instancePathFor(node.to, producerState);
+	const base = memberKey === undefined ? scoped : stripLastKey(scoped);
+	const logicalOccurrence = memberKey === undefined ? base : `${base}#${memberKey}`;
 	return projectedActorEndpoints(state.projection)
 		.filter(
 			(actor) =>
@@ -2292,8 +2415,100 @@ function producerMayUseClosingActor(state: MachineState, producerState: StatePat
 }
 
 function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
+	for (const declaration of Object.values(state.ast.actors)) {
+		if (declaration.kind !== "actorMap") {
+			continue;
+		}
+		for (const owner of ownerOccurrencesForActor(state, declaration)) {
+			const scope = owner ?? state.projection.activeLeaves[0] ?? state.ast.initial;
+			const raw = resolveValueAst(state, declaration.inputValue, scope);
+			if (!isPlainRecord(raw)) {
+				return [
+					{
+						kind: "append",
+						id: `failure:actor-map-input:${declaration.path}:${owner ?? "root"}`,
+						records: [
+							{
+								type: "failure_intent",
+								origin: owner ?? declaration.path,
+								error: `actorMap '${declaration.path}' input must resolve to a plain object mapping member keys to actor inputs`,
+								failureKind: "validation",
+							},
+						],
+					},
+				];
+			}
+			for (const key of canonicalMapKeys(raw)) {
+				if (!ACTOR_MAP_KEY_PATTERN.test(key)) {
+					return [
+						{
+							kind: "append",
+							id: `failure:actor-map-key:${declaration.path}:${key}`,
+							records: [
+								{
+									type: "failure_intent",
+									origin: owner ?? declaration.path,
+									error: `actorMap '${declaration.path}' member key '${key}' must match [A-Za-z0-9_-]+`,
+									failureKind: "validation",
+								},
+							],
+						},
+					];
+				}
+			}
+		}
+	}
+	const pendingCreates = dueActorCreates(state);
 	for (const { path, node } of messagingStates(state)) {
-		const target = targetActorForProducer(state, node.to, path);
+		const memberKey = resolveMessagingKey(state, node, path);
+		if (node.key !== undefined && (memberKey === undefined || memberKey.length === 0)) {
+			return [
+				{
+					kind: "append",
+					id: `failure:actor-map-empty-key:${path}`,
+					records: [
+						{
+							type: "failure_intent",
+							origin: path,
+							error: `${node.kind} in ${path} resolved an empty actorMap key`,
+							failureKind: "validation",
+						},
+					],
+				},
+			];
+		}
+		const target = targetActorForProducer(state, node, path, memberKey);
+		if (
+			target === undefined &&
+			node.key !== undefined &&
+			!("self" in node && node.self === true) &&
+			state.ast.actors[node.to]?.kind === "actorMap"
+		) {
+			const stillCreating = pendingCreates.some((create) => create.declaration.path === node.to);
+			if (!stillCreating) {
+				const logicalOccurrence = `${stripLastKey(instancePathFor(node.to, path))}#${memberKey}`;
+				const stoppedMatch = projectedActorEndpoints(state.projection).find(
+					(actor) => actor.logicalOccurrence === logicalOccurrence,
+				);
+				return [
+					{
+						kind: "append",
+						id: `failure:actor-map-target:${path}:${memberKey}`,
+						records: [
+							{
+								type: "failure_intent",
+								origin: path,
+								error:
+									stoppedMatch !== undefined
+										? `${node.kind} in ${path} targets ${stoppedMatch.status} actor ${logicalOccurrence}`
+										: `${node.kind} in ${path} targets unknown key '${memberKey}' in actorMap '${node.to}'`,
+								failureKind: stoppedMatch !== undefined ? "protocol" : "validation",
+							},
+						],
+					},
+				];
+			}
+		}
 		if (
 			target !== undefined &&
 			(target.status === "closing" || target.status === "draining") &&
@@ -2327,7 +2542,11 @@ function dueActorEnqueues(state: MachineState): ActorEnqueueEffect[] {
 		) {
 			continue;
 		}
-		const target = targetActorForProducer(state, node.to, path);
+		const memberKey = resolveMessagingKey(state, node, path);
+		if (node.key !== undefined && (memberKey === undefined || memberKey.length === 0)) {
+			continue;
+		}
+		const target = targetActorForProducer(state, node, path, memberKey);
 		if (target === undefined) {
 			continue;
 		}
@@ -2658,10 +2877,18 @@ function actorOwnerIsClosing(state: MachineState, actor: ProjectedActorEndpointO
 	return leaves.length === 0 || leaves.every((leaf) => nodeAt(state.ast, leaf)?.kind === "final");
 }
 
+function isActorQuiescent(actor: ProjectedActorEndpointOccurrence): boolean {
+	return actor.definition.kind === "actorPool"
+		? (actor as ProjectedActorPoolOccurrence).workers.every((worker) => worker.currentMessageId === undefined)
+		: (actor as ProjectedActorOccurrence).currentMessageId === undefined;
+}
+
 function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 	const appends: RecordAppend[] = [];
 	const enqueueTargets = new Set(dueActorEnqueues(state).map((effect) => effect.occurrence));
-	for (const actor of projectedActorEndpoints(state.projection)) {
+	const pendingCreateOwners = new Set(dueActorCreates(state).map((effect) => effect.owner ?? "__root__"));
+	const endpoints = projectedActorEndpoints(state.projection);
+	for (const actor of endpoints) {
 		if (
 			(actor.status === "idle" || actor.status === "busy") &&
 			actorOwnerIsClosing(state, actor) &&
@@ -2672,13 +2899,39 @@ function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 				id: `actor:closing:${actor.occurrence}`,
 				records: [{ type: "actor_scope", kind: "closing", occurrence: actor.occurrence }],
 			});
+		}
+	}
+	// Stop closing/draining actors only once every live actor in the same owner scope is quiescent
+	// with an empty mailbox and no pending enqueues, so sibling actors can exchange peer-to-peer
+	// messages while the scope drains.
+	const liveByOwner = new Map<string, ProjectedActorEndpointOccurrence[]>();
+	for (const actor of endpoints) {
+		if (actor.status === "stopped" || actor.status === "failed" || actor.status === "cancelled") {
 			continue;
 		}
-		const quiescent =
-			actor.definition.kind === "actorPool"
-				? (actor as ProjectedActorPoolOccurrence).workers.every((worker) => worker.currentMessageId === undefined)
-				: (actor as ProjectedActorOccurrence).currentMessageId === undefined;
-		if ((actor.status === "closing" || actor.status === "draining") && quiescent && actor.mailbox.length === 0) {
+		const scopeKey = actor.owner ?? "__root__";
+		const group = liveByOwner.get(scopeKey);
+		if (group === undefined) {
+			liveByOwner.set(scopeKey, [actor]);
+		} else {
+			group.push(actor);
+		}
+	}
+	for (const [scopeKey, scopeActors] of liveByOwner) {
+		if (pendingCreateOwners.has(scopeKey)) {
+			continue;
+		}
+		const scopeQuiescent = scopeActors.every(
+			(actor) =>
+				(actor.status === "closing" || actor.status === "draining") &&
+				isActorQuiescent(actor) &&
+				actor.mailbox.length === 0 &&
+				!enqueueTargets.has(actor.occurrence),
+		);
+		if (!scopeQuiescent) {
+			continue;
+		}
+		for (const actor of scopeActors) {
 			appends.push({
 				kind: "append",
 				id: `actor:stopped:${actor.occurrence}`,
@@ -2692,10 +2945,16 @@ function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 function actorsTerminalForRun(state: MachineState): boolean {
 	const rootDeclarations = Object.values(state.ast.actors).filter((actor) => actor.owner === undefined);
 	const endpoints = projectedActorEndpoints(state.projection);
+	const scope = state.projection.activeLeaves[0] ?? state.ast.initial;
 	if (
-		rootDeclarations.some(
-			(declaration) => !endpoints.some((actor) => actor.declaration === declaration.path && actor.status === "stopped"),
-		)
+		rootDeclarations.some((declaration) => {
+			const stopped = new Set(
+				endpoints
+					.filter((actor) => actor.declaration === declaration.path && actor.status === "stopped")
+					.map((actor) => actor.logicalOccurrence),
+			);
+			return stopped.size < actorEndpointCountForOwner(state, declaration, scope);
+		})
 	) {
 		return false;
 	}

@@ -137,6 +137,9 @@ export function nearestInstance(
 	const segments = path.split(".");
 	for (let index = segments.length - 1; index >= 0; index--) {
 		const segment = segments[index] ?? "";
+		if (segment.startsWith("@")) {
+			continue;
+		}
 		const hash = segment.indexOf("#");
 		if (hash === -1) {
 			continue;

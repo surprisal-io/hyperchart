@@ -20,7 +20,7 @@ function sortedActorDeclarations(ast: ChartAst): readonly ActorEndpointDeclarati
 }
 
 export function actorDefinitionForEndpoint(declaration: ActorEndpointDeclarationAst): ActorDefinitionAst {
-	return declaration.kind === "actorPool"
+	return declaration.kind === "actorPool" || declaration.kind === "actorMap"
 		? declaration.worker
 		: {
 				input: declaration.input,
@@ -30,8 +30,13 @@ export function actorDefinitionForEndpoint(declaration: ActorEndpointDeclaration
 			};
 }
 
-export function actorOccurrencePath(declaration: ActorEndpointDeclarationAst, ownerOccurrence?: StatePath): StatePath {
-	return ownerOccurrence === undefined ? declaration.path : instancePathFor(declaration.path, ownerOccurrence);
+export function actorOccurrencePath(
+	declaration: ActorEndpointDeclarationAst,
+	ownerOccurrence?: StatePath,
+	mapKey?: string,
+): StatePath {
+	const base = ownerOccurrence === undefined ? declaration.path : instancePathFor(declaration.path, ownerOccurrence);
+	return mapKey === undefined ? base : `${base}#${mapKey}`;
 }
 
 export function actorGenerationPath(logicalOccurrence: StatePath, generation: number): StatePath {

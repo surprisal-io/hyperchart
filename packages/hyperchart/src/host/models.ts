@@ -140,6 +140,8 @@ export interface HyperchartActorMessageDefinitionInfo {
 	to?: string;
 	resolvedTo?: string;
 	targetKind?: "actor" | "self";
+	/** actorMap member key as authored: a literal key or a template preview. */
+	key?: string;
 	event?: string;
 	target?: string;
 	payload?: {
@@ -152,13 +154,15 @@ export interface HyperchartActorMessageDefinitionInfo {
 }
 
 export interface HyperchartActorDeclarationInfo {
-	kind: "actor" | "actorPool";
+	kind: "actor" | "actorPool" | "actorMap";
 	declarationPath: string;
 	ownerPath?: string;
 	definitionSource?: string;
 	inputSchema: HyperchartSchemaInfo;
 	/** Concrete configured placement value/expression; runtime occurrences expose their resolved input separately. */
 	inputValue: unknown;
+	/** Authored source of inputValue; for actorMap it is the member key → input record. */
+	inputSource?: string;
 	protocol: HyperchartActorMessageContractInfo[];
 	initialReceive: string;
 	concurrency?: number;
@@ -265,7 +269,7 @@ export interface HyperchartActorBatchCallInfo {
 }
 
 export interface HyperchartActorOccurrenceInfo {
-	kind: "actor" | "actorPool";
+	kind: "actor" | "actorPool" | "actorMap";
 	declarationPath: string;
 	ownerPath?: string;
 	/** Durable concrete occurrence path for the latest generation. */
@@ -347,6 +351,7 @@ export interface HyperchartRefInfo {
 	key?: string[];
 	item?: string[];
 	actorInput?: string[];
+	actorKey?: string[];
 	messageInput?: string[];
 }
 
@@ -374,6 +379,10 @@ export interface HyperchartRenderedArtifactInfo {
 export type HyperchartVisitInvocationInfo =
 	| {
 			kind: "agent";
+			/** Agent, model, and thinking resolved for this visit; dynamic agent() templates differ per visit. */
+			agent?: string;
+			model?: string;
+			thinking?: string;
 			task?: string;
 			resumeMessage?: string;
 			reads?: HyperchartRenderedArtifactInfo[];
@@ -591,6 +600,8 @@ export interface HyperchartStateInfo {
 		to: string;
 		event?: string;
 		self?: true;
+		/** actorMap member key as authored: a literal key or a template preview. */
+		key?: string;
 		pending?: boolean;
 		messages?: HyperchartActorSentMessageInfo[];
 	};

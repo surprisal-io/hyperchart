@@ -64,7 +64,7 @@ function baseRecord(seqId: number, timestamp = seqId * 1000) {
 describe("React runtime adapter", () => {
 	it("resolves descendant actor messages through lexical map ancestry", () => {
 		expect(
-			actorTargetForInspectorState("projects#a.nested.send", "projects.@editor", [
+			actorTargetForInspectorState("projects#a.nested.send", { to: "projects.@editor" }, [
 				{
 					kind: "actor",
 					declarationPath: "projects.@editor",

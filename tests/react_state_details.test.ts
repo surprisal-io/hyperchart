@@ -430,4 +430,23 @@ describe("StateDetails", () => {
 		expect(markup).not.toContain("Contracts in scope");
 		expect(markup).not.toContain("Reply / result shape");
 	});
+
+	it("renders agent action reentry resume section when state.reentry is set", () => {
+		const agentState: HyperchartStateInfo = {
+			id: "discussion.@participants.work",
+			type: "agent",
+			status: "idle",
+			agent: "delegate",
+			reentry: {
+				mode: "resume",
+				messagePreview: "New inbox event: re-read forum.md",
+			},
+		};
+
+		const markup = renderToStaticMarkup(createElement(StateDetails, { state: agentState, allStates: [agentState] }));
+
+		expect(markup).toContain("Inputs &amp; re-entry");
+		expect(markup).toContain("on re-enter: resume");
+		expect(markup).toContain("New inbox event: re-read forum.md");
+	});
 });

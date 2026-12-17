@@ -167,6 +167,7 @@ export function StateDetails({
 	const isMapState = state.type === "map";
 	const mapOver = isMapState ? state.mapConfig?.over : undefined;
 	const mapOverSchema = isMapState ? state.mapConfig?.overSchema : undefined;
+	const reentry = state.reentry ?? state.onReenter;
 	return (
 		<div className="space-y-3">
 			<div className="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
@@ -460,7 +461,7 @@ export function StateDetails({
 				</Section>
 			)}
 
-			{(mapOver !== undefined || state.inputs?.length || state.onReenter) && (
+			{(mapOver !== undefined || state.inputs?.length || reentry) && (
 				<Section title="Inputs & re-entry" icon={CodeBracketSquareIcon}>
 					{mapOver !== undefined && (
 						<div>
@@ -518,14 +519,14 @@ export function StateDetails({
 							</div>
 						</div>
 					) : null}
-					{state.onReenter && (
+					{reentry && (
 						<div className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-2 text-[11px] text-[var(--text-secondary)]">
 							<div className="mb-1 inline-flex items-center gap-1 font-semibold text-[var(--hc-amber-text)]">
-								<ArrowPathIcon className="h-3 w-3" aria-hidden="true" /> on re-enter: {state.onReenter.mode}
+								<ArrowPathIcon className="h-3 w-3" aria-hidden="true" /> on re-enter: {reentry.mode}
 							</div>
-							{state.onReenter.messagePreview && (
+							{reentry.messagePreview && (
 								<TemplateTextBlock
-									text={state.onReenter.messagePreview}
+									text={reentry.messagePreview}
 									state={state}
 									allStates={allStates}
 									collapsedLines={6}

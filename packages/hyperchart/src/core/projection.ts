@@ -3,7 +3,6 @@ import type {
 	ActionStateAst,
 	ActionUID,
 	ActorEndpointDeclarationAst,
-	ActorDeclarationAst,
 	ActorPoolDeclarationAst,
 	ChartAst,
 	ChartEvent,
@@ -16,7 +15,9 @@ import type {
 	StateAst,
 	StatePath,
 	TransitionAst,
+	ValueAst,
 } from "./types.js";
+import { isInputRef } from "./types.js";
 import type {
 	ActorMessageEnvelope,
 	AgentRecoveryScope,
@@ -126,10 +127,12 @@ export type ProjectedActorOccurrence = {
 	declaration: StatePath;
 	logicalOccurrence: StatePath;
 	occurrence: StatePath;
+	/** Map member key when declaration.kind === "actorMap". */
+	key?: string;
 	generation: number;
 	owner?: StatePath;
 	input: unknown;
-	definition: import("./types.js").ActorDeclarationAst;
+	definition: import("./types.js").ActorDeclarationAst | import("./types.js").ActorMapDeclarationAst;
 	currentState: StatePath;
 	/** FIFO references into BranchProjection.liveActorMessages. */
 	mailbox: string[];
@@ -351,11 +354,14 @@ export function projectBranch(
 						declaration: record.declaration,
 						logicalOccurrence,
 						occurrence: record.occurrence,
+						...(record.key === undefined ? {} : { key: record.key }),
 						generation: record.generation,
 						...(record.owner === undefined ? {} : { owner: record.owner }),
 						input: record.input,
-						definition: record.definition as ActorDeclarationAst,
-						currentState: liveDefinition.initial,
+						definition: record.definition as
+							| import("./types.js").ActorDeclarationAst
+							| import("./types.js").ActorMapDeclarationAst,
+						currentState: actorDefinitionForEndpoint(liveDefinition).initial,
 						mailbox: [],
 						status: "idle",
 					};
@@ -1624,7 +1630,7 @@ function countInProgressMapInstances(projection: BranchProjection, ast: ChartAst
 		list.push(leaf);
 		leavesByKey.set(key, list);
 	}
-	const mapOwnedActorCount = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(mapPath)).length;
+	const mapOwnedDeclarations = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(mapPath));
 	const hasActors = Object.keys(ast.actors).length > 0;
 	let inProgress = 0;
 	for (const [key, leaves] of leavesByKey) {
@@ -1640,7 +1646,11 @@ function countInProgressMapInstances(projection: BranchProjection, ast: ChartAst
 			const actors = projectedActorEndpoints(projection).filter(
 				(actor) => actor.owner !== undefined && underScope(actor.owner, instancePath),
 			);
-			if (actors.length < mapOwnedActorCount || actors.some((actor) => actor.status !== "stopped")) {
+			const expectedActors = mapOwnedDeclarations.reduce(
+				(count, declaration) => count + actorEndpointCountForOwner({ ast, projection }, declaration, instancePath),
+				0,
+			);
+			if (actors.length < expectedActors || actors.some((actor) => actor.status !== "stopped")) {
 				inProgress++;
 			}
 		}
@@ -1699,7 +1709,12 @@ function findCompletedParallel(
 			(actor) => actor.owner !== undefined && underScope(actor.owner, path),
 		);
 		const mapOwnedDeclarations = Object.values(ast.actors).filter((actor) => actor.owner === templatePath(path));
-		const expectedActors = mapOwnedDeclarations.length * Object.keys(projection.spawns[path] ?? {}).length;
+		let expectedActors = 0;
+		for (const key of Object.keys(projection.spawns[path] ?? {})) {
+			for (const declaration of mapOwnedDeclarations) {
+				expectedActors += actorEndpointCountForOwner({ ast, projection }, declaration, `${path}#${key}`);
+			}
+		}
 		return actors.length >= expectedActors && actors.every((actor) => actor.status === "stopped");
 	});
 }
@@ -1733,6 +1748,41 @@ function findCompletedCompound(
 		}
 	}
 	return candidates.sort((left, right) => right.path.length - left.path.length)[0];
+}
+
+/**
+ * Endpoints one actor declaration places in one owner occurrence (`scope` resolves its input):
+ * one for actor and actorPool, one per resolved member key for actorMap, so an empty actorMap
+ * places none. An actorMap input that is not a key → input record still counts as one endpoint;
+ * the machine records an admission failure for it, so its scope must not join meanwhile.
+ */
+export function actorEndpointCountForOwner(
+	state: RefResolutionState,
+	declaration: ActorEndpointDeclarationAst,
+	scope: StatePath,
+): number {
+	if (declaration.kind !== "actorMap") {
+		return 1;
+	}
+	const members = resolveActorInputValue(state, declaration.inputValue, scope);
+	return typeof members === "object" && members !== null && !Array.isArray(members)
+		? canonicalMapKeys(members as Record<string, unknown>).length
+		: 1;
+}
+
+function resolveActorInputValue(state: RefResolutionState, value: ValueAst, scope: StatePath): unknown {
+	if (value === null || typeof value !== "object") {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.map((entry) => resolveActorInputValue(state, entry, scope));
+	}
+	if (isInputRef(value)) {
+		return resolveRef(state, value, scope);
+	}
+	return Object.fromEntries(
+		Object.entries(value).map(([key, entry]) => [key, resolveActorInputValue(state, entry, scope)]),
+	);
 }
 
 type ActorCreatedRecord = Extract<DurableLogRecord, { type: "actor_created" }>;
@@ -1795,10 +1845,18 @@ function assertActorCreated(
 			`Actor creation ${record.occurrence} targets an owner occurrence that is not active`,
 		);
 	}
+	if (liveDefinition.kind === "actorMap") {
+		assert(
+			typeof record.key === "string" && record.key.length > 0 && /^[A-Za-z0-9_-]+$/.test(record.key),
+			`Actor creation ${record.occurrence} for actorMap requires a valid member key`,
+		);
+	} else {
+		assert(record.key === undefined, `Actor creation ${record.occurrence} has unexpected member key`);
+	}
 	const logicalOccurrence = actorLogicalOccurrencePath(record.occurrence, record.generation);
 	assert.equal(
 		logicalOccurrence,
-		actorOccurrencePath(record.definition, record.owner),
+		actorOccurrencePath(record.definition, record.owner, record.key),
 		`Actor creation ${record.occurrence} has mismatched logical occurrence provenance`,
 	);
 	assert.equal(
@@ -2146,6 +2204,7 @@ export function resolveRef(
 	ref: InputRef,
 	stateId: StatePath,
 	context = "Template",
+	optional = false,
 ): unknown {
 	if (ref.kind === "currentVersion") {
 		const pin = state.projection.artifactPins[ref.path];
@@ -2163,7 +2222,13 @@ export function resolveRef(
 			: (actor as ProjectedActorPoolOccurrence).workers[actorContext.workerIndex];
 	if (ref.kind === "actorInput") {
 		assert(actor !== undefined, `${context} in state ${stateId}: actorInput() used outside an actor`);
-		return selectRefPath(actor.input, ref.path, ref, stateId, context);
+		return selectRefPath(actor.input, ref.path, ref, stateId, context, optional);
+	}
+	if (ref.kind === "actorKey") {
+		assert(actor !== undefined, `${context} in state ${stateId}: actorKey() used outside an actor`);
+		const memberKey = "key" in actor ? actor.key : undefined;
+		assert(memberKey !== undefined, `${context} in state ${stateId}: actorKey() used outside an actorMap`);
+		return memberKey;
 	}
 	if (ref.kind === "messageInput") {
 		const message = actor === undefined ? undefined : projectedActorCurrentMessage(state.projection, actor, worker);
@@ -2171,11 +2236,14 @@ export function resolveRef(
 			message !== undefined && message.event === ref.message,
 			`${context} in state ${stateId}: messageInput('${ref.message}') does not match the current message`,
 		);
-		return selectRefPath(message.input, ref.path, ref, stateId, context);
+		return selectRefPath(message.input, ref.path, ref, stateId, context, optional);
 	}
 	if (ref.kind === "arg") {
 		const args = state.projection.args;
 		if (args === undefined || !(ref.name in args)) {
+			if (optional) {
+				return undefined;
+			}
 			throw new Error(`${context} in state ${stateId}: no argument '${ref.name}'`);
 		}
 		return args[ref.name];
@@ -2186,9 +2254,12 @@ export function resolveRef(
 	if (ref.kind === "input") {
 		const slot = inputSlotFor(state, ref.name, stateId);
 		if (slot === undefined || !(ref.name in slot.values)) {
+			if (optional) {
+				return undefined;
+			}
 			throw new Error(`${context} in state ${stateId}: no input '${ref.name}'`);
 		}
-		return selectRefPath(slot.values[ref.name], ref.path, ref, stateId, context);
+		return selectRefPath(slot.values[ref.name], ref.path, ref, stateId, context, optional);
 	}
 	if (ref.kind === "key" || ref.kind === "item") {
 		const instance = nearestInstance(stateId, ref.map);
@@ -2203,7 +2274,7 @@ export function resolveRef(
 		if (ref.kind === "key") {
 			return occurrenceInput?.key ?? instance.key;
 		}
-		return selectRefPath(occurrenceInput?.item ?? instances[instance.key], ref.path, ref, stateId, context);
+		return selectRefPath(occurrenceInput?.item ?? instances[instance.key], ref.path, ref, stateId, context, optional);
 	}
 	const resultKey =
 		actorContext === undefined
@@ -2212,7 +2283,7 @@ export function resolveRef(
 	if (!(resultKey in state.projection.results)) {
 		throw new Error(`${context} in state ${stateId}: no result for state ${resultKey}`);
 	}
-	return selectRefPath(state.projection.results[resultKey], ref.path, ref, stateId, context);
+	return selectRefPath(state.projection.results[resultKey], ref.path, ref, stateId, context, optional);
 }
 
 function resolveVisitRef(
@@ -2267,6 +2338,7 @@ function selectRefPath(
 	ref: InputRef,
 	stateId: StatePath,
 	context: string,
+	optional = false,
 ): unknown {
 	if (path === undefined) {
 		return value;
@@ -2274,6 +2346,9 @@ function selectRefPath(
 	let current = value;
 	for (const segment of path.split(".")) {
 		if (typeof current !== "object" || current === null || !(segment in current)) {
+			if (optional) {
+				return undefined;
+			}
 			throw new Error(`${context} in state ${stateId}: ${refLabel(ref)} has no '${path}'`);
 		}
 		current = (current as Record<string, unknown>)[segment];
@@ -2299,6 +2374,8 @@ function refLabel(ref: InputRef): string {
 			return `visit${ref.state === undefined ? "" : ` of '${ref.state}'`}`;
 		case "actorInput":
 			return `actor input${ref.path === undefined ? "" : ` at '${ref.path}'`}`;
+		case "actorKey":
+			return "actor key";
 		case "messageInput":
 			return `message '${ref.message}' input${ref.path === undefined ? "" : ` at '${ref.path}'`}`;
 	}

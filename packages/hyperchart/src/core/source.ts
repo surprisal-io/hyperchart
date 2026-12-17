@@ -224,7 +224,7 @@ function actorsDsl(
 }
 
 function actorDefinition(actor: ActorEndpointDeclarationAst): ActorDefinitionAst {
-	return actor.kind === "actorPool"
+	return actor.kind === "actorPool" || actor.kind === "actorMap"
 		? actor.worker
 		: { input: actor.input, protocol: actor.protocol, initial: actor.initial, states: actor.states };
 }
@@ -264,7 +264,9 @@ function actorDeclarationDsl(
 					["concurrency", String(actor.concurrency)],
 					["worker", worker],
 				])})`
-			: worker;
+			: actor.kind === "actorMap"
+				? `actorMap(${worker})`
+				: worker;
 	return `${template}(${hyperchartValueSource(actor.inputValue)})`;
 }
 
@@ -282,6 +284,7 @@ function actorStateDsl(state: ActorWorkflowStateAst, actorBindings: ReadonlyMap<
 	if (state.kind === "send") {
 		return `send(${objectDsl([
 			["to", state.self === true ? "self()" : (actorBindings.get(state.to) ?? stringDsl(state.to))],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["input", hyperchartValueSource(state.input)],
 			["target", stringDsl(state.target)],
@@ -290,6 +293,7 @@ function actorStateDsl(state: ActorWorkflowStateAst, actorBindings: ReadonlyMap<
 	if (state.kind === "sendBatch") {
 		return `sendBatch(${objectDsl([
 			["to", state.self === true ? "self()" : (actorBindings.get(state.to) ?? stringDsl(state.to))],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["inputs", hyperchartValueSource(state.inputs)],
 			["target", stringDsl(state.target)],
@@ -298,6 +302,7 @@ function actorStateDsl(state: ActorWorkflowStateAst, actorBindings: ReadonlyMap<
 	if (state.kind === "call") {
 		return `call(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["input", hyperchartValueSource(state.input)],
 			["target", state.target === undefined ? undefined : stringDsl(state.target)],
@@ -307,6 +312,7 @@ function actorStateDsl(state: ActorWorkflowStateAst, actorBindings: ReadonlyMap<
 	if (state.kind === "callBatch") {
 		return `callBatch(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["inputs", hyperchartValueSource(state.inputs)],
 			["target", stringDsl(state.target)],
@@ -392,6 +398,7 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 	if (state.kind === "send") {
 		return `send(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["input", hyperchartValueSource(state.input)],
 			["target", stringDsl(state.target)],
@@ -400,6 +407,7 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 	if (state.kind === "sendBatch") {
 		return `sendBatch(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["inputs", hyperchartValueSource(state.inputs)],
 			["target", stringDsl(state.target)],
@@ -408,6 +416,7 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 	if (state.kind === "call") {
 		return `call(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["input", hyperchartValueSource(state.input)],
 			["target", state.target === undefined ? undefined : stringDsl(state.target)],
@@ -417,6 +426,7 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 	if (state.kind === "callBatch") {
 		return `callBatch(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["inputs", hyperchartValueSource(state.inputs)],
 			["target", stringDsl(state.target)],
@@ -465,14 +475,18 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 	])})`;
 }
 
+function agentTextDsl(value: string | TemplateAst): string {
+	return typeof value === "string" ? stringDsl(value) : (templateDsl(value) ?? stringDsl(""));
+}
+
 function actionDsl(action: StateActionAst): string {
 	if (action.kind === "agent") {
 		const options = objectDsl([
 			["task", templateDsl(action.task)],
 			["artifacts", artifactsDsl(action.artifacts)],
 			["reads", readsDsl(action.reads)],
-			["model", action.model === undefined ? undefined : stringDsl(action.model)],
-			["thinking", action.thinking === undefined ? undefined : stringDsl(action.thinking)],
+			["model", action.model === undefined ? undefined : agentTextDsl(action.model)],
+			["thinking", action.thinking === undefined ? undefined : agentTextDsl(action.thinking)],
 			["tools", action.tools === undefined ? undefined : arrayDsl(action.tools.map(stringDsl))],
 			["reply", action.reply === undefined ? undefined : schemaDsl(action.reply)],
 			["onFail", recoveryPolicyDsl(action.onFail)],
@@ -494,7 +508,7 @@ function actionDsl(action: StateActionAst): string {
 						: objectDsl([["resume", templateDsl(action.reentry.resume)]]),
 			],
 		]);
-		return options === "{}" ? `agent(${stringDsl(action.name)})` : `agent(${stringDsl(action.name)}, ${options})`;
+		return options === "{}" ? `agent(${agentTextDsl(action.name)})` : `agent(${agentTextDsl(action.name)}, ${options})`;
 	}
 	if (action.kind === "script") {
 		return scriptDsl(action);
@@ -671,6 +685,8 @@ function inputRefDslBase(ref: InputRef): string {
 			return ref.path === undefined ? "item()" : `item(${stringDsl(ref.path)})`;
 		case "actorInput":
 			return ref.path === undefined ? "actorInput()" : `actorInput(${stringDsl(ref.path)})`;
+		case "actorKey":
+			return "actorKey()";
 		case "messageInput":
 			return ref.path === undefined
 				? `messageInput(${stringDsl(ref.message)})`
