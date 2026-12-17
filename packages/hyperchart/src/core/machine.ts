@@ -2876,10 +2876,18 @@ function actorOwnerIsClosing(state: MachineState, actor: ProjectedActorEndpointO
 	return leaves.length === 0 || leaves.every((leaf) => nodeAt(state.ast, leaf)?.kind === "final");
 }
 
+function isActorQuiescent(actor: ProjectedActorEndpointOccurrence): boolean {
+	return actor.definition.kind === "actorPool"
+		? (actor as ProjectedActorPoolOccurrence).workers.every((worker) => worker.currentMessageId === undefined)
+		: (actor as ProjectedActorOccurrence).currentMessageId === undefined;
+}
+
 function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 	const appends: RecordAppend[] = [];
 	const enqueueTargets = new Set(dueActorEnqueues(state).map((effect) => effect.occurrence));
-	for (const actor of projectedActorEndpoints(state.projection)) {
+	const pendingCreateOwners = new Set(dueActorCreates(state).map((effect) => effect.owner ?? "__root__"));
+	const endpoints = projectedActorEndpoints(state.projection);
+	for (const actor of endpoints) {
 		if (
 			(actor.status === "idle" || actor.status === "busy") &&
 			actorOwnerIsClosing(state, actor) &&
@@ -2890,13 +2898,39 @@ function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 				id: `actor:closing:${actor.occurrence}`,
 				records: [{ type: "actor_scope", kind: "closing", occurrence: actor.occurrence }],
 			});
+		}
+	}
+	// Stop closing/draining actors only once every live actor in the same owner scope is quiescent
+	// with an empty mailbox and no pending enqueues, so sibling actors can exchange peer-to-peer
+	// messages while the scope drains.
+	const liveByOwner = new Map<string, ProjectedActorEndpointOccurrence[]>();
+	for (const actor of endpoints) {
+		if (actor.status === "stopped" || actor.status === "failed" || actor.status === "cancelled") {
 			continue;
 		}
-		const quiescent =
-			actor.definition.kind === "actorPool"
-				? (actor as ProjectedActorPoolOccurrence).workers.every((worker) => worker.currentMessageId === undefined)
-				: (actor as ProjectedActorOccurrence).currentMessageId === undefined;
-		if ((actor.status === "closing" || actor.status === "draining") && quiescent && actor.mailbox.length === 0) {
+		const scopeKey = actor.owner ?? "__root__";
+		const group = liveByOwner.get(scopeKey);
+		if (group === undefined) {
+			liveByOwner.set(scopeKey, [actor]);
+		} else {
+			group.push(actor);
+		}
+	}
+	for (const [scopeKey, scopeActors] of liveByOwner) {
+		if (pendingCreateOwners.has(scopeKey)) {
+			continue;
+		}
+		const scopeQuiescent = scopeActors.every(
+			(actor) =>
+				(actor.status === "closing" || actor.status === "draining") &&
+				isActorQuiescent(actor) &&
+				actor.mailbox.length === 0 &&
+				!enqueueTargets.has(actor.occurrence),
+		);
+		if (!scopeQuiescent) {
+			continue;
+		}
+		for (const actor of scopeActors) {
 			appends.push({
 				kind: "append",
 				id: `actor:stopped:${actor.occurrence}`,

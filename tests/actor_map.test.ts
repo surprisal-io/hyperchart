@@ -9,6 +9,7 @@ import {
 	arg,
 	call,
 	chart,
+	compound,
 	createBranchProjection,
 	explainReplay,
 	final,
@@ -55,7 +56,9 @@ class ActorMapRuntime implements Runtime {
 	constructor(
 		readonly ast: ReturnType<typeof parsed>,
 		args: Readonly<Record<string, unknown>>,
-		private readonly onAgent: (effect: AgentEffect) => { type: string; output?: unknown },
+		private readonly onAgent: (
+			effect: AgentEffect,
+		) => { type: string; output?: unknown } | Promise<{ type: string; output?: unknown }>,
 	) {
 		this.initialArgs = args;
 	}
@@ -87,12 +90,22 @@ class ActorMapRuntime implements Runtime {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "reply", ok: true });
 			} else if (effect.kind === "agent") {
 				this.dispatchedAgents.push(effect);
-				const event = this.onAgent(effect);
-				this.queue.send({
-					kind: "agent",
-					effectId: effect.id,
-					outcome: { kind: "completed", event },
-				});
+				const result = this.onAgent(effect);
+				if (result instanceof Promise) {
+					void result.then((event) => {
+						this.queue.send({
+							kind: "agent",
+							effectId: effect.id,
+							outcome: { kind: "completed", event },
+						});
+					});
+				} else {
+					this.queue.send({
+						kind: "agent",
+						effectId: effect.id,
+						outcome: { kind: "completed", event: result },
+					});
+				}
 			}
 		}
 	}
@@ -479,5 +492,218 @@ describe("actorMap and parametrized agent()", () => {
 		if (!keyOutsideMap.ok) {
 			expect(keyOutsideMap.diagnostics.some((d) => d.code === "ACTOR_KEY_OUTSIDE_MAP")).toBe(true);
 		}
+	});
+
+	it("drains sibling actors in a compound scope until all are quiescent (peer-to-peer DMs without SYNC)", async () => {
+		const ParticipantConfig = z.object({
+			agent: z.string(),
+			model: z.string().optional(),
+		});
+		const InboxMsg = z.discriminatedUnion("kind", [
+			z.object({ kind: z.literal("start"), topic: z.string() }),
+			z.object({ kind: z.literal("dm"), from: z.string(), text: z.string() }),
+			z.object({ kind: z.literal("tick") }),
+		]);
+		const ParticipantProtocol = protocol({
+			INBOX: message({ input: InboxMsg }),
+		});
+		const DmOut = z.object({ dmTo: z.string(), dmText: z.string() });
+		const EmptyOut = z.object({});
+
+		const r = refs<
+			{ topic: string; participants: Record<string, z.infer<typeof ParticipantConfig>> },
+			Record<string, never>,
+			Record<string, never>,
+			{ "discussion.kickoff": z.infer<typeof ParticipantConfig> },
+			Record<string, never>,
+			{ participants: typeof ParticipantProtocol }
+		>();
+		const participantsRef = r.actorRef("participants");
+
+		const Participant = actor({
+			input: ParticipantConfig,
+			protocol: ParticipantProtocol,
+			initial: "idle",
+			states: {
+				idle: receive({
+					on: {
+						INBOX: "work",
+					},
+				}),
+				work: {
+					kind: "state",
+					reentry: { resume: "same_session" },
+					action: agent(actorInput("agent"), {
+						model: actorInput("model"),
+						task: t`Actor ${actorKey()} received ${messageInput("INBOX", "kind")}`,
+					}),
+					transitions: {
+						SEND_DM: { target: "send_dm", payload: DmOut },
+						TICK_SELF: { target: "tick_self", payload: EmptyOut },
+						IDLE: { target: "done_inbox", payload: EmptyOut },
+					},
+				},
+				send_dm: send({
+					to: participantsRef,
+					key: result("work", "dmTo"),
+					event: "INBOX",
+					input: {
+						kind: "dm" as const,
+						from: actorKey(),
+						text: result("work", "dmText"),
+					},
+					target: "done_inbox",
+				}),
+				tick_self: send({
+					to: self(),
+					event: "INBOX",
+					input: { kind: "tick" as const },
+					target: "done_inbox",
+				}),
+				done_inbox: reply({ target: "idle" }),
+			},
+		});
+
+		const ast = parsed(
+			r.chart({
+				kind: "chart",
+				id: "brainstorm-scope-drain",
+				initial: "discussion",
+				states: {
+					discussion: compound({
+						actors: {
+							participants: actorMap(Participant)(r.arg("participants")),
+						},
+						initial: "kickoff",
+						onDone: "synthesize",
+						states: {
+							kickoff: map({
+								over: r.arg("participants"),
+								initial: "send_start",
+								onDone: "done",
+								states: {
+									send_start: send({
+										to: participantsRef,
+										key: key(),
+										event: "INBOX",
+										input: { kind: "start" as const, topic: r.arg("topic") },
+										target: "sent",
+									}),
+									sent: final(),
+								},
+							}),
+							done: final(),
+						},
+					}),
+					synthesize: {
+						kind: "state",
+						action: agent("synthesizer", { task: "Synthesize" }),
+						transitions: {
+							DONE: "done",
+						},
+					},
+					done: final(),
+				},
+			}),
+		);
+
+		const counts = new Map<string, number>();
+		const transcript: string[] = [];
+		let releaseSkepticDm!: () => void;
+		const skepticHold = new Promise<void>((resolve) => {
+			releaseSkepticDm = resolve;
+		});
+
+		const runtime = new ActorMapRuntime(
+			ast,
+			{
+				topic: "scope-wide-drain",
+				participants: {
+					architect: { agent: "a", model: "m-arch" },
+					skeptic: { agent: "s", model: "m-skeptic" },
+					designer: { agent: "d", model: "m-design" },
+				},
+			},
+			async (effect) => {
+				const statePath = effect.actionUid.state;
+				const n = (counts.get(statePath) ?? 0) + 1;
+				counts.set(statePath, n);
+				transcript.push(`${statePath}#${n}`);
+
+				// architect finishes first and goes quiescent while skeptic is still busy,
+				// then releases skeptic to DM architect back during scope drain.
+				if (statePath === "discussion.@participants#architect.work" && n === 1) {
+					setTimeout(() => releaseSkepticDm(), 15);
+					return { type: "SEND_DM", output: { dmTo: "skeptic", dmText: "ping" } };
+				}
+				if (statePath === "discussion.@participants#skeptic.work" && n === 2) {
+					await skepticHold;
+					return { type: "SEND_DM", output: { dmTo: "architect", dmText: "pong" } };
+				}
+				if (statePath === "discussion.@participants#designer.work" && n === 1) {
+					return { type: "TICK_SELF", output: {} };
+				}
+				if (statePath === "synthesize") {
+					return { type: "DONE" };
+				}
+				return { type: "IDLE", output: {} };
+			},
+		);
+
+		const finished = await loop(runtime);
+		if (finished.projection.failure) {
+			throw new Error(`Unexpected failure: ${JSON.stringify(finished.projection.failure)}`);
+		}
+		expect(finished.projection.activeLeaves).toEqual(["done"]);
+
+		// Every participant handled its full peer-to-peer / self-tick sequence during built-in drain.
+		expect(counts.get("discussion.@participants#architect.work")).toBe(2);
+		expect(counts.get("discussion.@participants#skeptic.work")).toBe(2);
+		expect(counts.get("discussion.@participants#designer.work")).toBe(2);
+		expect(counts.get("synthesize")).toBe(1);
+
+		// All three participants stopped strictly before synthesize ran.
+		const stoppedRecords = runtime.records.filter(
+			(record) => record.type === "actor_scope" && record.kind === "stopped",
+		);
+		expect(stoppedRecords.map((r) => (r.type === "actor_scope" ? r.occurrence : "")).sort()).toEqual([
+			"discussion.@participants#architect",
+			"discussion.@participants#designer",
+			"discussion.@participants#skeptic",
+		]);
+		const lastStoppedSeq = Math.max(...stoppedRecords.map((r) => r.seqId));
+		const synthesizeStart = runtime.records.find(
+			(record) => record.type === "state_action" && record.kind === "invoke" && record.actionUid.state === "synthesize",
+		);
+		assert(synthesizeStart !== undefined, "expected synthesize state_action invoke");
+		expect(synthesizeStart.seqId).toBeGreaterThan(lastStoppedSeq);
+
+		// Verify architect stayed alive while quiescent during drain until skeptic's DM arrived and settled.
+		const architectSettled = runtime.records.filter(
+			(record) =>
+				record.type === "actor_message" &&
+				record.kind === "settled" &&
+				record.occurrence === "discussion.@participants#architect",
+		);
+		expect(architectSettled).toHaveLength(2);
+		const architectStopped = stoppedRecords.find(
+			(record) => record.type === "actor_scope" && record.occurrence === "discussion.@participants#architect",
+		);
+		const secondSettled = architectSettled[1];
+		assert(
+			architectStopped !== undefined && secondSettled !== undefined,
+			"expected architect stopped & settled records",
+		);
+		expect(architectStopped.seqId).toBeGreaterThan(secondSettled.seqId);
+
+		// Clean journal replay and zero stale/broken records.
+		const skipped: unknown[] = [];
+		const replayed = projectBranch(createBranchProjection(ast), ast, runtime.records, [], skipped as never);
+		expect(skipped).toEqual([]);
+		expect(replayed.activeLeaves).toEqual(["done"]);
+		const replayInfo = explainReplay(ast, runtime.records);
+		expect(replayInfo.broken).toBeUndefined();
+		expect(replayInfo.stale).toEqual([]);
+		expect(replayInfo.skipped).toEqual([]);
 	});
 });
