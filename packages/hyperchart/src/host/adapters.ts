@@ -27,7 +27,7 @@ import {
 	type ProjectionSkippedRecord,
 } from "../core/projection.js";
 import type { ActionUID, ChartAst, ChartEvent, StatePath } from "../core/types.js";
-import { actorDefinitionForEndpoint, actorPoolWorkerOccurrencePath } from "../core/actors.js";
+import { actorDefinitionForEndpoint, actorNodeAt, actorPoolWorkerOccurrencePath } from "../core/actors.js";
 import {
 	instancePathFor,
 	nearestInstance,
@@ -512,7 +512,7 @@ export function hyperchartRunFromRuntime(
 					? [{ state: statePath.slice(worker.occurrence.length + 1), value }]
 					: [],
 			);
-			const workerCurrent = projectedActorCurrentMessage(projection, pool!, worker);
+			const workerCurrent = projectedActorCurrentMessage(projection, actor, worker);
 			const workerMessages = messagesFor(actor)
 				.filter((message) => message.workerIndex === worker.index && message.messageId !== workerCurrent?.messageId)
 				.map((message) => messageInfo(actor, message));
@@ -649,7 +649,11 @@ export function hyperchartRunFromRuntime(
 		const actorGenerations =
 			actorGenerationsByLogicalOccurrence.get(occurrence.logicalPath ?? occurrence.occurrencePath) ?? [];
 		return templateStates.map((templateState) => {
-			const localState = templateState.actorInternal?.localState;
+			const internal = templateState.actorInternal;
+			if (internal === undefined) {
+				return templateState;
+			}
+			const { localState } = internal;
 			const internalLocalPath = occurrence.kind === "actorPool" ? `$worker.${localState}` : localState;
 			const materializeTarget = (target: string) => {
 				const prefix = `${occurrence.declarationPath}.`;
@@ -663,7 +667,7 @@ export function hyperchartRunFromRuntime(
 						scopeParentId: occurrenceId,
 						runtimeStatePath: `${candidate.occurrence}.${internalLocalPath}`,
 						actorInternal: {
-							...templateState.actorInternal!,
+							...internal,
 							occurrencePath: candidate.occurrence,
 							logicalOccurrencePath: candidate.logicalOccurrence,
 							generation: candidate.generation,
@@ -673,6 +677,15 @@ export function hyperchartRunFromRuntime(
 							(staticRun.actorDeclarations?.find((actor) => actor.declarationPath === occurrence.declarationPath)
 								?.initialReceive ?? ""),
 						status: "pending",
+						...(templateState.readArtifacts === undefined
+							? {}
+							: {
+									readArtifacts: templateState.readArtifacts.map((artifact) =>
+										artifact.sourceState === undefined
+											? artifact
+											: { ...artifact, sourceState: materializeTarget(artifact.sourceState) },
+									),
+								}),
 						...(templateState.transitions === undefined
 							? {}
 							: {
@@ -691,13 +704,13 @@ export function hyperchartRunFromRuntime(
 				state: materializeGeneration(candidate),
 			}));
 			const latest = generationStates.at(-1);
-			if (latest === undefined) {
+			if (latest?.state.actorInternal === undefined) {
 				return templateState;
 			}
 			return {
 				...latest.state,
 				actorInternal: {
-					...latest.state.actorInternal!,
+					...latest.state.actorInternal,
 					generations: generationStates.map(({ candidate, state }) => ({
 						occurrencePath: candidate.occurrence,
 						logicalPath: candidate.logicalOccurrence,
@@ -989,6 +1002,7 @@ function stateFromInspectState(
 }
 
 type StateRuntimeFacts = {
+	lastSeqId?: number;
 	invokedAt?: number;
 	completedAt?: number;
 	completedEvent?: ChartEvent;
@@ -1487,10 +1501,16 @@ function runtimeFacts(
 	for (const pending of projection.pendingActions) {
 		pendingByState.set(pending.actionUid.state, pending);
 	}
+	const factsAt = (path: StatePath, seqId: number) => {
+		const facts = byState.get(path) ?? {};
+		facts.lastSeqId = seqId;
+		byState.set(path, facts);
+		return facts;
+	};
 	for (const record of records) {
 		if (record.type === "completion" && record.kind === "notified" && !skippedRecords.has(record)) {
 			const stateId = record.source.actionUid.state;
-			const facts = byState.get(stateId) ?? {};
+			const facts = factsAt(stateId, record.seqId);
 			facts.completionPublication = {
 				seqId: record.seqId,
 				timestamp: record.timestamp,
@@ -1498,7 +1518,6 @@ function runtimeFacts(
 				event: record.event,
 				payload: record.payload,
 			};
-			byState.set(stateId, facts);
 			continue;
 		}
 		if (record.type === "actor_created" && record.owner !== undefined && !skippedRecords.has(record)) {
@@ -1516,17 +1535,16 @@ function runtimeFacts(
 			const message = messagesByOccurrence
 				.get(record.occurrence)
 				?.find((candidate) => candidate.messageId === record.messageId);
-			const facts = byState.get(record.receiveState) ?? {};
+			const facts = factsAt(record.receiveState, record.seqId);
 			facts.invokedAt ??= record.timestamp;
 			facts.completedAt = record.timestamp;
 			facts.completedEvent = { type: message?.event ?? "ACCEPTED" };
 			facts.attempts = (facts.attempts ?? 0) + 1;
-			byState.set(record.receiveState, facts);
 			continue;
 		}
 		if (record.type === "actor_messages_enqueued" && !skippedRecords.has(record)) {
 			const stateId = record.source.producerState;
-			const facts = byState.get(stateId) ?? {};
+			const facts = factsAt(stateId, record.seqId);
 			const actor = projectedActorEndpoint(projection, record.occurrence);
 			facts.actorMessages = [
 				...(facts.actorMessages ?? []),
@@ -1554,25 +1572,36 @@ function runtimeFacts(
 				delete facts.completedAt;
 				delete facts.completedEvent;
 			}
-			byState.set(stateId, facts);
 			continue;
 		}
 		if (
 			(record.type === "actor_call_resolved" || record.type === "actor_batch_call_resolved") &&
 			!skippedRecords.has(record)
 		) {
-			const facts = byState.get(record.callerState) ?? {};
+			const facts = factsAt(record.callerState, record.seqId);
 			facts.completedAt = record.timestamp;
 			facts.completedEvent = {
 				type: record.type === "actor_call_resolved" ? (record.replyEvent ?? "ACTOR_REPLY") : "ACTOR_REPLY",
 				...(record.type === "actor_call_resolved" && Object.hasOwn(record, "output") ? { output: record.output } : {}),
 			};
-			byState.set(record.callerState, facts);
+			continue;
+		}
+		if (
+			(record.type === "state_timer" || (record.type === "state_action" && record.kind === "timer_fired")) &&
+			!skippedRecords.has(record)
+		) {
+			const stateId = record.type === "state_timer" ? record.state : record.actionUid.state;
+			const node = nodeAt(ast, stateId) ?? actorNodeAt(ast, stateId);
+			if ((node?.kind === "state" || node?.kind === "compound") && node.after !== undefined) {
+				const facts = factsAt(stateId, record.seqId);
+				facts.completedAt = record.timestamp;
+				facts.completedEvent = { type: `after:${node.after.delayMs}ms` };
+			}
 			continue;
 		}
 		if (record.type === "failure_intent") {
 			const stateId = record.origin;
-			const facts = byState.get(stateId) ?? {};
+			const facts = factsAt(stateId, record.seqId);
 			facts.completedAt = record.timestamp;
 			facts.completedEvent = { type: "FAILED", error: record.error };
 			appendIssue(
@@ -1580,7 +1609,6 @@ function runtimeFacts(
 				stateId,
 				failedActionIssue(stateId, { type: "FAILED", error: record.error }, record.seqId, record.timestamp),
 			);
-			byState.set(stateId, facts);
 			continue;
 		}
 		if (
@@ -1589,17 +1617,16 @@ function runtimeFacts(
 			!skippedRecords.has(record)
 		) {
 			const stateId = record.actionUid.state;
-			const facts = byState.get(stateId) ?? {};
+			const facts = factsAt(stateId, record.seqId);
 			facts.completedAt = record.timestamp;
 			facts.completedEvent = record.event;
-			byState.set(stateId, facts);
 			continue;
 		}
 		if (record.type !== "state_action" || skippedRecords.has(record)) {
 			continue;
 		}
 		const stateId = record.actionUid.state;
-		const facts = byState.get(stateId) ?? {};
+		const facts = factsAt(stateId, record.seqId);
 		if (record.kind === "invoke") {
 			validationPolicies.set(
 				actionUidKey(record.actionUid),
@@ -1649,7 +1676,6 @@ function runtimeFacts(
 				});
 			}
 		}
-		byState.set(stateId, facts);
 	}
 	for (const [path, state] of Object.entries(ast.states)) {
 		if (state.kind !== "state") {
@@ -2515,6 +2541,39 @@ function runtimeMapItemInfo(
 	};
 }
 
+// Pool states have one Inspector node per local state, not per concrete worker.
+// Keep the occurrence (including map key and generation) when grouping worker paths.
+function poolStateFacts(paths: StatePath[], runtime: RuntimeFacts): StateRuntimeFacts | undefined {
+	const workers = paths.flatMap((path) => runtime.byState.get(path) ?? []);
+	if (workers.length <= 1) {
+		return workers[0];
+	}
+	const latest =
+		workers.find((facts) => facts.completedEvent?.type === "FAILED") ??
+		workers.reduce((a, b) => ((a.lastSeqId ?? 0) > (b.lastSeqId ?? 0) ? a : b));
+	const visitHistory = workers
+		.flatMap((facts) => facts.visitHistory ?? [])
+		.sort((a, b) => a.invokeSeqId - b.invokeSeqId);
+	const actorMessages = workers
+		.flatMap((facts) => facts.actorMessages ?? [])
+		.sort((a, b) => a.enqueueSeqId - b.enqueueSeqId);
+	const actorMessageHistory = workers
+		.flatMap((facts) => facts.actorMessageHistory ?? [])
+		.sort((a, b) => (a.repliedAt ?? a.acceptedAt ?? 0) - (b.repliedAt ?? b.acceptedAt ?? 0));
+	const session = workers
+		.flatMap((facts) => facts.session ?? [])
+		.sort((a, b) => sessionActivity(a) - sessionActivity(b))
+		.at(-1);
+	return {
+		...latest,
+		attempts: workers.reduce((sum, facts) => sum + (facts.attempts ?? 0), 0),
+		...(visitHistory.length === 0 ? {} : { visits: visitHistory.length, visitHistory }),
+		...(actorMessages.length === 0 ? {} : { actorMessages }),
+		...(actorMessageHistory.length === 0 ? {} : { actorMessageHistory }),
+		...(session === undefined ? {} : { session }),
+	};
+}
+
 function overlayRuntimeState(
 	state: HyperchartStateInfo,
 	ast: ChartAst,
@@ -2522,18 +2581,32 @@ function overlayRuntimeState(
 	runtime: RuntimeFacts,
 ): HyperchartStateInfo {
 	const runtimeStatePath = state.runtimeStatePath ?? state.id;
-	const facts = runtime.byState.get(runtimeStatePath);
-	const pending = runtime.pendingByState.get(runtimeStatePath);
+	const internal = state.actorInternal;
+	const workerPaths =
+		internal?.occurrencePath === undefined
+			? undefined
+			: projection.actorPools[internal.occurrencePath]?.workers.map(
+					(worker) => `${worker.occurrence}.${internal.localState}`,
+				);
+	const facts =
+		workerPaths === undefined ? runtime.byState.get(runtimeStatePath) : poolStateFacts(workerPaths, runtime);
+	const pending =
+		workerPaths === undefined
+			? runtime.pendingByState.get(runtimeStatePath)
+			: workerPaths.map((path) => runtime.pendingByState.get(path)).find((candidate) => candidate !== undefined);
 	const validationAttempts = runtimeValidationAttempts(facts, pending, state.validationPolicy !== undefined);
 	const mapItem = runtimeMapItemInfo(runtimeStatePath, projection);
-	const issues = runtime.issuesByState.get(runtimeStatePath);
+	const issues =
+		workerPaths === undefined
+			? runtime.issuesByState.get(runtimeStatePath)
+			: workerPaths.flatMap((path) => runtime.issuesByState.get(path) ?? []);
 	const latestRejectedReason = facts?.latestRejectedReason;
 	const failedCompletion = facts?.completedEvent?.type === "FAILED";
 	const acceptedCompletion = pending === undefined || failedCompletion ? facts?.completedEvent : undefined;
 	const acceptedCompletionAt = pending === undefined || failedCompletion ? facts?.completedAt : undefined;
 	const next: HyperchartStateInfo = {
 		...state,
-		status: runtimeStateStatus(state, runtimeStatePath, ast, projection, runtime),
+		status: runtimeStateStatus(state, runtimeStatePath, ast, projection, runtime, facts),
 		...(facts?.invokedAt === undefined ? {} : { startedAt: facts.invokedAt }),
 		...(acceptedCompletionAt === undefined ? {} : { endedAt: acceptedCompletionAt }),
 		...(acceptedCompletion === undefined ? {} : { completedEvent: acceptedCompletion.type }),
@@ -2595,24 +2668,30 @@ function runtimeStateStatus(
 	ast: ChartAst,
 	projection: ReturnType<typeof createBranchProjection>,
 	runtime: RuntimeFacts,
+	facts: StateRuntimeFacts | undefined,
 ): HyperchartStateStatus {
-	const facts = runtime.byState.get(runtimeStatePath);
-	const pending = runtime.pendingByState.get(runtimeStatePath);
 	if (state.actorInternal?.occurrencePath !== undefined) {
-		if (projection.failure?.origin === runtimeStatePath) {
+		const origin = projection.failure?.origin;
+		if (
+			origin?.startsWith(`${state.actorInternal.occurrencePath}.`) &&
+			templatePath(origin) === templatePath(runtimeStatePath)
+		) {
 			return "failed";
 		}
 		const actor = projectedActorEndpoint(projection, state.actorInternal.occurrencePath);
 		const actorIsLive =
 			actor !== undefined && actor.status !== "stopped" && actor.status !== "failed" && actor.status !== "cancelled";
-		const isCurrent =
-			actor?.definition.kind === "actorPool"
-				? (actor as ProjectedActorPoolOccurrence).workers.some(
-						(worker) => worker.currentState === state.actorInternal?.localState,
-					)
-				: (actor as ProjectedActorOccurrence | undefined)?.currentState === state.actorInternal.localState;
-		if (actorIsLive && isCurrent) {
-			return state.type === "receive" ? "waiting" : "running";
+		const localState = state.actorInternal.localState;
+		const current =
+			actor !== undefined && "workers" in actor
+				? actor.workers.find((worker) => worker.currentState === localState)
+				: actor;
+		if (actorIsLive && current?.currentState === localState) {
+			const node = actorNodeAt(ast, `${current.occurrence}.${localState}`);
+			return node?.kind === "receive" ||
+				(node?.kind === "state" && (node.action.kind === "user" || node.action.kind === "gate"))
+				? "waiting"
+				: "running";
 		}
 		if (
 			facts?.completedAt !== undefined ||
@@ -2633,7 +2712,7 @@ function runtimeStateStatus(
 	) {
 		return "failed";
 	}
-	if (pending !== undefined) {
+	if (runtime.pendingByState.has(runtimeStatePath)) {
 		const node = nodeAt(ast, runtimeStatePath);
 		return node?.kind === "state" && (node.action.kind === "user" || node.action.kind === "gate")
 			? "waiting"
@@ -2887,17 +2966,18 @@ function finalReached(finalPath: StatePath, ast: ChartAst, runtime: RuntimeFacts
 			continue;
 		}
 		const state = nodeAt(ast, statePath);
+		let target: string | undefined;
 		if ((state?.kind === "send" || state?.kind === "sendBatch") && eventType === "ENQUEUED") {
-			if (siblingPath(statePath, state.target) === finalPath) {
-				return true;
-			}
-			continue;
+			target = state.target;
+		} else if (state?.kind === "call" || state?.kind === "callBatch") {
+			target = state.transitions[eventType]?.target ?? (eventType === "ACTOR_REPLY" ? state.target : undefined);
+		} else if (state?.kind === "state" || state?.kind === "compound") {
+			target =
+				state.after !== undefined && eventType === `after:${state.after.delayMs}ms`
+					? state.after.target
+					: state.transitions[eventType]?.target;
 		}
-		if (state?.kind !== "state") {
-			continue;
-		}
-		const transition = state.transitions[eventType];
-		if (transition !== undefined && siblingPath(statePath, transition.target) === finalPath) {
+		if (target !== undefined && siblingPath(statePath, target) === finalPath) {
 			return true;
 		}
 	}

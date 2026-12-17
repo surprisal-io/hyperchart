@@ -1,4 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { agent, chart, final } from "../../core/dsl.js";
+import { storyScenario } from "../fixtures/story-scenario.js";
 import { AgentInfoCard } from "../components/inspector/details/AgentInfoCard.js";
 import { inspectorPanelSpecs } from "./inspector-panel/specs.js";
 import { inspectorPanelScenario } from "./inspector-panel/runtime.js";
@@ -31,3 +33,20 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 export const ResolvedRoleAndToolset: Story = { name: "Authored model and toolset" };
+
+const failFast = storyScenario(
+	chart({
+		kind: "chart",
+		id: "agent-fail-fast",
+		initial: "review",
+		states: {
+			review: { kind: "state", action: agent("reviewer", { onFail: "fail" }), transitions: { DONE: "done" } },
+			done: final(),
+		},
+	}),
+).staticRun();
+const review = failFast.states.find((candidate) => candidate.id === "review");
+if (review === undefined) {
+	throw new Error("missing fail-fast review state");
+}
+export const FailImmediately: Story = { args: { state: review, allStates: failFast.states } };
