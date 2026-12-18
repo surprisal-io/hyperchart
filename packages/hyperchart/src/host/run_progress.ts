@@ -75,8 +75,10 @@ function isActionStateType(type: HyperchartStateType | undefined): boolean {
 			return true;
 		case "send":
 		case "sendBatch":
+		case "broadcast":
 		case "call":
 		case "callBatch":
+		case "callAll":
 		case "actor-declaration":
 		case "actor-occurrence":
 		case "receive":

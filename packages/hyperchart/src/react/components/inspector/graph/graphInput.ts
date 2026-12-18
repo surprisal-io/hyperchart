@@ -5,7 +5,7 @@ export type StateTransitionEdge = {
 	source: string;
 	target: string;
 	labels: string[];
-	kind?: "transition" | "send" | "sendBatch" | "call" | "callBatch" | "reply" | "completion";
+	kind?: "transition" | "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll" | "reply" | "completion";
 	self?: true;
 };
 

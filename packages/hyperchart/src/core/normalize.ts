@@ -15,8 +15,10 @@ import type {
 	ActorEndpointDeclarationAst,
 	ActorDefinitionAst,
 	ActorWorkflowStateAst,
+	BroadcastStateAst,
 	CallStateAst,
 	CallBatchStateAst,
+	CallAllStateAst,
 	AgentActionAst,
 	AgentTextValueAst,
 	AuthoringDiagnostic,
@@ -814,14 +816,31 @@ function toActorDeclarationAst(
 			states[id] = { kind: "receive", id, parent, on };
 			continue;
 		}
-		if (raw.kind === "send" || raw.kind === "sendBatch" || raw.kind === "call" || raw.kind === "callBatch") {
+		if (
+			raw.kind === "send" ||
+			raw.kind === "sendBatch" ||
+			raw.kind === "broadcast" ||
+			raw.kind === "call" ||
+			raw.kind === "callBatch" ||
+			raw.kind === "callAll"
+		) {
 			rejectUnsupportedAfter(raw, raw.kind, `${parent}.${id}`, pointer, diagnostics, source);
 			const authoredSelf = isRecord(raw.to) && raw.to.kind === "actorSelf";
-			if (authoredSelf && (raw.kind === "call" || raw.kind === "callBatch")) {
+			if (authoredSelf && (raw.kind === "call" || raw.kind === "callBatch" || raw.kind === "callAll")) {
 				diagnostics.push(
 					diagnostic(
 						"SELF_CALL_FORBIDDEN",
 						`${raw.kind}() cannot target self(); recursive actor calls are not supported.`,
+						`${pointer}/to`,
+						source,
+					),
+				);
+			}
+			if (authoredSelf && raw.kind === "broadcast") {
+				diagnostics.push(
+					diagnostic(
+						"INVALID_ACTOR_TARGET",
+						`broadcast() must target an actorMap declaration, not self().`,
 						`${pointer}/to`,
 						source,
 					),
@@ -844,6 +863,51 @@ function toActorDeclarationAst(
 				);
 			}
 			const event = typeof raw.event === "string" ? raw.event : "";
+			if (raw.kind === "broadcast" || raw.kind === "callAll") {
+				if (!Object.hasOwn(raw, "input")) {
+					diagnostics.push(diagnostic("INVALID_SEND_INPUT", `${raw.kind}() requires input.`, pointer, source));
+				}
+				const excludeSelf = isRecord(raw.exclude) && raw.exclude.kind === "actorSelf";
+				const excludeKey =
+					raw.exclude === undefined || excludeSelf
+						? undefined
+						: toAgentTextValue(
+								raw.exclude,
+								"INVALID_ACTOR_KEY",
+								`${raw.kind}.exclude must be self() or a non-empty string, template, or ref.`,
+								`${pointer}/exclude`,
+								diagnostics,
+								source,
+							);
+				const value = toValueAst(raw.input, `${pointer}/input`, diagnostics, source) ?? null;
+				states[id] =
+					raw.kind === "broadcast"
+						? {
+								kind: "broadcast",
+								id,
+								parent,
+								to: targetActor ?? "",
+								...(excludeSelf ? { excludeSelf: true } : {}),
+								...(excludeKey === undefined ? {} : { exclude: excludeKey }),
+								event,
+								target: typeof raw.target === "string" ? raw.target : "",
+								transitions: {},
+								input: value,
+							}
+						: {
+								kind: "callAll",
+								id,
+								parent,
+								to: targetActor ?? "",
+								...(excludeSelf ? { excludeSelf: true } : {}),
+								...(excludeKey === undefined ? {} : { exclude: excludeKey }),
+								event,
+								target: typeof raw.target === "string" ? raw.target : "",
+								transitions: {},
+								input: value,
+							};
+				continue;
+			}
 			const targetKey =
 				raw.key === undefined
 					? undefined
@@ -1168,7 +1232,13 @@ function actorWorkflowSuccessors(node: ActorWorkflowStateAst): StateId[] {
 			...(node.after === undefined ? [] : [node.after.target]),
 		];
 	}
-	if (node.kind === "send" || node.kind === "sendBatch" || node.kind === "callBatch") {
+	if (
+		node.kind === "send" ||
+		node.kind === "sendBatch" ||
+		node.kind === "broadcast" ||
+		node.kind === "callBatch" ||
+		node.kind === "callAll"
+	) {
 		return [node.target];
 	}
 	if (node.kind === "call") {
@@ -1251,7 +1321,14 @@ function inferAndValidateActorReplies(
 				);
 			}
 		}
-		if (node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") {
+		if (
+			node.kind === "send" ||
+			node.kind === "sendBatch" ||
+			node.kind === "broadcast" ||
+			node.kind === "call" ||
+			node.kind === "callBatch" ||
+			node.kind === "callAll"
+		) {
 			validateMessagingNode(placement, node, protocol, actorTargets, diagnostics, pointer, source);
 		}
 		if (node.kind !== "reply") {
@@ -1482,14 +1559,11 @@ function validateActorIsolation(
 				}
 			}
 		}
-		if (node.kind === "send") {
+		if (node.kind === "send" || node.kind === "broadcast" || node.kind === "call" || node.kind === "callAll") {
 			refs.push(...valueRefs(node.input).map((ref) => ({ ref, pointer })));
 		}
 		if (node.kind === "sendBatch" || node.kind === "callBatch") {
 			refs.push(...valueRefs(node.inputs).map((ref) => ({ ref, pointer })));
-		}
-		if (node.kind === "call") {
-			refs.push(...valueRefs(node.input).map((ref) => ({ ref, pointer })));
 		}
 		if (
 			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
@@ -1497,6 +1571,13 @@ function validateActorIsolation(
 			typeof node.key !== "string"
 		) {
 			refs.push(...node.key.refs.map((ref) => ({ ref, pointer: `${pointer}/key` })));
+		}
+		if (
+			(node.kind === "broadcast" || node.kind === "callAll") &&
+			node.exclude !== undefined &&
+			typeof node.exclude !== "string"
+		) {
+			refs.push(...node.exclude.refs.map((ref) => ({ ref, pointer: `${pointer}/exclude` })));
 		}
 		if (node.kind === "reply") {
 			refs.push(...valueRefs(node.output).map((ref) => ({ ref, pointer })));
@@ -1545,7 +1626,7 @@ function validateActorIsolation(
 			}
 			if (ref.kind === "result") {
 				const producer = states[ref.state];
-				if (producer?.kind !== "state" && producer?.kind !== "callBatch") {
+				if (producer?.kind !== "state" && producer?.kind !== "callBatch" && producer?.kind !== "callAll") {
 					diagnostics.push(
 						diagnostic(
 							"ACTOR_ISOLATION_VIOLATION",
@@ -1577,7 +1658,7 @@ function validateActorIsolation(
 						),
 					);
 				} else if (
-					producer.kind === "callBatch"
+					producer.kind === "callBatch" || producer.kind === "callAll"
 						? ref.state === stateId || dominators.get(stateId)?.has(ref.state) !== true
 						: use.allowSelfResult === true && ref.state !== stateId && dominators.get(stateId)?.has(ref.state) !== true
 				) {
@@ -1697,7 +1778,7 @@ function actorWorkflowDominators(
 
 function validateMessagingNode(
 	placement: RawActorPlacement,
-	node: SendStateAst | SendBatchStateAst | CallStateAst | CallBatchStateAst,
+	node: SendStateAst | SendBatchStateAst | BroadcastStateAst | CallStateAst | CallBatchStateAst | CallAllStateAst,
 	_protocol: ProtocolAst,
 	_actorTargets: ReadonlyMap<object, StatePath>,
 	diagnostics: AuthoringDiagnostic[],
@@ -1736,12 +1817,25 @@ function actorDefinitionAst(declaration: ActorEndpointDeclarationAst): ActorDefi
 }
 
 function validateMessagingKey(
-	node: SendStateAst | SendBatchStateAst | CallStateAst | CallBatchStateAst,
+	node: SendStateAst | SendBatchStateAst | BroadcastStateAst | CallStateAst | CallBatchStateAst | CallAllStateAst,
 	target: ActorEndpointDeclarationAst,
 	pointer: string,
 	diagnostics: AuthoringDiagnostic[],
 	source: ChartSource,
 ): void {
+	if (node.kind === "broadcast" || node.kind === "callAll") {
+		if (target.kind !== "actorMap") {
+			diagnostics.push(
+				diagnostic(
+					"ACTOR_MAP_REQUIRED",
+					`${node.kind}() may only target an actorMap declaration, not ${target.kind} '${target.path}'.`,
+					`${pointer}/to`,
+					source,
+				),
+			);
+		}
+		return;
+	}
 	const isSelf = "self" in node && node.self === true;
 	if (target.kind === "actorMap" && !isSelf) {
 		if (node.key === undefined) {
@@ -1777,7 +1871,14 @@ function validateActorTargets(
 	source: ChartSource,
 ): void {
 	for (const [path, node] of Object.entries(states)) {
-		if (node.kind !== "send" && node.kind !== "sendBatch" && node.kind !== "call" && node.kind !== "callBatch") {
+		if (
+			node.kind !== "send" &&
+			node.kind !== "sendBatch" &&
+			node.kind !== "broadcast" &&
+			node.kind !== "call" &&
+			node.kind !== "callBatch" &&
+			node.kind !== "callAll"
+		) {
 			continue;
 		}
 		const actor = actors[node.to];
@@ -1810,7 +1911,14 @@ function validateActorTargets(
 	}
 	for (const declaration of Object.values(actors)) {
 		for (const [stateId, node] of Object.entries(actorDefinitionAst(declaration).states)) {
-			if (node.kind !== "send" && node.kind !== "sendBatch" && node.kind !== "call" && node.kind !== "callBatch") {
+			if (
+				node.kind !== "send" &&
+				node.kind !== "sendBatch" &&
+				node.kind !== "broadcast" &&
+				node.kind !== "call" &&
+				node.kind !== "callBatch" &&
+				node.kind !== "callAll"
+			) {
 				continue;
 			}
 			const target = actors[node.to];
@@ -1850,28 +1958,28 @@ function validateActorTargets(
 }
 
 function validateCallRouting(
-	node: SendStateAst | SendBatchStateAst | CallStateAst | CallBatchStateAst,
+	node: SendStateAst | SendBatchStateAst | BroadcastStateAst | CallStateAst | CallBatchStateAst | CallAllStateAst,
 	message: ProtocolMessageAst | undefined,
 	pointer: string,
 	diagnostics: AuthoringDiagnostic[],
 	source: ChartSource,
 ): void {
-	if (message === undefined || (node.kind !== "call" && node.kind !== "callBatch")) {
+	if (message === undefined || (node.kind !== "call" && node.kind !== "callBatch" && node.kind !== "callAll")) {
 		return;
 	}
-	if (node.kind === "callBatch") {
+	if (node.kind === "callBatch" || node.kind === "callAll") {
 		if (message.reply.kind !== "single") {
 			diagnostics.push(
 				diagnostic(
 					"INVALID_CALL_BATCH_REPLY",
-					"callBatch() requires a protocol message with exactly one reply schema.",
+					`${node.kind}() requires a protocol message with exactly one reply schema.`,
 					pointer,
 					source,
 				),
 			);
 		}
 		if (node.target.length === 0) {
-			diagnostics.push(diagnostic("INVALID_CALL_TARGET", "callBatch() requires a target.", pointer, source));
+			diagnostics.push(diagnostic("INVALID_CALL_TARGET", `${node.kind}() requires a target.`, pointer, source));
 		}
 		return;
 	}
@@ -1909,7 +2017,12 @@ function validateActorUsage(
 	const targeted = new Set<string>();
 	const collect = (node: StateAst | ActorWorkflowStateAst) => {
 		if (
-			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			(node.kind === "send" ||
+				node.kind === "sendBatch" ||
+				node.kind === "broadcast" ||
+				node.kind === "call" ||
+				node.kind === "callBatch" ||
+				node.kind === "callAll") &&
 			!("self" in node && node.self === true)
 		) {
 			targeted.add(node.to);
@@ -1934,7 +2047,7 @@ function validateActorUsage(
 		diagnostics.push(
 			diagnostic(
 				"UNUSED_ACTOR",
-				`Actor '${path}' is never targeted by send(), sendBatch(), call(), or callBatch().`,
+				`Actor '${path}' is never targeted by send(), sendBatch(), broadcast(), call(), callBatch(), or callAll().`,
 				pointer,
 				source,
 			),
@@ -2021,7 +2134,7 @@ function validateActorCallCycles(
 			path,
 			new Set(
 				Object.values(actorDefinitionAst(actor).states).flatMap((state) =>
-					state.kind === "call" || state.kind === "callBatch" ? [state.to] : [],
+					state.kind === "call" || state.kind === "callBatch" || state.kind === "callAll" ? [state.to] : [],
 				),
 			),
 		);
@@ -2467,7 +2580,14 @@ function collectState(
 		return;
 	}
 
-	if (input.kind === "send" || input.kind === "sendBatch" || input.kind === "call" || input.kind === "callBatch") {
+	if (
+		input.kind === "send" ||
+		input.kind === "sendBatch" ||
+		input.kind === "broadcast" ||
+		input.kind === "call" ||
+		input.kind === "callBatch" ||
+		input.kind === "callAll"
+	) {
 		if (role === "region") {
 			diagnostics.push(diagnostic("INVALID_REGION", `Region '${path}' must be a compound state.`, pointer, source));
 			return;
@@ -2507,6 +2627,71 @@ function collectState(
 					source,
 				),
 			);
+		}
+		if (input.kind === "broadcast" || input.kind === "callAll") {
+			if (!Object.hasOwn(input, "input")) {
+				diagnostics.push(diagnostic("INVALID_SEND_INPUT", `${input.kind}() requires input.`, pointer, source));
+			}
+			const excludeSelf = isRecord(input.exclude) && input.exclude.kind === "actorSelf";
+			if (excludeSelf) {
+				diagnostics.push(
+					diagnostic(
+						"SELF_OUTSIDE_ACTOR",
+						`${input.kind}({ exclude: self() }) may only be used inside actor().`,
+						`${pointer}/exclude`,
+						source,
+					),
+				);
+			}
+			const excludeKey =
+				input.exclude === undefined || excludeSelf
+					? undefined
+					: toAgentTextValue(
+							input.exclude,
+							"INVALID_ACTOR_KEY",
+							`${input.kind}.exclude must be self() or a non-empty string, template, or ref.`,
+							`${pointer}/exclude`,
+							diagnostics,
+							source,
+						);
+			const target = typeof input.target === "string" && input.target.length > 0 ? input.target : "";
+			if (target.length === 0) {
+				diagnostics.push(
+					diagnostic(
+						input.kind === "callAll" ? "INVALID_CALL_TARGET" : "INVALID_TRANSITION_TARGET",
+						`${input.kind}() target must be a non-empty state id.`,
+						`${pointer}/target`,
+						source,
+					),
+				);
+			}
+			const value = toValueAst(input.input, `${pointer}/input`, diagnostics, source) ?? null;
+			states[path] = deepFreeze(
+				input.kind === "broadcast"
+					? ({
+							kind: "broadcast",
+							id: localId,
+							...parent,
+							to: targetActor ?? "",
+							...(excludeKey === undefined ? {} : { exclude: excludeKey }),
+							event: eventType ?? "",
+							target,
+							transitions: {},
+							input: value,
+						} satisfies BroadcastStateAst)
+					: ({
+							kind: "callAll",
+							id: localId,
+							...parent,
+							to: targetActor ?? "",
+							...(excludeKey === undefined ? {} : { exclude: excludeKey }),
+							event: eventType ?? "",
+							target,
+							transitions: {},
+							input: value,
+						} satisfies CallAllStateAst),
+			);
+			return;
 		}
 		const targetKey =
 			input.key === undefined
@@ -3026,7 +3211,12 @@ function validateTargets(
 		}
 		const sibling = (target: string) => (node.parent === undefined ? target : `${node.parent}.${target}`);
 		if (
-			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			(node.kind === "send" ||
+				node.kind === "sendBatch" ||
+				node.kind === "broadcast" ||
+				node.kind === "call" ||
+				node.kind === "callBatch" ||
+				node.kind === "callAll") &&
 			node.target !== undefined &&
 			!(sibling(node.target) in states)
 		) {
@@ -3039,7 +3229,7 @@ function validateTargets(
 				),
 			);
 		}
-		if (node.kind === "send" || node.kind === "call") {
+		if (node.kind === "send" || node.kind === "broadcast" || node.kind === "call" || node.kind === "callAll") {
 			validateInputRefs(states, path, valueRefs(node.input), `${pointer}/input`, diagnostics, source);
 		}
 		if (node.kind === "sendBatch" || node.kind === "callBatch") {
@@ -3051,6 +3241,13 @@ function validateTargets(
 			typeof node.key !== "string"
 		) {
 			validateInputRefs(states, path, node.key.refs, `${pointer}/key`, diagnostics, source);
+		}
+		if (
+			(node.kind === "broadcast" || node.kind === "callAll") &&
+			node.exclude !== undefined &&
+			typeof node.exclude !== "string"
+		) {
+			validateInputRefs(states, path, node.exclude.refs, `${pointer}/exclude`, diagnostics, source);
 		}
 		for (const [eventType, transition] of Object.entries(node.transitions)) {
 			const target = transition.target;
@@ -3145,7 +3342,9 @@ function validateTargets(
 					const producer = states[read.state];
 					if (
 						producer === undefined ||
-						(producer.kind !== "callBatch" && (producer.kind !== "state" || producer.action.reply === undefined))
+						(producer.kind !== "callBatch" &&
+							producer.kind !== "callAll" &&
+							(producer.kind !== "state" || producer.action.reply === undefined))
 					) {
 						diagnostics.push(
 							diagnostic(
@@ -3574,7 +3773,12 @@ function validateInputs(
 			});
 		}
 		if (
-			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			(node.kind === "send" ||
+				node.kind === "sendBatch" ||
+				node.kind === "broadcast" ||
+				node.kind === "call" ||
+				node.kind === "callBatch" ||
+				node.kind === "callAll") &&
 			node.target !== undefined
 		) {
 			const target = sibling(node.target);
@@ -3682,7 +3886,10 @@ function validateDominatedRefs(
 	const check = (producer: StatePath, consumer: StatePath, pointer: string, label: string, allowSelf = false) => {
 		const producerNode = states[producer];
 		const resultRead = label === "result()" || label === "joinResultOf()";
-		if (producerNode?.kind !== "state" && !(resultRead && producerNode?.kind === "callBatch")) {
+		if (
+			producerNode?.kind !== "state" &&
+			!(resultRead && (producerNode?.kind === "callBatch" || producerNode?.kind === "callAll"))
+		) {
 			return;
 		}
 		if ((allowSelf && producer === consumer) || dominatesForDataRef(states, dominators, producer, consumer)) {
@@ -3826,7 +4033,7 @@ function validateDominatedRefs(
 			}
 			continue;
 		}
-		if (node.kind === "send" || node.kind === "call") {
+		if (node.kind === "send" || node.kind === "broadcast" || node.kind === "call" || node.kind === "callAll") {
 			for (const ref of valueRefs(node.input)) {
 				if (ref.kind === "result") {
 					check(ref.state, path, `${pointer}/input`, "result()");
@@ -3841,6 +4048,17 @@ function validateDominatedRefs(
 			for (const ref of node.key.refs) {
 				if (ref.kind === "result") {
 					check(ref.state, path, `${pointer}/key`, "result()");
+				}
+			}
+		}
+		if (
+			(node.kind === "broadcast" || node.kind === "callAll") &&
+			node.exclude !== undefined &&
+			typeof node.exclude !== "string"
+		) {
+			for (const ref of node.exclude.refs) {
+				if (ref.kind === "result") {
+					check(ref.state, path, `${pointer}/exclude`, "result()");
 				}
 			}
 		}
@@ -3924,7 +4142,12 @@ function buildDominanceGraph(
 			}
 		}
 		if (
-			(node.kind === "send" || node.kind === "sendBatch" || node.kind === "call" || node.kind === "callBatch") &&
+			(node.kind === "send" ||
+				node.kind === "sendBatch" ||
+				node.kind === "broadcast" ||
+				node.kind === "call" ||
+				node.kind === "callBatch" ||
+				node.kind === "callAll") &&
 			node.target !== undefined
 		) {
 			addEdge(path, siblingTarget(node, node.target));
@@ -4165,8 +4388,8 @@ function validateTemplateRefs(
 	validateInputRefs(states, path, template.refs, pointer, diagnostics, source, options);
 }
 
-function isResultProducer(node: StateAst | undefined): node is ActionStateAst | CallBatchStateAst {
-	return node?.kind === "state" || node?.kind === "callBatch";
+function isResultProducer(node: StateAst | undefined): node is ActionStateAst | CallBatchStateAst | CallAllStateAst {
+	return node?.kind === "state" || node?.kind === "callBatch" || node?.kind === "callAll";
 }
 
 function validateInputRefs(

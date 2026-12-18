@@ -40,8 +40,10 @@ export type HyperchartStateType =
 	| "tsImport"
 	| "send"
 	| "sendBatch"
+	| "broadcast"
 	| "call"
 	| "callBatch"
+	| "callAll"
 	| "actor-declaration"
 	| "actor-occurrence"
 	| "receive"
@@ -136,12 +138,14 @@ export interface HyperchartActorMessageContractInfo {
 }
 
 export interface HyperchartActorMessageDefinitionInfo {
-	kind: "send" | "sendBatch" | "call" | "callBatch" | "receive" | "reply";
+	kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll" | "receive" | "reply";
 	to?: string;
 	resolvedTo?: string;
 	targetKind?: "actor" | "self";
 	/** actorMap member key as authored: a literal key or a template preview. */
 	key?: string;
+	/** Excluded member for broadcast()/callAll(). */
+	exclude?: string;
 	event?: string;
 	target?: string;
 	payload?: {
@@ -597,12 +601,14 @@ export interface HyperchartStateInfo {
 	};
 	actorMessageDefinition?: HyperchartActorMessageDefinitionInfo;
 	actorMessageLink?: {
-		kind: "send" | "sendBatch" | "call" | "callBatch" | "reply";
+		kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll" | "reply";
 		to: string;
 		event?: string;
 		self?: true;
 		/** actorMap member key as authored: a literal key or a template preview. */
 		key?: string;
+		/** Excluded member for broadcast()/callAll(). */
+		exclude?: string;
 		pending?: boolean;
 		messages?: HyperchartActorSentMessageInfo[];
 	};

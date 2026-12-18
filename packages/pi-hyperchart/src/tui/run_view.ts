@@ -478,6 +478,8 @@ function recordText(record: DurableLogRecord): string {
 			return `actor ${record.occurrence} created`;
 		case "actor_messages_enqueued":
 			return `actor ${record.occurrence} enqueued ${record.messages.length}`;
+		case "actor_broadcast_empty":
+			return `actor ${record.producerState} ${record.source.kind} (0 targets)`;
 		case "actor_message":
 			return `actor ${record.occurrence}${record.workerIndex === undefined ? "" : ` worker-${record.workerIndex}`} ${record.kind} ${record.messageId}`;
 		case "actor_call_resolved":

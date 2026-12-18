@@ -87,6 +87,7 @@ export function actorMessageVisitForState(
 	const done =
 		state.actorMessageLink?.kind === "send" ||
 		state.actorMessageLink?.kind === "sendBatch" ||
+		state.actorMessageLink?.kind === "broadcast" ||
 		messages.every((message) => message.status === "settled" || message.status === "replied");
 	return {
 		visit: first.producerVisit,
@@ -206,8 +207,10 @@ export function isActionState(state: HyperchartStateInfo): boolean {
 			return true;
 		case "send":
 		case "sendBatch":
+		case "broadcast":
 		case "call":
 		case "callBatch":
+		case "callAll":
 		case "actor-declaration":
 		case "actor-occurrence":
 		case "receive":

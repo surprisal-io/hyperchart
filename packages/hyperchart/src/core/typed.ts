@@ -87,7 +87,7 @@ export type ResultsOf<C> = C extends { states: infer S }
 						? { [K in P]: R }
 						: E extends [infer P extends string, { action: { reply: infer R } }]
 							? { [K in P]: InferSpec<R> }
-							: E extends [infer P extends string, { kind: "callBatch"; __result?: infer R }]
+							: E extends [infer P extends string, { kind: "callBatch" | "callAll"; __result?: infer R }]
 								? { [K in P]: R }
 								: E extends [infer P extends string, { kind: "call"; __result?: infer R }]
 									? { [K in P]: R }

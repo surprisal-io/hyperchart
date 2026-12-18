@@ -98,6 +98,28 @@ export function ActorMessageDefinitionSection({
 							)}
 						</div>
 					)}
+					{definition.exclude !== undefined && (
+						<div>
+							<div className="text-[var(--text-muted)]">exclude</div>
+							{hasInterpolation(definition.exclude) ? (
+								<div className="mt-0.5">
+									<TemplateTextBlock
+										text={definition.exclude}
+										state={state}
+										allStates={allStates}
+										{...(launchArgs === undefined ? {} : { launchArgs })}
+										compact
+										nowrap
+										{...(onHighlightInput === undefined ? {} : { onHighlightInput })}
+										{...(onHighlightReply === undefined ? {} : { onHighlightReply })}
+										{...(onHighlightRef === undefined ? {} : { onHighlightRef })}
+									/>
+								</div>
+							) : (
+								<div className="break-all font-mono text-[var(--hc-purple-text)]">{definition.exclude}</div>
+							)}
+						</div>
+					)}
 					{definition.target !== undefined && (
 						<div>
 							<div className="text-[var(--text-muted)]">next state</div>

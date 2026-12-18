@@ -57,6 +57,13 @@ export function stateKindMeta(state: HyperchartStateInfo): {
 				className: "border-teal-500/45 bg-teal-500/10 text-[var(--hc-cyan-text)]",
 				iconClassName: "text-[var(--hc-cyan-text)]",
 			};
+		case "broadcast":
+			return {
+				label: "broadcast",
+				Icon: RectangleStackIcon,
+				className: "border-teal-500/45 bg-teal-500/10 text-[var(--hc-cyan-text)]",
+				iconClassName: "text-[var(--hc-cyan-text)]",
+			};
 		case "call":
 			return {
 				label: "call",
@@ -67,6 +74,13 @@ export function stateKindMeta(state: HyperchartStateInfo): {
 		case "callBatch":
 			return {
 				label: "callBatch",
+				Icon: ArrowPathRoundedSquareIcon,
+				className: "border-violet-500/45 bg-violet-500/10 text-[var(--hc-purple-text)]",
+				iconClassName: "text-[var(--hc-purple-text)]",
+			};
+		case "callAll":
+			return {
+				label: "callAll",
 				Icon: ArrowPathRoundedSquareIcon,
 				className: "border-violet-500/45 bg-violet-500/10 text-[var(--hc-purple-text)]",
 				iconClassName: "text-[var(--hc-purple-text)]",
@@ -209,8 +223,10 @@ export function stateMechanismLabel(state: HyperchartStateInfo): string | undefi
 		case "call":
 			return state.taskPreview;
 		case "sendBatch":
+		case "broadcast":
 		case "callBatch":
-			return `${type} · ${state.taskPreview ?? "message batch"}`;
+		case "callAll":
+			return `${type} · ${state.taskPreview ?? "message fan-out"}`;
 		case "actor-declaration":
 			return `${state.actorDeclaration?.protocol.length ?? 0} messages`;
 		case "actor-occurrence":

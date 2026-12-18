@@ -914,6 +914,21 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 	if (
 		!Object.values(projection.pendingActorCalls).every((call) => {
 			const node = producerStateFor(ast, projection, call.callerState);
+			if (call.kind === "map") {
+				return (
+					node?.kind === "callAll" &&
+					call.messageIds.every((messageId) => {
+						const occ = call.occurrences[messageId];
+						const message = projection.liveActorMessages[messageId];
+						return (
+							occ !== undefined &&
+							projectedEndpoint(projection, occ) !== undefined &&
+							message?.callId === call.callId &&
+							messageCoordinatesMatchAst(ast, projection, message)
+						);
+					})
+				);
+			}
 			const messageIds = call.kind === "singleton" ? [call.messageId] : call.messageIds;
 			return (
 				(node?.kind === "call" || node?.kind === "callBatch") &&
@@ -966,7 +981,14 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 	}
 	return Object.keys(projection.actorProducerVisits).every((path) => {
 		const node = producerStateFor(ast, projection, path);
-		return node?.kind === "send" || node?.kind === "sendBatch" || node?.kind === "call" || node?.kind === "callBatch";
+		return (
+			node?.kind === "send" ||
+			node?.kind === "sendBatch" ||
+			node?.kind === "broadcast" ||
+			node?.kind === "call" ||
+			node?.kind === "callBatch" ||
+			node?.kind === "callAll"
+		);
 	});
 }
 function isMainLeaf(ast: ChartAst, projection: BranchProjection, path: string): boolean {
@@ -1143,7 +1165,14 @@ function messageCoordinatesMatchAst(
 		return false;
 	}
 	const node = producerStateFor(ast, projection, message.producerState);
-	return node?.kind === "send" || node?.kind === "sendBatch" || node?.kind === "call" || node?.kind === "callBatch";
+	return (
+		node?.kind === "send" ||
+		node?.kind === "sendBatch" ||
+		node?.kind === "broadcast" ||
+		node?.kind === "call" ||
+		node?.kind === "callBatch" ||
+		node?.kind === "callAll"
+	);
 }
 function concreteMapPathValid(ast: ChartAst, projection: BranchProjection, path: string): boolean {
 	const segments = path.split(".");
