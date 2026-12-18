@@ -32,6 +32,8 @@ import type {
 	ActorPoolDefinitionCst,
 	ActorMapDefinitionCst,
 	ActorWorkflowStateCst,
+	BroadcastStateCst,
+	CallAllStateCst,
 	CallBatchStateCst,
 	ChartCst,
 	CompoundStateCst,
@@ -222,6 +224,28 @@ export function sendBatch(options: Omit<SendBatchStateCst, "kind">): SendBatchSt
 	return { kind: "sendBatch", ...options };
 }
 
+export function broadcast<
+	const D extends AnyActorTarget,
+	const M extends MessageTypes<ProtocolOf<D>>,
+	const Target extends string,
+	const Exclude extends ActorSelfTarget | AgentTextValueCst = never,
+>(options: {
+	to: D;
+	exclude?: Exclude;
+	event: M;
+	target: Target;
+	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
+}): {
+	kind: "broadcast";
+	to: D;
+	event: M;
+	target: Target;
+	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
+} & ([Exclude] extends [never] ? unknown : { exclude: Exclude });
+export function broadcast(options: Omit<BroadcastStateCst, "kind">): BroadcastStateCst {
+	return { kind: "broadcast", ...options };
+}
+
 type ExactNamedCallRoutes<P extends ProtocolCst, M extends keyof P, Routing> = P[M] extends {
 	replies: infer Replies extends Record<string, SchemaCst>;
 }
@@ -283,6 +307,29 @@ export function callBatch<
 		([Key] extends [never] ? unknown : { key: Key }) & {
 			target: Target;
 			readonly __result?: ReplyOutput<ProtocolOf<D>, M>[];
+		};
+}
+
+export function callAll<
+	const D extends AnyActorTarget,
+	const M extends SingleReplyMessageTypes<ProtocolOf<D>>,
+	const Target extends string,
+	const Exclude extends ActorSelfTarget | AgentTextValueCst = never,
+>(options: {
+	to: D;
+	exclude?: Exclude;
+	event: M;
+	input: ActorPlacement<MessageInput<ProtocolOf<D>, M>>;
+	target: Target;
+}): Omit<CallAllStateCst, "exclude"> &
+	([Exclude] extends [never] ? unknown : { exclude: Exclude }) & {
+		target: Target;
+		readonly __result?: Record<string, ReplyOutput<ProtocolOf<D>, M>>;
+	} {
+	return { kind: "callAll", ...options } as unknown as Omit<CallAllStateCst, "exclude"> &
+		([Exclude] extends [never] ? unknown : { exclude: Exclude }) & {
+			target: Target;
+			readonly __result?: Record<string, ReplyOutput<ProtocolOf<D>, M>>;
 		};
 }
 

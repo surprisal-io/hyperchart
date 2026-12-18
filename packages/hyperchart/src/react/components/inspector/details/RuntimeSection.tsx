@@ -718,7 +718,12 @@ export function RuntimeSection({
 	const sessionIsLive = session?.status === "running" || session?.status === "starting";
 	const actorOccurrence = state.actorOccurrence;
 	const actorMessage =
-		state.type === "send" || state.type === "sendBatch" || state.type === "call" || state.type === "callBatch"
+		state.type === "send" ||
+		state.type === "sendBatch" ||
+		state.type === "broadcast" ||
+		state.type === "call" ||
+		state.type === "callBatch" ||
+		state.type === "callAll"
 			? state.actorMessageLink
 			: undefined;
 	const actorInternalMessages = state.actorMessageHistory;

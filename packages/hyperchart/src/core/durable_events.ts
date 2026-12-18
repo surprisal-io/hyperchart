@@ -8,8 +8,10 @@ import type {
 	SchemaAst,
 	SendStateAst,
 	SendBatchStateAst,
+	BroadcastStateAst,
 	CallStateAst,
 	CallBatchStateAst,
+	CallAllStateAst,
 	StateActionAst,
 	StatePath,
 	JsonValue,
@@ -311,6 +313,8 @@ export type ActorMessageEnvelope = Readonly<{
 	producerVisit: number;
 	callId?: string;
 	batchIndex: number;
+	/** Target actorMap member key for broadcast() / callAll(). */
+	memberKey?: string;
 }>;
 
 export type ActorCreatedLog = {
@@ -328,11 +332,18 @@ export type ActorCreatedLog = {
 
 export type ActorMessageSource = Readonly<{
 	producerState: StatePath;
-	kind: "send" | "sendBatch" | "call" | "callBatch";
-	definition: SendStateAst | SendBatchStateAst | CallStateAst | CallBatchStateAst;
+	kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll";
+	definition: SendStateAst | SendBatchStateAst | BroadcastStateAst | CallStateAst | CallBatchStateAst | CallAllStateAst;
 	targetDeclaration: StatePath;
 	event: string;
 	inputSchema: SchemaAst;
+}>;
+
+/** Fan-out provenance for one target member of a broadcast() / callAll() transaction. */
+export type ActorMessageFanout = Readonly<{
+	index: number;
+	count: number;
+	memberKey: string;
 }>;
 
 /** One record is the atomic mailbox transaction for both a singleton and authored-order batch. */
@@ -342,6 +353,15 @@ export type ActorMessagesEnqueuedLog = {
 	generation: number;
 	source: ActorMessageSource;
 	messages: readonly ActorMessageEnvelope[];
+	fanout?: ActorMessageFanout;
+} & SessionParams;
+
+/** Durable fact when broadcast() or callAll() resolves to zero target actorMap members. */
+export type ActorBroadcastEmptyLog = {
+	type: "actor_broadcast_empty";
+	producerState: StatePath;
+	producerVisit: number;
+	source: ActorMessageSource;
 } & SessionParams;
 
 export type ActorMessageAcceptedLog = {
@@ -388,8 +408,10 @@ export type ActorBatchCallResolvedLog = {
 	type: "actor_batch_call_resolved";
 	callId: string;
 	callerState: StatePath;
-	/** Authored input order; item payloads remain in actor_message/replied facts. */
+	/** Authored input order (or deterministic member key order for callAll); item payloads remain in actor_message/replied facts. */
 	messageIds: readonly string[];
+	/** "map" for callAll() (Record<memberKey, output>), omitted or "array" for callBatch(). */
+	resultKind?: "array" | "map";
 } & SessionParams;
 
 export type ActorScopeLog = {
@@ -401,6 +423,7 @@ export type ActorScopeLog = {
 export type ActorLogRecord =
 	| ActorCreatedLog
 	| ActorMessagesEnqueuedLog
+	| ActorBroadcastEmptyLog
 	| ActorMessageAcceptedLog
 	| ActorMessageRepliedLog
 	| ActorMessageSettledLog

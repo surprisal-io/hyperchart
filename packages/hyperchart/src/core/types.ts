@@ -212,9 +212,9 @@ type StateSuccessors<Node> = Node extends { kind: "state"; transitions: infer T;
 				| (Node extends { transitions: infer T } ? TransitionTargets<T> : never)
 				| (Node extends { onDone: infer OnDone extends string } ? OnDone : never)
 				| (Node extends { after: { target: infer Target extends string } } ? Target : never)
-		: Node extends { kind: "send" | "sendBatch"; target: infer Target extends string }
+		: Node extends { kind: "send" | "sendBatch" | "broadcast"; target: infer Target extends string }
 			? Target
-			: Node extends { kind: "call" | "callBatch"; target: infer Target extends string }
+			: Node extends { kind: "call" | "callBatch" | "callAll"; target: infer Target extends string }
 				? Target
 				: Node extends { kind: "call"; transitions: infer T }
 					? TransitionTargets<T>
@@ -249,7 +249,7 @@ type SingleMessage<T> = [T] extends [never] ? never : true extends IsUnion<T> ? 
 type ActionReplyFor<S, State extends string> = State extends keyof S
 	? S[State] extends { action: { reply: infer Reply } }
 		? InferSchema<Reply>
-		: S[State] extends { kind: "callBatch"; __result?: infer Reply }
+		: S[State] extends { kind: "callBatch" | "callAll"; __result?: infer Reply }
 			? Reply
 			: never
 	: never;
@@ -430,19 +430,23 @@ type NodeValues<Node> = Node extends { kind: "reply"; output: infer Output }
 		? Input | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
 		: Node extends { kind: "sendBatch"; inputs: infer Inputs }
 			? Inputs | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
-			: Node extends { kind: "call"; input: infer Input }
-				? Input | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
-				: Node extends { kind: "callBatch"; inputs: infer Inputs }
-					? Inputs | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
-					: Node extends { kind: "state"; action: infer Action; emit?: infer Emits }
-						?
-								| ActionValues<Action>
-								| (Emits extends readonly (infer Emit)[]
-										? Emit extends { payload: infer Payload }
-											? Payload
-											: never
-										: never)
-						: never;
+			: Node extends { kind: "broadcast"; input: infer Input }
+				? Input | AgentTextValues<Node extends { exclude?: infer Exclude } ? Exclude : never>
+				: Node extends { kind: "call"; input: infer Input }
+					? Input | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
+					: Node extends { kind: "callBatch"; inputs: infer Inputs }
+						? Inputs | AgentTextValues<Node extends { key?: infer Key } ? Key : never>
+						: Node extends { kind: "callAll"; input: infer Input }
+							? Input | AgentTextValues<Node extends { exclude?: infer Exclude } ? Exclude : never>
+							: Node extends { kind: "state"; action: infer Action; emit?: infer Emits }
+								?
+										| ActionValues<Action>
+										| (Emits extends readonly (infer Emit)[]
+												? Emit extends { payload: infer Payload }
+													? Payload
+													: never
+												: never)
+								: never;
 type NodeSelectorsValid<P extends ProtocolCst, I, S, Id extends keyof S & string> = [NodeValues<S[Id]>] extends [never]
 	? true
 	: SelectorValid<NodeValues<S[Id]>, P, I, S, Id>;
@@ -1047,6 +1051,15 @@ export type SendBatchStateCst = {
 	inputs: ValueExpr;
 };
 
+export type BroadcastStateCst = {
+	kind: "broadcast";
+	to: AnyActorTarget;
+	exclude?: ActorSelfTarget | AgentTextValueCst;
+	event: string;
+	target: StateId;
+	input: ValueExpr;
+};
+
 export type CallStateCst = {
 	kind: "call";
 	to: AnyActorTarget;
@@ -1066,6 +1079,15 @@ export type CallBatchStateCst = {
 	target: StateId;
 };
 
+export type CallAllStateCst = {
+	kind: "callAll";
+	to: AnyActorTarget;
+	exclude?: ActorSelfTarget | AgentTextValueCst;
+	event: string;
+	input: ValueExpr;
+	target: StateId;
+};
+
 export type ReplyStateCst = {
 	kind: "reply";
 	target: StateId;
@@ -1078,8 +1100,10 @@ export type ActorWorkflowStateCst =
 	| ReceiveStateCst
 	| SendStateCst
 	| SendBatchStateCst
+	| BroadcastStateCst
 	| CallStateCst
 	| CallBatchStateCst
+	| CallAllStateCst
 	| ReplyStateCst;
 
 export type ActorDefinitionCst = {
@@ -1144,8 +1168,10 @@ export type StateCst =
 	| MapStateCst
 	| SendStateCst
 	| SendBatchStateCst
+	| BroadcastStateCst
 	| CallStateCst
-	| CallBatchStateCst;
+	| CallBatchStateCst
+	| CallAllStateCst;
 
 export type ChartCst = ActorOwnerCst & {
 	kind: "chart";
@@ -1378,6 +1404,21 @@ export type SendBatchStateAst = Readonly<{
 	inputs: ValueAst;
 }>;
 
+export type BroadcastStateAst = Readonly<{
+	kind: "broadcast";
+	id: StateId;
+	parent?: StatePath;
+	to: StatePath;
+	/** Authored with exclude: self(); excludes the sending actorMap member's own occurrence. */
+	excludeSelf?: true;
+	/** Dynamic member key to exclude from the broadcast. */
+	exclude?: AgentTextValueAst;
+	event: string;
+	target: StateId;
+	transitions: Readonly<Record<EventType, TransitionAst>>;
+	input: ValueAst;
+}>;
+
 export type CallStateAst = Readonly<{
 	kind: "call";
 	id: StateId;
@@ -1404,6 +1445,21 @@ export type CallBatchStateAst = Readonly<{
 	transitions: Readonly<Record<EventType, TransitionAst>>;
 }>;
 
+export type CallAllStateAst = Readonly<{
+	kind: "callAll";
+	id: StateId;
+	parent?: StatePath;
+	to: StatePath;
+	/** Authored with exclude: self(); excludes the sending actorMap member's own occurrence. */
+	excludeSelf?: true;
+	/** Dynamic member key to exclude from the callAll fan-out. */
+	exclude?: AgentTextValueAst;
+	event: string;
+	input: ValueAst;
+	target: StateId;
+	transitions: Readonly<Record<EventType, TransitionAst>>;
+}>;
+
 export type ReplyStateAst = Readonly<{
 	kind: "reply";
 	id: StateId;
@@ -1419,8 +1475,10 @@ export type ActorWorkflowStateAst =
 	| ReceiveStateAst
 	| SendStateAst
 	| SendBatchStateAst
+	| BroadcastStateAst
 	| CallStateAst
 	| CallBatchStateAst
+	| CallAllStateAst
 	| ReplyStateAst;
 
 export type ActorDefinitionAst = Readonly<{
@@ -1490,8 +1548,10 @@ export type StateAst =
 	| MapStateAst
 	| SendStateAst
 	| SendBatchStateAst
+	| BroadcastStateAst
 	| CallStateAst
-	| CallBatchStateAst;
+	| CallBatchStateAst
+	| CallAllStateAst;
 
 export type CompletionDeclarationAst = Readonly<{
 	name: string;

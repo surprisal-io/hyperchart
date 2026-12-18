@@ -136,12 +136,14 @@ export type HyperchartInspectActorMessageContract = {
 };
 
 export type HyperchartInspectActorMessageDefinition = {
-	kind: "send" | "sendBatch" | "call" | "callBatch" | "receive" | "reply";
+	kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll" | "receive" | "reply";
 	to?: string;
 	resolvedTo?: string;
 	targetKind?: "actor" | "self";
 	/** actorMap member key as authored: a literal key or a template preview. */
 	key?: string;
+	/** Excluded member for broadcast()/callAll(): "self()" or a key/template preview. */
+	exclude?: string;
 	event?: string;
 	target?: string;
 	payload?: {
@@ -168,8 +170,10 @@ export type HyperchartInspectState = {
 		| "tsImport"
 		| "send"
 		| "sendBatch"
+		| "broadcast"
 		| "call"
 		| "callBatch"
+		| "callAll"
 		| "receive"
 		| "reply"
 		| "map"
@@ -215,12 +219,14 @@ export type HyperchartInspectState = {
 	branches?: HyperchartInspectBranch[];
 	transitions?: HyperchartInspectTransition[];
 	actorMessageLink?: {
-		kind: "send" | "sendBatch" | "call" | "callBatch";
+		kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll";
 		to: string;
 		event: string;
 		self?: true;
 		/** actorMap member key as authored: a literal key or a template preview. */
 		key?: string;
+		/** Excluded member for broadcast()/callAll(). */
+		exclude?: string;
 	};
 	actorMessageDefinition?: HyperchartInspectActorMessageDefinition;
 	finalConfig?: {
@@ -378,9 +384,17 @@ function callBatchResultSchema(
 	return reply?.kind === "single" ? { type: "array", items: reply.schema.schema } : undefined;
 }
 
+function callAllResultSchema(
+	ast: ChartAst,
+	state: Extract<StateAst | ActorWorkflowStateAst, { kind: "callAll" }>,
+): JsonSchema | undefined {
+	const reply = ast.actors[state.to]?.protocol[state.event]?.reply;
+	return reply?.kind === "single" ? { type: "object", additionalProperties: reply.schema.schema } : undefined;
+}
+
 type OutgoingMessagingStateAst = Extract<
 	StateAst | ActorWorkflowStateAst,
-	{ kind: "send" | "sendBatch" | "call" | "callBatch" }
+	{ kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll" }
 >;
 
 function outgoingActorMessageDefinition(
@@ -388,42 +402,74 @@ function outgoingActorMessageDefinition(
 	state: OutgoingMessagingStateAst,
 ): HyperchartInspectActorMessageDefinition {
 	const message = ast.actors[state.to]?.protocol[state.event];
-	const source = hyperchartValueSource(state.kind === "send" || state.kind === "call" ? state.input : state.inputs);
+	const isBatch = state.kind === "sendBatch" || state.kind === "callBatch";
+	const payloadExpr = isBatch ? state.inputs : state.input;
+	const source = hyperchartValueSource(payloadExpr);
 	const authoredSelf = (state.kind === "send" || state.kind === "sendBatch") && state.self === true;
+	const exclude =
+		state.kind === "broadcast" || state.kind === "callAll"
+			? state.excludeSelf === true
+				? "self()"
+				: state.exclude === undefined
+					? undefined
+					: agentTextPreview(state.exclude)
+			: undefined;
 	return {
 		kind: state.kind,
 		to: authoredSelf ? "self()" : state.to,
 		...(authoredSelf ? { resolvedTo: state.to, targetKind: "self" as const } : { targetKind: "actor" as const }),
-		...(state.key === undefined ? {} : { key: agentTextPreview(state.key) }),
+		...("key" in state && state.key !== undefined ? { key: agentTextPreview(state.key) } : {}),
+		...(exclude === undefined ? {} : { exclude }),
 		event: state.event,
 		...(state.target === undefined ? {} : { target: state.target }),
 		payload: {
-			label: state.kind === "send" || state.kind === "call" ? "input" : "inputs",
+			label: isBatch ? "inputs" : "input",
 			source,
-			value: inspectValue(state.kind === "send" || state.kind === "call" ? state.input : state.inputs),
+			value: inspectValue(payloadExpr),
 			...(message === undefined ? {} : { schema: message.input.schema }),
 		},
 		...(message === undefined ? {} : { contracts: [inspectActorMessageContract(state.event, message)] }),
 	};
 }
 
-/** Link, task label, and key refs shared by chart-level and actor-internal outgoing messaging states. */
+/** Link, task label, and key/exclude refs shared by chart-level and actor-internal outgoing messaging states. */
 function outgoingActorMessageFields(state: OutgoingMessagingStateAst): {
 	task: string;
 	actorMessageLink: NonNullable<HyperchartInspectState["actorMessageLink"]>;
 	refs?: HyperchartInspectRef[];
 } {
 	const authoredSelf = (state.kind === "send" || state.kind === "sendBatch") && state.self === true;
-	const key = state.key === undefined ? undefined : agentTextPreview(state.key);
-	const refs = state.key === undefined || typeof state.key === "string" ? [] : uniqueRefs(templateRefs(state.key));
+	const isFanout = state.kind === "broadcast" || state.kind === "callAll";
+	const key = "key" in state && state.key !== undefined ? agentTextPreview(state.key) : undefined;
+	const exclude = isFanout
+		? state.excludeSelf === true
+			? "self()"
+			: state.exclude === undefined
+				? undefined
+				: agentTextPreview(state.exclude)
+		: undefined;
+	const rawRefs: HyperchartInspectRef[] = [];
+	if ("key" in state && state.key !== undefined && typeof state.key !== "string") {
+		rawRefs.push(...templateRefs(state.key));
+	}
+	if (isFanout && state.exclude !== undefined && typeof state.exclude !== "string") {
+		rawRefs.push(...templateRefs(state.exclude));
+	}
+	const refs = uniqueRefs(rawRefs);
+	const targetLabel = authoredSelf
+		? "self()"
+		: isFanout
+			? `${state.to}/*${exclude === undefined ? "" : ` (except ${exclude})`}`
+			: `${state.to}${key === undefined ? "" : `#${key}`}`;
 	return {
-		task: `${state.event} → ${authoredSelf ? "self()" : state.to}${key === undefined ? "" : `#${key}`}`,
+		task: `${state.event} → ${targetLabel}`,
 		actorMessageLink: {
 			kind: state.kind,
 			to: state.to,
 			event: state.event,
 			...(authoredSelf ? { self: true as const } : {}),
 			...(key === undefined ? {} : { key }),
+			...(exclude === undefined ? {} : { exclude }),
 		},
 		...(refs.length === 0 ? {} : { refs }),
 	};
@@ -521,7 +567,7 @@ function actorDefinitionStates(
 				transitions: [{ event: state.event ?? "reply", target: `${actorBase}.${state.target}` }],
 			};
 		}
-		if (state.kind === "send" || state.kind === "sendBatch") {
+		if (state.kind === "send" || state.kind === "sendBatch" || state.kind === "broadcast") {
 			return {
 				...common,
 				kind: state.kind,
@@ -530,7 +576,12 @@ function actorDefinitionStates(
 				transitions: [{ event: "ENQUEUED", target: `${actorBase}.${state.target}` }],
 			};
 		}
-		const batchReply = state.kind === "callBatch" ? callBatchResultSchema(ast, state) : undefined;
+		const batchReply =
+			state.kind === "callBatch"
+				? callBatchResultSchema(ast, state)
+				: state.kind === "callAll"
+					? callAllResultSchema(ast, state)
+					: undefined;
 		return {
 			...common,
 			kind: state.kind,
@@ -543,7 +594,7 @@ function actorDefinitionStates(
 }
 
 function actorTransitionEntries(actorBase: string, state: ActorWorkflowStateAst): HyperchartInspectTransition[] {
-	if (state.kind === "send" || state.kind === "sendBatch") {
+	if (state.kind === "send" || state.kind === "sendBatch" || state.kind === "broadcast") {
 		return [{ event: "ENQUEUED", target: `${actorBase}.${state.target}` }];
 	}
 	if (state.kind === "reply") {
@@ -552,7 +603,7 @@ function actorTransitionEntries(actorBase: string, state: ActorWorkflowStateAst)
 	if (state.kind === "receive") {
 		return Object.entries(state.on).map(([event, target]) => ({ event, target: `${actorBase}.${target}` }));
 	}
-	if ((state.kind === "call" || state.kind === "callBatch") && state.target !== undefined) {
+	if ((state.kind === "call" || state.kind === "callBatch" || state.kind === "callAll") && state.target !== undefined) {
 		return [{ event: "ACTOR_REPLY", target: `${actorBase}.${state.target}` }];
 	}
 	if (state.kind === "call") {
@@ -593,7 +644,7 @@ function stateFromAst(
 	if (state.kind === "state") {
 		return actionStateFromAst(ast, path, state, options);
 	}
-	if (state.kind === "send" || state.kind === "sendBatch") {
+	if (state.kind === "send" || state.kind === "sendBatch" || state.kind === "broadcast") {
 		return {
 			id: path,
 			kind: state.kind,
@@ -601,8 +652,13 @@ function stateFromAst(
 			actorMessageDefinition: outgoingActorMessageDefinition(ast, state),
 		};
 	}
-	if (state.kind === "call" || state.kind === "callBatch") {
-		const batchReply = state.kind === "callBatch" ? callBatchResultSchema(ast, state) : undefined;
+	if (state.kind === "call" || state.kind === "callBatch" || state.kind === "callAll") {
+		const batchReply =
+			state.kind === "callBatch"
+				? callBatchResultSchema(ast, state)
+				: state.kind === "callAll"
+					? callAllResultSchema(ast, state)
+					: undefined;
 		return {
 			id: path,
 			kind: state.kind,
@@ -1067,10 +1123,10 @@ function transitionEntries(state: Exclude<StateAst, { kind: "final" }>): Hyperch
 		target: siblingStatePath(state.parent, transition.target),
 		...(transition.input === undefined ? {} : { input: transitionInputsInfo(transition.input) }),
 	}));
-	if (state.kind === "send" || state.kind === "sendBatch") {
+	if (state.kind === "send" || state.kind === "sendBatch" || state.kind === "broadcast") {
 		entries.push({ event: "ENQUEUED", target: siblingStatePath(state.parent, state.target) });
 	}
-	if ((state.kind === "call" || state.kind === "callBatch") && state.target !== undefined) {
+	if ((state.kind === "call" || state.kind === "callBatch" || state.kind === "callAll") && state.target !== undefined) {
 		entries.push({ event: "ACTOR_REPLY", target: siblingStatePath(state.parent, state.target) });
 	}
 	if (state.kind === "compound" || state.kind === "parallel" || state.kind === "map") {
