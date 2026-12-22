@@ -3,12 +3,7 @@ import { parseChartModuleSync } from "../core/inspect.js";
 import { assertRunOwnership, assertStoppedRun } from "./branches.js";
 import { BranchExecution } from "../execution/branch_execution.js";
 import { findRewindMatch, type RewindMatch } from "../execution/rewind.js";
-export {
-	findRewindMatch,
-	resolveRetryRewindSeq,
-	type RetryRewindReader,
-	semanticStatesForRecord,
-} from "../execution/rewind.js";
+export { findRewindMatch, semanticStatesForRecord } from "../execution/rewind.js";
 import { collectBranches, type RunLogStore } from "../runtime/generic/log_store.js";
 import { openRunLogStore } from "../runtime/generic/log_store_factory.js";
 import { PostgresLogStore } from "../runtime/generic/postgres_log_store.js";
@@ -23,7 +18,7 @@ export type RewindOptions = {
 	branchId: BranchId;
 	state?: string;
 	seqId?: number;
-	to?: "compatible" | "retry";
+	to?: "compatible";
 	mode: RewindMode;
 	/** Working directory the run must belong to; rewinding a foreign run is refused. */
 	cwd: string;
@@ -47,7 +42,7 @@ export type RewindResult = {
 export async function rewindHyperchartRun(opts: RewindOptions): Promise<RewindResult> {
 	const targetCount = [opts.state, opts.seqId, opts.to].filter((target) => target !== undefined).length;
 	if (targetCount !== 1) {
-		throw new Error("rewind requires exactly one of state, seqId, or to=(compatible|retry)");
+		throw new Error("rewind requires exactly one of state, seqId, or to=compatible");
 	}
 	const status = await readRunStatus(opts.runId);
 	const live = isRunLive(status);

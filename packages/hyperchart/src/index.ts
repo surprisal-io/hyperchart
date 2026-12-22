@@ -40,8 +40,6 @@ export type {
 	GatePayloadExpr,
 	ActionStateAst,
 	ActionStateCst,
-	RetryFromAst,
-	RetryFromCst,
 	AfterCst,
 	AgentActionAst,
 	AgentActionCst,

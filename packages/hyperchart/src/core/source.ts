@@ -393,7 +393,6 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 							["target", stringDsl(state.after.target)],
 						]),
 			],
-			["retryFrom", retryFromDsl(state.retryFrom)],
 		]);
 	}
 	if (state.kind === "send") {
@@ -542,19 +541,6 @@ function actionDsl(action: StateActionAst): string {
 		["options", action.options.length === 0 ? undefined : arrayDsl(action.options.map(stringDsl))],
 		["reply", action.reply === undefined ? undefined : schemaDsl(action.reply)],
 	])})`;
-}
-
-function retryFromDsl(retryFrom: ActionStateAst["retryFrom"]): string | undefined {
-	if (retryFrom === undefined) {
-		return undefined;
-	}
-	if (retryFrom.whenCodes === undefined) {
-		return stringDsl(retryFrom.state);
-	}
-	return objectDsl([
-		["state", stringDsl(retryFrom.state)],
-		["whenCodes", arrayDsl(retryFrom.whenCodes.map(stringDsl))],
-	]);
 }
 
 function emitsDsl(emits: ActionStateAst["emit"]): string | undefined {
