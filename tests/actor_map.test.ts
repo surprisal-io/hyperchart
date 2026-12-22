@@ -67,7 +67,7 @@ class ActorMapRuntime implements Runtime {
 		private readonly onAgent: (
 			effect: AgentEffect,
 		) => { type: string; output?: unknown } | Promise<{ type: string; output?: unknown }>,
-		private readonly options: { failBroadcast?: string } = {},
+		private readonly options: { failEnqueue?: string } = {},
 	) {
 		this.initialArgs = args;
 	}
@@ -94,14 +94,12 @@ class ActorMapRuntime implements Runtime {
 			} else if (effect.kind === "actor_create") {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "create", ok: true });
 			} else if (effect.kind === "actor_enqueue") {
-				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "enqueue", ok: true });
-			} else if (effect.kind === "actor_broadcast") {
 				this.queue.send({
 					kind: "actor_effect",
 					effectId: effect.id,
-					operation: "broadcast",
-					ok: this.options.failBroadcast === undefined,
-					...(this.options.failBroadcast === undefined ? {} : { error: this.options.failBroadcast }),
+					operation: "enqueue",
+					ok: this.options.failEnqueue === undefined,
+					...(this.options.failEnqueue === undefined ? {} : { error: this.options.failEnqueue }),
 				});
 			} else if (effect.kind === "actor_reply") {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "reply", ok: true });
@@ -1462,7 +1460,7 @@ describe("actorMap and parametrized agent()", () => {
 			}
 		});
 
-		it("emits ActorBroadcastEffect (not ActorEnqueueEffect) and attributes validation failures to the producer state even on empty actorMap", async () => {
+		it("emits unified ActorEnqueueEffect with empty deliveries and attributes validation failures to the producer state", async () => {
 			const Worker = actor({
 				input: MemberInput,
 				protocol: BroadcastProtocol,
@@ -1487,18 +1485,16 @@ describe("actorMap and parametrized agent()", () => {
 				}),
 			);
 			const runtime = new ActorMapRuntime(ast, { team: {} }, () => ({ type: "OK" }), {
-				failBroadcast: "invalid topic",
+				failEnqueue: "invalid topic",
 			});
 			const finished = await loop(runtime);
-			const broadcastEffects = runtime.effects.filter((effect) => effect.kind === "actor_broadcast");
 			const enqueueEffects = runtime.effects.filter((effect) => effect.kind === "actor_enqueue");
-			expect(broadcastEffects).toHaveLength(1);
-			expect(enqueueEffects).toHaveLength(0);
-			expect(broadcastEffects[0]).toMatchObject({
-				kind: "actor_broadcast",
-				input: { topic: "x" },
+			expect(enqueueEffects).toHaveLength(1);
+			expect(enqueueEffects[0]).toMatchObject({
+				kind: "actor_enqueue",
+				inputs: [{ topic: "x" }],
 				producerVisit: 1,
-				targets: [],
+				deliveries: [],
 			});
 			expect(finished.projection.failure).toMatchObject({
 				origin: "announce",

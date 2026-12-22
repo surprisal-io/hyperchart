@@ -187,9 +187,7 @@ export class ChartRuntime implements Runtime {
 					case "actor_enqueue":
 						this.track(
 							Promise.all(
-								effect.messages.map((message) =>
-									checkSchemaAsync(effect.schema, message.input, this.options.schemaRegistry),
-								),
+								effect.inputs.map((input) => checkSchemaAsync(effect.schema, input, this.options.schemaRegistry)),
 							).then((checks) => {
 								const errors = checks.flatMap((check, index) =>
 									check.ok ? [] : check.errors.map((error) => `inputs[${index}]: ${error}`),
@@ -202,23 +200,6 @@ export class ChartRuntime implements Runtime {
 									...(errors.length === 0
 										? {}
 										: { error: `Atomic actor batch validation failed: ${errors.join("; ")}` }),
-								});
-							}),
-						);
-						break;
-					case "actor_broadcast":
-						this.track(
-							checkSchemaAsync(effect.schema, effect.input, this.options.schemaRegistry).then((check) => {
-								this.send({
-									kind: "actor_effect",
-									effectId: effect.id,
-									operation: "broadcast",
-									ok: check.ok,
-									...(check.ok
-										? {}
-										: {
-												error: `Actor broadcast input does not match exact protocol schema: ${check.errors.join("; ")}`,
-											}),
 								});
 							}),
 						);

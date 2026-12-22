@@ -643,7 +643,7 @@ function isProjectedMessage(value: unknown): boolean {
 		isExactRecord(
 			value,
 			["messageId", "event", "input", "producerState", "producerVisit", "batchIndex", "status"],
-			["callId", "receiveState", "replyEvent", "replyOutput", "workerIndex"],
+			["callId", "memberKey", "receiveState", "replyEvent", "replyOutput", "workerIndex"],
 		) &&
 		isNonEmptyString(value.messageId) &&
 		isNonEmptyString(value.event) &&
@@ -651,6 +651,7 @@ function isProjectedMessage(value: unknown): boolean {
 		isPath(value.producerState) &&
 		isPositiveInteger(value.producerVisit) &&
 		(value.callId === undefined || isNonEmptyString(value.callId)) &&
+		(value.memberKey === undefined || isNonEmptyString(value.memberKey)) &&
 		isNonNegativeInteger(value.batchIndex) &&
 		isOneOf(value.status, ["queued", "accepted", "replied", "settled", "failed", "cancelled"]) &&
 		(value.receiveState === undefined || isPath(value.receiveState)) &&
@@ -667,7 +668,6 @@ function isPendingActorCall(value: unknown): boolean {
 		!isRecord(value) ||
 		!isNonEmptyString(value.callId) ||
 		!isPath(value.callerState) ||
-		!isPath(value.occurrence) ||
 		!isOneOf(value.status, ["enqueued", "accepted", "partial"])
 	) {
 		return false;
@@ -675,16 +675,27 @@ function isPendingActorCall(value: unknown): boolean {
 	if (value.kind === "singleton") {
 		return (
 			isExactRecord(value, ["kind", "callId", "callerState", "occurrence", "messageId", "status"], []) &&
+			isPath(value.occurrence) &&
 			isNonEmptyString(value.messageId)
 		);
 	}
 	if (value.kind === "batch") {
+		const occurrences = value.occurrences;
 		return (
-			isExactRecord(value, ["kind", "callId", "callerState", "occurrence", "messageIds", "status"], []) &&
+			isExactRecord(
+				value,
+				["kind", "callId", "callerState", "occurrences", "messageIds", "expectedCount", "resultKind", "status"],
+				[],
+			) &&
+			isRecord(occurrences) &&
 			isStringArray(value.messageIds) &&
 			value.messageIds.length > 0 &&
-			value.messageIds.every(isNonEmptyString) &&
-			new Set(value.messageIds).size === value.messageIds.length
+			value.messageIds.every((id) => isNonEmptyString(id) && isPath(occurrences[id])) &&
+			Object.keys(occurrences).length === value.messageIds.length &&
+			new Set(value.messageIds).size === value.messageIds.length &&
+			isPositiveInteger(value.expectedCount) &&
+			value.messageIds.length <= value.expectedCount &&
+			isOneOf(value.resultKind, ["array", "map"])
 		);
 	}
 	return false;
@@ -914,9 +925,10 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 	if (
 		!Object.values(projection.pendingActorCalls).every((call) => {
 			const node = producerStateFor(ast, projection, call.callerState);
-			if (call.kind === "map") {
+			if (call.kind === "batch") {
+				const expectedNodeKind = call.resultKind === "map" ? "callAll" : "callBatch";
 				return (
-					node?.kind === "callAll" &&
+					node?.kind === expectedNodeKind &&
 					call.messageIds.every((messageId) => {
 						const occ = call.occurrences[messageId];
 						const message = projection.liveActorMessages[messageId];
@@ -929,14 +941,12 @@ function projectionMatchesAst(projection: BranchProjection, ast: ChartAst): bool
 					})
 				);
 			}
-			const messageIds = call.kind === "singleton" ? [call.messageId] : call.messageIds;
+			const message = projection.liveActorMessages[call.messageId];
 			return (
-				(node?.kind === "call" || node?.kind === "callBatch") &&
+				node?.kind === "call" &&
 				projectedEndpoint(projection, call.occurrence) !== undefined &&
-				messageIds.every((messageId) => {
-					const message = projection.liveActorMessages[messageId];
-					return message?.callId === call.callId && messageCoordinatesMatchAst(ast, projection, message);
-				})
+				message?.callId === call.callId &&
+				messageCoordinatesMatchAst(ast, projection, message)
 			);
 		})
 	) {

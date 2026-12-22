@@ -883,7 +883,7 @@ describe("ChartRuntime", () => {
 		const badState = await withTimeout(start(badRuntime, { team: { a: { role: "a" } }, topic: "" }));
 		expect(badState.projection.failure).toMatchObject({
 			origin: "announce",
-			error: expect.stringContaining("Actor broadcast input does not match exact protocol schema"),
+			error: expect.stringContaining("Atomic actor batch validation failed"),
 		});
 	});
 });

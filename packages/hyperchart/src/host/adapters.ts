@@ -502,7 +502,7 @@ export function hyperchartRunFromRuntime(
 	];
 	const actorOccurrences: HyperchartActorOccurrenceInfo[] = latestProjectedActors.map((actor) => {
 		const pending = Object.values(projection.pendingActorCalls).find((call) =>
-			call.kind === "map"
+			call.kind === "batch"
 				? Object.values(call.occurrences).includes(actor.occurrence)
 				: call.occurrence === actor.occurrence,
 		);
@@ -649,7 +649,7 @@ export function hyperchartRunFromRuntime(
 			};
 		});
 		const batchCalls = Object.values(projection.pendingActorCalls).flatMap((call) => {
-			if (call.kind !== "batch" || call.occurrence !== actor.occurrence) {
+			if (call.kind !== "batch" || !Object.values(call.occurrences).includes(actor.occurrence)) {
 				return [];
 			}
 			const items = call.messageIds.flatMap((messageId) => {
