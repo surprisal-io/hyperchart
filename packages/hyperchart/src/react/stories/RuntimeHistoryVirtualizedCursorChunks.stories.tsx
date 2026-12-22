@@ -117,11 +117,16 @@ class SemanticStoryRuntime implements Runtime {
 				this.push({ kind: "tsImport", effectId: effect.id, event: { type: "DONE" } });
 			} else if (effect.kind === "agent") {
 				this.push({ kind: "agent", effectId: effect.id, outcome: { kind: "completed", event: { type: "DONE" } } });
-			} else if (effect.kind === "actor_create" || effect.kind === "actor_enqueue" || effect.kind === "actor_reply") {
+			} else if (
+				effect.kind === "actor_create" ||
+				effect.kind === "actor_enqueue" ||
+				effect.kind === "actor_broadcast" ||
+				effect.kind === "actor_reply"
+			) {
 				this.push({
 					kind: "actor_effect",
 					effectId: effect.id,
-					operation: effect.kind === "actor_create" ? "create" : effect.kind === "actor_enqueue" ? "enqueue" : "reply",
+					operation: effect.kind.slice("actor_".length) as "create" | "enqueue" | "broadcast" | "reply",
 					ok: true,
 				});
 			} else if (effect.kind !== "cancel") {

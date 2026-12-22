@@ -67,6 +67,7 @@ class ActorMapRuntime implements Runtime {
 		private readonly onAgent: (
 			effect: AgentEffect,
 		) => { type: string; output?: unknown } | Promise<{ type: string; output?: unknown }>,
+		private readonly options: { failBroadcast?: string } = {},
 	) {
 		this.initialArgs = args;
 	}
@@ -94,6 +95,14 @@ class ActorMapRuntime implements Runtime {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "create", ok: true });
 			} else if (effect.kind === "actor_enqueue") {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "enqueue", ok: true });
+			} else if (effect.kind === "actor_broadcast") {
+				this.queue.send({
+					kind: "actor_effect",
+					effectId: effect.id,
+					operation: "broadcast",
+					ok: this.options.failBroadcast === undefined,
+					...(this.options.failBroadcast === undefined ? {} : { error: this.options.failBroadcast }),
+				});
 			} else if (effect.kind === "actor_reply") {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "reply", ok: true });
 			} else if (effect.kind === "agent") {
@@ -1451,6 +1460,50 @@ describe("actorMap and parametrized agent()", () => {
 			if (!voidCallAll.ok) {
 				expect(voidCallAll.diagnostics.map((d) => d.code)).toContain("INVALID_CALL_BATCH_REPLY");
 			}
+		});
+
+		it("emits ActorBroadcastEffect (not ActorEnqueueEffect) and attributes validation failures to the producer state even on empty actorMap", async () => {
+			const Worker = actor({
+				input: MemberInput,
+				protocol: BroadcastProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { NOTICE: "ack", PEER: "ack_peer" } }),
+					ack: reply({ target: "idle" }),
+					ack_peer: reply({ target: "idle" }),
+				},
+			});
+			const team = actorMap(Worker)(arg("team"));
+			const ast = parsed(
+				chart({
+					kind: "chart",
+					id: "broadcast-effect-validation",
+					actors: { team },
+					initial: "announce",
+					states: {
+						announce: broadcast({ to: team, event: "NOTICE", input: { topic: "x" }, target: "done" }),
+						done: final(),
+					},
+				}),
+			);
+			const runtime = new ActorMapRuntime(ast, { team: {} }, () => ({ type: "OK" }), {
+				failBroadcast: "invalid topic",
+			});
+			const finished = await loop(runtime);
+			const broadcastEffects = runtime.effects.filter((effect) => effect.kind === "actor_broadcast");
+			const enqueueEffects = runtime.effects.filter((effect) => effect.kind === "actor_enqueue");
+			expect(broadcastEffects).toHaveLength(1);
+			expect(enqueueEffects).toHaveLength(0);
+			expect(broadcastEffects[0]).toMatchObject({
+				kind: "actor_broadcast",
+				input: { topic: "x" },
+				producerVisit: 1,
+				targets: [],
+			});
+			expect(finished.projection.failure).toMatchObject({
+				origin: "announce",
+				error: "invalid topic",
+			});
 		});
 	});
 });

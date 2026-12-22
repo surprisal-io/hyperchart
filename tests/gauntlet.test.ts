@@ -117,11 +117,12 @@ async function runLive(ast: ChartAst, options: LiveOptions = {}) {
 					}
 					case "actor_create":
 					case "actor_enqueue":
+					case "actor_broadcast":
 					case "actor_reply":
 						events.push({
 							kind: "actor_effect",
 							effectId: effect.id,
-							operation: effect.kind.slice("actor_".length) as "create" | "enqueue" | "reply",
+							operation: effect.kind.slice("actor_".length) as "create" | "enqueue" | "broadcast" | "reply",
 							ok: true,
 						});
 						break;

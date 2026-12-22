@@ -227,6 +227,8 @@ export type {
 	ActorEffect,
 	ActorCreateEffect,
 	ActorEnqueueEffect,
+	ActorBroadcastEffect,
+	ActorBroadcastTarget,
 	ActorReplyEffect,
 	ActorEffectMachineEvent,
 	AgentEffect,

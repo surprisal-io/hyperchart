@@ -206,6 +206,23 @@ export class ChartRuntime implements Runtime {
 							}),
 						);
 						break;
+					case "actor_broadcast":
+						this.track(
+							checkSchemaAsync(effect.schema, effect.input, this.options.schemaRegistry).then((check) => {
+								this.send({
+									kind: "actor_effect",
+									effectId: effect.id,
+									operation: "broadcast",
+									ok: check.ok,
+									...(check.ok
+										? {}
+										: {
+												error: `Actor broadcast input does not match exact protocol schema: ${check.errors.join("; ")}`,
+											}),
+								});
+							}),
+						);
+						break;
 					case "actor_reply":
 						this.track(
 							(effect.schema === undefined

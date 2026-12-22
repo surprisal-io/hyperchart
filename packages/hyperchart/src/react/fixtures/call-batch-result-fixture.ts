@@ -95,12 +95,12 @@ class BatchStoryRuntime implements Runtime {
 				}
 				case "actor_create":
 				case "actor_enqueue":
+				case "actor_broadcast":
 				case "actor_reply":
 					this.push({
 						kind: "actor_effect",
 						effectId: effect.id,
-						operation:
-							effect.kind === "actor_create" ? "create" : effect.kind === "actor_enqueue" ? "enqueue" : "reply",
+						operation: effect.kind.slice("actor_".length) as "create" | "enqueue" | "broadcast" | "reply",
 						ok: true,
 					});
 					break;
