@@ -8,6 +8,7 @@ import { gatePayloadArtifactLeaves, isArtifactOfAst, isInputRef } from "./types.
 import { SchemaRegistry } from "./schema_registry.js";
 import type {
 	ActionStateAst,
+	RetryFromAst,
 	ActionUID,
 	ActorDeclarationAst,
 	ActorPoolDeclarationAst,
@@ -2649,6 +2650,7 @@ function collectState(
 		const inputs = toInputDeclarations(input.input, `${pointer}/input`, diagnostics, source, schemaRegistry);
 		const transitions = toTransitionMap(input.transitions, `${pointer}/transitions`, diagnostics, source);
 		const after = toAfter(input.after, `${pointer}/after`, diagnostics, source);
+		const retryFrom = toRetryFrom(input.retryFrom, `${pointer}/retryFrom`, diagnostics, source);
 		if (action?.kind === "waitFor") {
 			if (Object.keys(transitions ?? {}).length !== 1 || transitions?.[action.event] === undefined) {
 				diagnostics.push(
@@ -2711,11 +2713,96 @@ function collectState(
 			...(inputs === undefined ? {} : { input: inputs }),
 			transitions: transitions ?? {},
 			...(after === undefined ? {} : { after }),
+			...(retryFrom === undefined ? {} : { retryFrom }),
 		} satisfies ActionStateAst);
 		return;
 	}
 
 	diagnostics.push(diagnostic("MISSING_ACTION", "Non-final state must define exactly one action.", pointer, source));
+}
+
+function toRetryFrom(
+	input: unknown,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): RetryFromAst | undefined {
+	if (input === undefined) {
+		return undefined;
+	}
+	if (typeof input === "string") {
+		const state = input.trim();
+		if (state.length === 0) {
+			diagnostics.push(
+				diagnostic("INVALID_RETRY_FROM", "retryFrom state path must be a non-empty string.", pointer, source),
+			);
+			return undefined;
+		}
+		return deepFreeze({ state });
+	}
+	if (!isRecord(input)) {
+		diagnostics.push(
+			diagnostic(
+				"INVALID_RETRY_FROM",
+				"retryFrom must be a state path string or { state, whenCodes? }.",
+				pointer,
+				source,
+			),
+		);
+		return undefined;
+	}
+	for (const key of Object.keys(input)) {
+		if (key !== "state" && key !== "whenCodes") {
+			diagnostics.push(
+				diagnostic(
+					"INVALID_RETRY_FROM",
+					`Unknown retryFrom property '${key}'.`,
+					`${pointer}/${escapePointer(key)}`,
+					source,
+				),
+			);
+		}
+	}
+	const state = typeof input.state === "string" ? input.state.trim() : "";
+	if (state.length === 0) {
+		diagnostics.push(
+			diagnostic("INVALID_RETRY_FROM", "retryFrom.state must be a non-empty state path.", `${pointer}/state`, source),
+		);
+		return undefined;
+	}
+	if (input.whenCodes === undefined) {
+		return deepFreeze({ state });
+	}
+	if (!Array.isArray(input.whenCodes) || input.whenCodes.length === 0) {
+		diagnostics.push(
+			diagnostic(
+				"INVALID_RETRY_FROM",
+				"retryFrom.whenCodes must be a non-empty array of non-empty error code strings.",
+				`${pointer}/whenCodes`,
+				source,
+			),
+		);
+		return undefined;
+	}
+	const codes: string[] = [];
+	for (const [index, entry] of input.whenCodes.entries()) {
+		const trimmed = typeof entry === "string" ? entry.trim() : "";
+		if (trimmed.length === 0) {
+			diagnostics.push(
+				diagnostic(
+					"INVALID_RETRY_FROM",
+					"retryFrom.whenCodes entries must be non-empty strings.",
+					`${pointer}/whenCodes/${index}`,
+					source,
+				),
+			);
+			return undefined;
+		}
+		if (!codes.includes(trimmed)) {
+			codes.push(trimmed);
+		}
+	}
+	return deepFreeze({ state, whenCodes: codes });
 }
 
 function resolveBorrowedArtifacts(
@@ -3100,6 +3187,28 @@ function validateTargets(
 			}
 		}
 		if (node.kind === "state") {
+			if (node.retryFrom !== undefined) {
+				const retryTarget = states[node.retryFrom.state];
+				if (retryTarget === undefined) {
+					diagnostics.push(
+						diagnostic(
+							"UNKNOWN_RETRY_FROM_TARGET",
+							`retryFrom in state '${path}' targets unknown state '${node.retryFrom.state}'.`,
+							`${pointer}/retryFrom`,
+							source,
+						),
+					);
+				} else if (retryTarget.kind !== "state" && retryTarget.kind !== "compound") {
+					diagnostics.push(
+						diagnostic(
+							"INVALID_RETRY_FROM_TARGET",
+							`retryFrom in state '${path}' must target an action or compound state, not '${retryTarget.kind}' ('${node.retryFrom.state}').`,
+							`${pointer}/retryFrom`,
+							source,
+						),
+					);
+				}
+			}
 			// An artifactOf reference must resolve to exactly one declared artifact.
 			if (node.action.kind !== "user") {
 				const guard = node.action.kind === "agent" ? node.action.validation?.guard : undefined;

@@ -952,6 +952,20 @@ export type EmitCst = {
 	schema?: SchemaCst;
 };
 
+export type RetryFromCst =
+	| StatePath
+	| Readonly<{
+			/** Absolute state path (atomic or enclosing compound) to rewind before when retrying a failure from this state. */
+			state: StatePath;
+			/** Optional failure codes that trigger rewinding to `state`; other failures retry this state itself. */
+			whenCodes?: readonly string[];
+	  }>;
+
+export type RetryFromAst = Readonly<{
+	state: StatePath;
+	whenCodes?: readonly string[];
+}>;
+
 export type ActionStateCst = {
 	kind: "state";
 	action: StateActionCst;
@@ -960,6 +974,8 @@ export type ActionStateCst = {
 	input?: Record<string, SchemaCst>;
 	transitions?: TransitionMapCst;
 	after?: AfterCst;
+	/** Optional state (atomic or compound) to rewind before when retrying a failed visit of this state. */
+	retryFrom?: RetryFromCst;
 };
 
 export type TerminalNotificationCst = {
@@ -1290,6 +1306,7 @@ export type ActionStateAst = Readonly<{
 	input?: Readonly<Record<string, SchemaAst>>;
 	transitions: Readonly<Record<EventType, TransitionAst>>;
 	after?: Readonly<AfterCst>;
+	retryFrom?: RetryFromAst;
 }>;
 
 export type TerminalNotificationAst = Readonly<{
