@@ -6,6 +6,7 @@ const packageName = process.argv[2];
 const entryByPackage = {
 	"@surprisal/hyperchart": "packages/hyperchart/dist/index.js",
 	"@surprisal/pi-hyperchart": "packages/pi-hyperchart/dist/command.js",
+	"@surprisal/pi-durable-hyperchart": "packages/pi-durable-hyperchart/dist/index.js",
 };
 const entry = entryByPackage[packageName];
 if (entry === undefined) {
@@ -19,7 +20,7 @@ try {
 } catch {}
 
 run("npm", ["install", "--include=dev", "--ignore-scripts"], root);
-if (packageName === "@surprisal/pi-hyperchart") {
+if (packageName === "@surprisal/pi-hyperchart" || packageName === "@surprisal/pi-durable-hyperchart") {
 	run("npm", ["run", "build", "-w", "@surprisal/hyperchart"], root);
 }
 run("npm", ["run", "build", "-w", packageName], root);
