@@ -534,7 +534,7 @@ function openedComparable(record: Extract<DurableLogRecord | DurableRecordDraft,
 	return draft;
 }
 
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
 	return JSON.stringify(stableValue(value));
 }
 

@@ -1,9 +1,12 @@
+import { actorContextForState } from "../core/actors.js";
+import { nodeAt } from "../core/paths.js";
 import { allowedEventsForAction, type BranchProjection } from "../core/projection.js";
-import type { ChartAst, ChartEvent } from "../core/types.js";
+import type { ChartAst, ChartEvent, SchemaAst } from "../core/types.js";
 import type { SchemaRegistryLike } from "../core/schema_registry.js";
 import type { DurableRecordDraft, OpenedGateLog } from "../core/durable_events.js";
 import { createMachine, emittedRecordsForAcceptedCompletion } from "../core/machine.js";
 import { checkSchemaAsync } from "../runtime/generic/schema.js";
+import { stableStringify } from "../core/replay_check.js";
 
 /**
  * The addressed gate is not an open user interaction in the branch's current
@@ -60,8 +63,9 @@ export async function prepareUserInteractionResponseFromProjection(
 		throw new Error(`Event '${input.event.type}' is not allowed; expected one of ${events.join(", ")}`);
 	}
 	if (gate.reply !== undefined) {
+		const replySchema = resolveGateReplySchema(input.ast, gate, gate.reply);
 		const check = await checkSchemaAsync(
-			gate.reply,
+			replySchema,
 			"output" in input.event ? input.event.output : undefined,
 			input.schemaRegistry,
 		);
@@ -80,6 +84,18 @@ export async function prepareUserInteractionResponseFromProjection(
 		resolved,
 		...emittedRecordsForAcceptedCompletion(createMachine(input.ast, projection), gate.actionUid, input.event),
 	];
+}
+
+function resolveGateReplySchema(ast: ChartAst, gate: OpenedGateLog, recorded: SchemaAst): SchemaAst {
+	const node = actorContextForState(ast, gate.actionUid.state)?.node ?? nodeAt(ast, gate.actionUid.state);
+	if (node?.kind !== "state") {
+		return recorded;
+	}
+	const liveReply = node.action.kind === "gate" || node.action.kind === "user" ? node.action.reply : undefined;
+	if (liveReply !== undefined && stableStringify(liveReply) === stableStringify(recorded)) {
+		return liveReply;
+	}
+	return recorded;
 }
 
 function assertUserEventShape(event: ChartEvent): void {

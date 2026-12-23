@@ -5586,11 +5586,13 @@ function toSchemaAst(
 				runtimeContract === undefined
 					? z.toJSONSchema(input)
 					: z.toJSONSchema(input, { io: "input", unrepresentable: "any" });
-			return {
+			const ast: SchemaAst = {
 				kind: "jsonSchema",
 				schema,
 				...(runtimeContract === undefined ? {} : { runtimeContract }),
 			};
+			schemaRegistry.registerAst(ast, input);
+			return ast;
 		} catch (error) {
 			diagnostics.push(
 				diagnostic("INVALID_SCHEMA", `zod schema is not representable as JSON Schema: ${String(error)}`, path, source),
