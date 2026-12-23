@@ -101,8 +101,9 @@ try {
 function validateManifests() {
 	const core = JSON.parse(readFileSync(resolve(root, "packages/hyperchart/package.json"), "utf8"));
 	const pi = JSON.parse(readFileSync(resolve(root, "packages/pi-hyperchart/package.json"), "utf8"));
+	const piDurable = JSON.parse(readFileSync(resolve(root, "packages/pi-durable-hyperchart/package.json"), "utf8"));
 	const claude = JSON.parse(readFileSync(resolve(root, "packages/claude-hyperchart/package.json"), "utf8"));
-	for (const pkg of [core, pi, claude]) {
+	for (const pkg of [core, pi, piDurable, claude]) {
 		if (pkg.private === true) {
 			throw new Error("publishable packages must not be private");
 		}
@@ -110,7 +111,7 @@ function validateManifests() {
 			throw new Error("package versions must stay in lockstep");
 		}
 	}
-	for (const pkg of [pi, claude]) {
+	for (const pkg of [pi, piDurable, claude]) {
 		if (pkg.dependencies?.[core.name] !== core.version) {
 			throw new Error(`${pkg.name} must pin the matching core version`);
 		}
@@ -133,12 +134,16 @@ function validateManifests() {
 }
 
 function validateCrossPackageImports() {
-	for (const dir of ["packages/pi-hyperchart", "packages/claude-hyperchart"]) {
+	for (const dir of ["packages/pi-hyperchart", "packages/pi-durable-hyperchart", "packages/claude-hyperchart"]) {
 		const sourceFiles = [];
 		walk(resolve(root, dir), sourceFiles);
 		for (const file of sourceFiles.filter((file) => /\.(?:ts|tsx|mjs)$/.test(file))) {
 			const text = readFileSync(file, "utf8");
-			if (/from\s+["'][.]{1,2}\/.*packages\/(?:hyperchart|pi-hyperchart|claude-hyperchart)/.test(text)) {
+			if (
+				/from\s+["'][.]{1,2}\/.*packages\/(?:hyperchart|pi-hyperchart|pi-durable-hyperchart|claude-hyperchart)/.test(
+					text,
+				)
+			) {
 				throw new Error(`private cross-package relative import: ${file}`);
 			}
 		}
@@ -153,6 +158,7 @@ function validateMarkdownLinks() {
 		"skills",
 		"packages/hyperchart/README.md",
 		"packages/pi-hyperchart/README.md",
+		"packages/pi-durable-hyperchart/README.md",
 		"packages/claude-hyperchart/README.md",
 	]) {
 		const path = resolve(root, base);
@@ -235,7 +241,7 @@ if (typeof runner.listHyperchartBranchPage !== "function" || typeof runner.creat
 if ("listHyperchartBranchPage" in runtime || "loadBranchProjection" in runtime || "PROJECTOR_VERSION" in runtime || "listHyperchartBranches" in runtime || "latestPinsByPath" in runtime || "materializeWorkspace" in runtime || "finalMachineFailureMessage" in runtime) throw new Error("runtime compatibility/projection exports remain");
 if (typeof inspect.hyperchartRunFromRunId !== "function" || typeof inspect.openRunInspector !== "function" || "hyperchartRunFromRunDir" in inspect) throw new Error("inspect exports invalid");
 if (typeof sessions.updateSessionProgress !== "function" || typeof sessions.readSessionProgress !== "function") throw new Error("sessions exports missing");
-if (typeof piDurable.PiDurableAgentExecutor !== "function" || typeof piDurable.openStandaloneDurableHarness !== "function") throw new Error("Pi Durable exports missing");
+if (typeof piDurable.PiDurableAgentExecutor !== "function" || typeof piDurable.openStandaloneDurableHarness !== "function" || typeof piDurable.isHyperchartInvocationExtension !== "function" || typeof piDurable.INVOCATION_EXTENSION_PREFIX !== "string" || typeof piDurable.abortOrphanedHyperchartConversations !== "function") throw new Error("Pi Durable exports missing");
 if (typeof command.requestHyperchartCommand !== "function") throw new Error("command exports missing");
 if (typeof piHost.createPiHyperchartHost !== "function" || typeof piHost.piHyperchartHost?.readChartSnapshot !== "function" || typeof piHost.piHyperchartHost?.readRunOverview !== "function" || "readRunSnapshot" in piHost.piHyperchartHost) throw new Error("Pi host exports invalid");
 if (typeof coreReact.HyperchartInspectorDialog !== "function") throw new Error("core React exports missing");

@@ -2,40 +2,78 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	createRegistry,
-	defineDoc,
 	Harness,
 	MemoryStorage,
+	type Conversation,
 	type ConversationId,
 	type Extension,
 	type HarnessSettings,
 	type Registry,
 	type Storage,
+	type Tx,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { HyperchartDurableTasksExtension } from "./finish.js";
+import { HyperchartSessionsDoc, type HyperchartSessionsState } from "./sessions_doc.js";
 
-export type HyperchartSessionsState = {
-	/** Maps Hyperchart durable session key (`sessionIdForAttempt(...)`) to Pi Durable ConversationId. */
-	conversations: Record<string, ConversationId>;
-};
+export { HyperchartSessionsDoc };
+export type { HyperchartSessionsState };
 
 /**
- * Session-scoped Pi Durable document that durably links Hyperchart invocation session keys to
- * their Pi Durable `ConversationId` so process restarts resume the exact conversation.
+ * Branch-scoped durable session key used in `HyperchartSessionsDoc` so forked branches never
+ * collide on the same underlying Pi Durable conversation when sharing a `Harness`.
+ *
+ * Hyperchart core mints a fresh `sessionId` for every `restart` recovery and preserves `sessionId`
+ * across nudges (including across mixed `general` / `validation` scopes), so `(branchId, sessionId)`
+ * uniquely identifies each durable conversation.
  */
-export const HyperchartSessionsDoc = defineDoc<HyperchartSessionsState>({
-	kind: "hyperchart.sessions",
-	version: 1,
-	scope: "session",
-	initial: () => ({ conversations: {} }),
-	checkpointWhen: () => false,
-});
+export function durableSessionKey(branchId: string, sessionId: string): string {
+	return `${encodeURIComponent(branchId)}:${sessionId}`;
+}
 
-export function sessionIdForAttempt(sessionId: string, attempt: number): string {
-	return attempt === 0 ? sessionId : `${sessionId}:attempt:${attempt}`;
+/**
+ * Aborts any unfinished Hyperchart conversations recorded in `HyperchartSessionsDoc`.
+ *
+ * Shared-`Harness` hosts (such as Pi Roam) should call this immediately after `Harness.open()`,
+ * before user conversations call `submit()`, so crashed Hyperchart runs do not wake up and burn
+ * model turns before `PiDurableAgentExecutor` re-attaches their per-invocation extensions.
+ */
+export async function abortOrphanedHyperchartConversations(
+	harness: Harness,
+	context: Context = BACKGROUND_CONTEXT,
+): Promise<ConversationId[]> {
+	const doc = await harness.snapshot(HyperchartSessionsDoc, context);
+	if (doc === undefined) {
+		return [];
+	}
+	const knownIds = new Set<ConversationId>(Object.values(doc.conversations));
+	if (knownIds.size === 0) {
+		return [];
+	}
+	const inspection = await harness.inspect(context);
+	const activeIds = new Set<ConversationId>();
+	for (const task of inspection.tasks) {
+		if (task.record.conversationId !== undefined && knownIds.has(task.record.conversationId)) {
+			activeIds.add(task.record.conversationId);
+		}
+	}
+	for (const submission of inspection.submissions) {
+		if (knownIds.has(submission.conversationId)) {
+			activeIds.add(submission.conversationId);
+		}
+	}
+	if (activeIds.size === 0) {
+		return [];
+	}
+	const conversations = (await Promise.all([...activeIds].map((id) => harness.conversation(id, context)))).filter(
+		(conversation): conversation is Conversation => conversation !== undefined,
+	);
+	await Promise.all(conversations.map((conversation) => conversation.abort(context)));
+	return conversations.map((conversation) => conversation.id);
 }
 
 export async function lookupDurableConversationId(
@@ -47,6 +85,27 @@ export async function lookupDurableConversationId(
 	return doc?.conversations[sessionKey];
 }
 
+export async function isRegisteredDurableConversationId(
+	harness: Harness,
+	conversationId: ConversationId,
+	context: Context = BACKGROUND_CONTEXT,
+): Promise<boolean> {
+	const doc = await harness.snapshot(HyperchartSessionsDoc, context);
+	if (doc === undefined) {
+		return false;
+	}
+	return Object.values(doc.conversations).includes(conversationId);
+}
+
+export async function recordDurableConversationIdInTx(
+	tx: Tx,
+	sessionKey: string,
+	conversationId: ConversationId,
+): Promise<void> {
+	const doc = await tx.doc(HyperchartSessionsDoc);
+	doc.conversations[sessionKey] = conversationId;
+}
+
 export async function recordDurableConversationId(
 	harness: Harness,
 	sessionKey: string,
@@ -54,8 +113,7 @@ export async function recordDurableConversationId(
 	context: Context = BACKGROUND_CONTEXT,
 ): Promise<void> {
 	await harness.commit(async (tx) => {
-		const doc = await tx.doc(HyperchartSessionsDoc);
-		doc.conversations[sessionKey] = conversationId;
+		await recordDurableConversationIdInTx(tx, sessionKey, conversationId);
 	}, context);
 }
 
@@ -94,6 +152,9 @@ export async function openStandaloneDurableHarness(
 	const extensions = options.extensions ?? [CodingTools];
 	for (const extension of extensions) {
 		registry.install(extension);
+	}
+	if (registry.snapshot().extension(HyperchartDurableTasksExtension.name) === undefined) {
+		registry.install(HyperchartDurableTasksExtension);
 	}
 	const storage = await openStorage(options.storage, context);
 	const createdEnvs = new Map<string, NodeExecutionEnv>();

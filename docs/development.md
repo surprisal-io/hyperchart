@@ -1,6 +1,6 @@
 # Development and release
 
-This repository is an npm workspace with three publishable packages and shared tests, examples, Storybook, documentation, and formal models.
+This repository is an npm workspace with four publishable packages and shared tests, examples, Storybook, documentation, and formal models.
 
 ## Requirements
 
@@ -30,6 +30,8 @@ packages/
 │   ├── bin/
 │   ├── hooks/
 │   └── skills/
+├── pi-durable-hyperchart/
+│   └── src/
 └── pi-hyperchart/
     ├── extensions/
     ├── skills/
@@ -80,7 +82,7 @@ change; distinguish pure projection timings from end-to-end runner throughput.
 
 ## Build and test
 
-Build all three packages (needed for bundled browser assets, distribution, and package validation):
+Build all four packages (needed for bundled browser assets, distribution, and package validation):
 
 ```sh
 npm run build
@@ -247,6 +249,8 @@ Run:
 npm run validate:packages
 npm publish --dry-run --workspace @surprisal/hyperchart
 npm publish --dry-run --workspace @surprisal/pi-hyperchart
+npm publish --dry-run --workspace @surprisal/pi-durable-hyperchart
+npm publish --dry-run --workspace @surprisal/claude-hyperchart
 npm audit --omit=dev
 ```
 

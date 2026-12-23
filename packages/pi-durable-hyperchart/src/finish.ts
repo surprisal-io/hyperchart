@@ -7,9 +7,12 @@ import {
 	GenerationTask,
 	hook,
 	hookTask,
+	ResetEntry,
 	ToolResultEntry,
 	ToolTask,
+	UserEntry,
 	type AfterToolsDecision,
+	type ConversationId,
 	type EntryRecord,
 	type Extension,
 	type ToolRegistration,
@@ -25,11 +28,36 @@ import {
 	type CompletionSink,
 	type FinishParams,
 } from "@surprisal/hyperchart/runtime";
+import { HyperchartSessionsDoc } from "./sessions_doc.js";
 
 export { finishableEvents, validateFinishParams };
 export type { CompletionSink };
 
 export const FINISH_TOOL_NAME = "finish";
+
+export const INVOCATION_EXTENSION_PREFIX = "hyperchart-invocation:";
+
+/**
+ * Returns `true` when `extension` is a transient per-invocation Hyperchart extension
+ * (`hyperchart-invocation:*`). Shared `Harness` hosts (such as Pi Roam) should filter these out of
+ * default `settings.extensions` so non-Hyperchart conversations do not inherit them.
+ */
+export function isHyperchartInvocationExtension(extension: Extension | string): boolean {
+	const name = typeof extension === "string" ? extension : extension.name;
+	return name.startsWith(INVOCATION_EXTENSION_PREFIX);
+}
+
+/** Mutable cell binding a per-invocation extension's tools and hooks to one Pi Durable conversation. */
+export type InvocationTarget = {
+	conversationId?: ConversationId;
+};
+
+function matchesTargetConversation(target: InvocationTarget | undefined, conversationId: ConversationId): boolean {
+	if (target === undefined) {
+		return true;
+	}
+	return target.conversationId !== undefined && conversationId === target.conversationId;
+}
 
 /**
  * Durable `afterTools` task that terminates a generation round whenever the round contained a
@@ -56,13 +84,19 @@ export function createDurableFinishTool(
 	effect: AgentEffect,
 	sink: CompletionSink,
 	registry?: SchemaRegistry,
-	options: { strict?: boolean } = {},
+	options: { strict?: boolean; target?: InvocationTarget } = {},
 ): ToolRegistration {
 	return defineTool({
 		name: FINISH_TOOL_NAME,
 		description: "Call exactly once when the task is complete. This ends the assignment.",
 		parameters: unsafe<Record<string, unknown>>(buildFinishSchema(effect, options) as Schema<Record<string, unknown>>),
-		async execute(args) {
+		async execute(args, api) {
+			if (!matchesTargetConversation(options.target, api.conversationId)) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "finish tool is not bound to this conversation" }],
+				};
+			}
 			const result = await validateFinishParams(effect, args as FinishParams, registry);
 			if (!result.ok) {
 				const text = result.errors.join("\n");
@@ -130,6 +164,7 @@ export type InvocationExtensionOptions = Readonly<{
 	name: string;
 	effect: AgentEffect;
 	sink: CompletionSink;
+	target: InvocationTarget;
 	schemaRegistry?: SchemaRegistry;
 	customTools?: readonly ToolRegistration[];
 	strictFinish?: boolean;
@@ -138,11 +173,61 @@ export type InvocationExtensionOptions = Readonly<{
 
 export const HYPERCHART_TASKS_EXTENSION_NAME = "hyperchart-durable-tasks";
 
-/** Shared extension registering Hyperchart's durable hook tasks once per Harness registry. */
+/**
+ * Shared extension registering Hyperchart's durable hook tasks and `afterTools` round termination
+ * once per Harness registry. Keeping `afterTools` on this permanent extension ensures that even if
+ * a crashed Hyperchart conversation wakes up on a reopened shared `Harness` before an executor
+ * reinstalls its per-invocation extension, any `finish` tool call still terminates the round
+ * immediately instead of looping. Non-Hyperchart conversations are ignored via `HyperchartSessionsDoc`.
+ */
 export const HyperchartDurableTasksExtension: Extension = defineExtension({
 	name: HYPERCHART_TASKS_EXTENSION_NAME,
 	tasks: [TerminateRoundTask],
+	hooks: [
+		hook(GenerationTask, {
+			afterTools: async (_assistant, results, api, context) => {
+				const sessions = await api.snapshot(HyperchartSessionsDoc, context);
+				if (sessions === undefined || !Object.values(sessions.conversations).includes(api.conversationId)) {
+					return undefined;
+				}
+				for (const entryId of results) {
+					const entry = await api.entry(ToolResultEntry, entryId, context);
+					const message = entry?.model?.[0];
+					if (message?.role === "toolResult" && message.toolName === FINISH_TOOL_NAME) {
+						return { tasks: [hookTask(TerminateRoundTask, null)] };
+					}
+				}
+				return undefined;
+			},
+		}),
+	],
 });
+
+function bindToolToConversation(tool: ToolRegistration, target: InvocationTarget): ToolRegistration {
+	const originalCancel = tool.cancel;
+	return {
+		...tool,
+		async execute(args, api, context) {
+			if (!matchesTargetConversation(target, api.conversationId)) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: `Tool '${tool.name}' is not bound to this conversation` }],
+				};
+			}
+			return tool.execute(args, api, context);
+		},
+		...(originalCancel === undefined
+			? {}
+			: {
+					async cancel(args, api, context) {
+						if (!matchesTargetConversation(target, api.conversationId)) {
+							return;
+						}
+						return originalCancel.call(tool, args, api, context);
+					},
+				}),
+	};
+}
 
 /**
  * Builds the per-invocation Pi Durable extension that provides the typed `finish` tool, custom
@@ -151,13 +236,18 @@ export const HyperchartDurableTasksExtension: Extension = defineExtension({
 export function createInvocationExtension(options: InvocationExtensionOptions): Extension {
 	const finishTool = createDurableFinishTool(options.effect, options.sink, options.schemaRegistry, {
 		strict: options.strictFinish === true,
+		target: options.target,
 	});
+	const boundCustomTools = (options.customTools ?? []).map((tool) => bindToolToConversation(tool, options.target));
 	return defineExtension({
 		name: options.name,
-		tools: [...(options.customTools ?? []), finishTool],
+		tools: [...boundCustomTools, finishTool],
 		hooks: [
 			hook(ToolTask, {
-				afterTool: (call, result) => {
+				afterTool: (call, result, api) => {
+					if (!matchesTargetConversation(options.target, api.conversationId)) {
+						return undefined;
+					}
 					if (call.name !== FINISH_TOOL_NAME || !result.isError) {
 						return undefined;
 					}
@@ -171,7 +261,10 @@ export function createInvocationExtension(options: InvocationExtensionOptions): 
 				},
 			}),
 			hook(GenerationTask, {
-				beforeProviderRequest: (request) => {
+				beforeProviderRequest: (request, api) => {
+					if (!matchesTargetConversation(options.target, api.conversationId)) {
+						return undefined;
+					}
 					let payload = request.payload;
 					let changed = false;
 					if (options.strictFinish === true) {
@@ -190,32 +283,32 @@ export function createInvocationExtension(options: InvocationExtensionOptions): 
 					}
 					return changed ? { payload } : undefined;
 				},
-				afterTools: async (_assistant, results, api, context) => {
-					for (const entryId of results) {
-						const entry = await api.entry(ToolResultEntry, entryId, context);
-						const message = entry?.model?.[0];
-						if (message?.role === "toolResult" && message.toolName === FINISH_TOOL_NAME) {
-							return { tasks: [hookTask(TerminateRoundTask, null)] };
-						}
-					}
-					return undefined;
-				},
 			}),
 		],
 	});
 }
 
 /**
- * Recovers a valid `finish` completion already recorded in a restored Pi Durable conversation so
- * a crash right after `finish` committed does not trigger another model turn.
+ * Recovers a valid `finish` completion already recorded after the latest user input in a restored
+ * Pi Durable conversation so a crash right after `finish` committed does not trigger another model
+ * turn, while stale `finish` calls from earlier user turns are ignored.
  */
 export async function findCapturedFinishInEntries(
 	entries: readonly EntryRecord[],
 	effect: AgentEffect,
 	registry?: SchemaRegistry,
 ): Promise<ChartEvent | undefined> {
+	let lastUser = -1;
+	for (let index = 0; index < entries.length; index += 1) {
+		const entry = entries[index];
+		if (entry !== undefined && (UserEntry.is(entry) || ResetEntry.is(entry))) {
+			lastUser = index;
+		}
+	}
+	const tail = entries.slice(lastUser + 1);
+
 	const callsById = new Map<string, Record<string, unknown>>();
-	for (const entry of entries) {
+	for (const entry of tail) {
 		if (!AssistantEntry.is(entry)) {
 			continue;
 		}
@@ -230,8 +323,8 @@ export async function findCapturedFinishInEntries(
 		}
 	}
 
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index];
+	for (let index = tail.length - 1; index >= 0; index -= 1) {
+		const entry = tail[index];
 		if (entry === undefined || !ToolResultEntry.is(entry)) {
 			continue;
 		}

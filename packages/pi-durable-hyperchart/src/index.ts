@@ -1,11 +1,12 @@
 export {
 	buildSessionPlan,
+	classifyDurableRunFailure,
 	parseModelRef,
 	PiDurableAgentExecutor,
-	sessionIdForAttempt,
 } from "./durable_agent_executor.js";
 export type {
 	DurableExecutorOptions,
+	DurableRunFailureClassification,
 	DurableSessionOverrides,
 	DurableSessionOverridesContext,
 	SessionPlan,
@@ -18,17 +19,23 @@ export {
 	findCapturedFinishInEntries,
 	HYPERCHART_TASKS_EXTENSION_NAME,
 	HyperchartDurableTasksExtension,
+	INVOCATION_EXTENSION_PREFIX,
+	isHyperchartInvocationExtension,
 	markFinishStrict,
 	TerminateRoundTask,
 	validateFinishParams,
 	withSamplingParams,
 } from "./finish.js";
-export type { CompletionSink, InvocationExtensionOptions } from "./finish.js";
+export type { CompletionSink, InvocationExtensionOptions, InvocationTarget } from "./finish.js";
 export {
+	abortOrphanedHyperchartConversations,
+	durableSessionKey,
 	HyperchartSessionsDoc,
+	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
 	openStandaloneDurableHarness,
 	recordDurableConversationId,
+	recordDurableConversationIdInTx,
 } from "./sessions.js";
 export type {
 	HyperchartSessionsState,
