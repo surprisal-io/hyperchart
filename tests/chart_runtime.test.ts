@@ -11,7 +11,22 @@ import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { start } from "./helpers/execution.js";
 import { normalizeChartConfig } from "../packages/hyperchart/src/index.js";
-import { agent, arg, chart, final, map, user } from "../packages/hyperchart/src/core/dsl.js";
+import {
+	actor,
+	actorMap,
+	agent,
+	arg,
+	broadcast,
+	chart,
+	final,
+	map,
+	message,
+	protocol,
+	receive,
+	reply,
+	user,
+} from "../packages/hyperchart/src/core/dsl.js";
+import { z } from "../packages/hyperchart/src/index.js";
 import type { ChartAst, ChartCst, DurableLogRecord, Effect } from "../packages/hyperchart/src/index.js";
 import { ChartRuntime } from "../packages/hyperchart/src/runtime/generic/chart_runtime.js";
 import { ArtifactStore } from "../packages/hyperchart/src/runtime/generic/artifact_store.js";
@@ -815,5 +830,60 @@ describe("ChartRuntime", () => {
 		expect(secondExecutor.starts).toHaveLength(1);
 		expect(secondExecutor.starts[0]?.id).toBe(firstExecutor.starts[0]?.id);
 		expect(invokeRecords(await collectHistoryRecords(logStore, logStore.branchId))).toHaveLength(1);
+	});
+
+	it("validates actor_broadcast effects in ChartRuntime for both valid and schema-invalid inputs", async () => {
+		const Member = actor({
+			input: z.object({ role: z.string() }),
+			protocol: protocol({
+				NOTICE: message({ input: z.object({ topic: z.string().min(1) }) }),
+			}),
+			initial: "idle",
+			states: {
+				idle: receive({ on: { NOTICE: "ack" } }),
+				ack: reply({ target: "idle" }),
+			},
+		});
+		const team = actorMap(Member)(arg("team"));
+		const ast = make(
+			chart({
+				kind: "chart",
+				id: "runtime-actor-broadcast",
+				actors: { team },
+				initial: "announce",
+				states: {
+					announce: broadcast({ to: team, event: "NOTICE", input: { topic: arg("topic") }, target: "done" }),
+					done: final(),
+				},
+			}),
+		);
+
+		const okRuntime = new ChartRuntime({
+			ast,
+			branchId: "main",
+			logStore: new MemoryLogStore(),
+			agentExecutor: new FakeAgentExecutor({}),
+			workDir: process.cwd(),
+			chartDir: process.cwd(),
+		});
+		const okState = await withTimeout(
+			start(okRuntime, { team: { a: { role: "a" }, b: { role: "b" } }, topic: "launch" }),
+		);
+		expect(okState.projection.failure).toBeUndefined();
+		expect(okState.projection.activeLeaves).toEqual(["done"]);
+
+		const badRuntime = new ChartRuntime({
+			ast,
+			branchId: "main",
+			logStore: new MemoryLogStore(),
+			agentExecutor: new FakeAgentExecutor({}),
+			workDir: process.cwd(),
+			chartDir: process.cwd(),
+		});
+		const badState = await withTimeout(start(badRuntime, { team: { a: { role: "a" } }, topic: "" }));
+		expect(badState.projection.failure).toMatchObject({
+			origin: "announce",
+			error: expect.stringContaining("Atomic actor batch validation failed"),
+		});
 	});
 });

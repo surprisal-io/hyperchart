@@ -281,6 +281,9 @@ export function semanticStatesForRecord(
 	if (record.type === "actor_messages_enqueued") {
 		return [record.source.producerState, record.occurrence];
 	}
+	if (record.type === "actor_broadcast_empty") {
+		return [record.producerState];
+	}
 	if (record.type === "actor_message") {
 		if (record.workerIndex === undefined) {
 			return [record.occurrence];

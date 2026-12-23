@@ -48,8 +48,10 @@ export function HyperchartStateGraphNode({ data, selected }: NodeProps<StateNode
 	const actorMessage =
 		displayState.type === "send" ||
 		displayState.type === "sendBatch" ||
+		displayState.type === "broadcast" ||
 		displayState.type === "call" ||
-		displayState.type === "callBatch"
+		displayState.type === "callBatch" ||
+		displayState.type === "callAll"
 			? displayState.actorMessageLink
 			: undefined;
 	const durationSnapshot = useDurationSnapshot(

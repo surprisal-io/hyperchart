@@ -187,9 +187,7 @@ export class ChartRuntime implements Runtime {
 					case "actor_enqueue":
 						this.track(
 							Promise.all(
-								effect.messages.map((message) =>
-									checkSchemaAsync(effect.schema, message.input, this.options.schemaRegistry),
-								),
+								effect.inputs.map((input) => checkSchemaAsync(effect.schema, input, this.options.schemaRegistry)),
 							).then((checks) => {
 								const errors = checks.flatMap((check, index) =>
 									check.ok ? [] : check.errors.map((error) => `inputs[${index}]: ${error}`),

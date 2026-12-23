@@ -44,8 +44,10 @@ export function graphNodeSize(state: { type?: HyperchartStateType | undefined })
 		case "tsImport":
 		case "send":
 		case "sendBatch":
+		case "broadcast":
 		case "call":
 		case "callBatch":
+		case "callAll":
 		case "receive":
 		case "reply":
 		case "compound":
@@ -197,10 +199,14 @@ export function buildGraph(
 					stroke: running ? EDGE_RUNNING_COLOR : EDGE_NEUTRAL_COLOR,
 					strokeWidth: running ? 1.6 : 1.15,
 					strokeDasharray:
-						edge.kind === "send" || edge.kind === "sendBatch" || edge.kind === "reply" || edge.kind === "completion"
+						edge.kind === "send" ||
+						edge.kind === "sendBatch" ||
+						edge.kind === "broadcast" ||
+						edge.kind === "reply" ||
+						edge.kind === "completion"
 							? "5 4"
 							: undefined,
-					opacity: edge.kind === "send" || edge.kind === "sendBatch" ? 0.58 : 0.72,
+					opacity: edge.kind === "send" || edge.kind === "sendBatch" || edge.kind === "broadcast" ? 0.58 : 0.72,
 				},
 				data: routedPoints === undefined && !running ? undefined : { points: routedPoints, running },
 			} as Edge);

@@ -177,8 +177,11 @@ export type PendingActorCall =
 			kind: "batch";
 			callId: string;
 			callerState: StatePath;
-			occurrence: StatePath;
-			messageIds: readonly string[];
+			/** Target occurrence per messageId (identical for callBatch, per-member for callAll). */
+			occurrences: Record<string, StatePath>;
+			messageIds: string[];
+			expectedCount: number;
+			resultKind: "array" | "map";
 			status: "enqueued" | "accepted" | "partial";
 	  };
 
@@ -380,29 +383,60 @@ export function projectBranch(
 				}
 				const callId = firstMessage.callId;
 				if (callId !== undefined) {
-					projection.pendingActorCalls[callId] =
-						record.source.kind === "callBatch"
-							? {
-									kind: "batch",
-									callId,
-									callerState: record.source.producerState,
-									occurrence: record.occurrence,
-									messageIds: record.messages.map((message) => message.messageId),
-									status: "enqueued",
-								}
-							: {
-									kind: "singleton",
-									callId,
-									callerState: record.source.producerState,
-									occurrence: record.occurrence,
-									messageId: firstMessage.messageId,
-									status: "enqueued",
-								};
+					if (record.source.kind === "callBatch" || record.source.kind === "callAll") {
+						const existing = projection.pendingActorCalls[callId];
+						const ids = record.messages.map((message) => message.messageId);
+						if (existing === undefined) {
+							projection.pendingActorCalls[callId] = {
+								kind: "batch",
+								callId,
+								callerState: record.source.producerState,
+								occurrences: Object.fromEntries(ids.map((id) => [id, record.occurrence])),
+								messageIds: ids,
+								expectedCount: record.fanout?.count ?? ids.length,
+								resultKind: record.source.kind === "callAll" ? "map" : "array",
+								status: "enqueued",
+							};
+						} else {
+							assert(existing.kind === "batch", `Actor call ${callId} kind mismatch during fan-out`);
+							for (const id of ids) {
+								existing.messageIds.push(id);
+								existing.occurrences[id] = record.occurrence;
+							}
+						}
+					} else {
+						projection.pendingActorCalls[callId] = {
+							kind: "singleton",
+							callId,
+							callerState: record.source.producerState,
+							occurrence: record.occurrence,
+							messageId: firstMessage.messageId,
+							status: "enqueued",
+						};
+					}
 				}
 				const producer = firstMessage.producerState;
-				if (producer !== undefined) {
+				const isFinalFanout = record.fanout === undefined || record.fanout.index === record.fanout.count - 1;
+				if (producer !== undefined && isFinalFanout) {
 					projection.actorProducerVisits[producer] = firstMessage.producerVisit;
 					advanceActorProducerAfterEnqueue(projection, ast, producer, abandoned);
+				}
+				break;
+			}
+			case "actor_broadcast_empty": {
+				const expectedVisit = (projection.actorProducerVisits[record.producerState] ?? 0) + 1;
+				assert.equal(
+					record.producerVisit,
+					expectedVisit,
+					`Empty broadcast for ${record.producerState} expected visit ${expectedVisit}`,
+				);
+				projection.actorProducerVisits[record.producerState] = record.producerVisit;
+				if (record.source.kind === "callAll") {
+					const emptyResult: Record<string, unknown> = {};
+					projection.results[record.producerState] = emptyResult;
+					advanceActorProducerAfterReply(projection, ast, record.producerState, undefined, emptyResult, abandoned);
+				} else {
+					advanceActorProducerAfterEnqueue(projection, ast, record.producerState, abandoned);
 				}
 				break;
 			}
@@ -873,13 +907,14 @@ export function projectedActorLiveMessages(
 		ids.add(endpoint.currentMessageId);
 	}
 	for (const call of Object.values(projection.pendingActorCalls)) {
-		if (call.occurrence !== endpoint.occurrence) {
+		if (call.kind === "singleton") {
+			if (call.occurrence === endpoint.occurrence) {
+				ids.add(call.messageId);
+			}
 			continue;
 		}
-		if (call.kind === "singleton") {
-			ids.add(call.messageId);
-		} else {
-			for (const messageId of call.messageIds) {
+		for (const messageId of call.messageIds) {
+			if (call.occurrences[messageId] === endpoint.occurrence) {
 				ids.add(messageId);
 			}
 		}
@@ -1191,6 +1226,8 @@ function workStartedIn(record: DurableLogRecord): StatePath | undefined {
 			return record.path;
 		case "actor_messages_enqueued":
 			return record.source.producerState;
+		case "actor_broadcast_empty":
+			return record.producerState;
 		default:
 			return undefined;
 	}
@@ -1290,7 +1327,7 @@ function advanceActorProducerAfterEnqueue(
 	abandoned: PendingAction[],
 ): void {
 	const node = actorProducerNode(ast, statePath);
-	if (node.kind === "call" || node.kind === "callBatch") {
+	if (node.kind === "call" || node.kind === "callBatch" || node.kind === "callAll") {
 		return;
 	}
 	applyActorProducerTransition(projection, ast, statePath, { target: node.target }, { type: "ACTOR_REPLY" }, abandoned);
@@ -1306,7 +1343,7 @@ function advanceActorProducerAfterReply(
 ): void {
 	const node = actorProducerNode(ast, statePath);
 	assert(
-		node.kind === "call" || node.kind === "callBatch",
+		node.kind === "call" || node.kind === "callBatch" || node.kind === "callAll",
 		`Fire-and-forget send state ${statePath} cannot await a reply`,
 	);
 	const transition =
@@ -1330,7 +1367,12 @@ function actorProducerNode(ast: ChartAst, statePath: StatePath) {
 	const actorContext = actorContextForState(ast, statePath);
 	const node = actorContext?.node ?? nodeAt(ast, statePath);
 	assert(
-		node?.kind === "send" || node?.kind === "sendBatch" || node?.kind === "call" || node?.kind === "callBatch",
+		node?.kind === "send" ||
+			node?.kind === "sendBatch" ||
+			node?.kind === "broadcast" ||
+			node?.kind === "call" ||
+			node?.kind === "callBatch" ||
+			node?.kind === "callAll",
 		`Actor message fact has invalid producer state ${statePath}`,
 	);
 	return node;
@@ -1952,18 +1994,22 @@ function assertActorMessagesEnqueued(
 		assert(producerMessage !== undefined, `External message enqueue targets closing actor ${record.occurrence}`);
 	}
 	const expectedProducerVisit = (projection.actorProducerVisits[record.source.producerState] ?? 0) + 1;
+	const isFanout = record.source.kind === "broadcast" || record.source.kind === "callAll";
+	assert(!isFanout || record.fanout !== undefined, `${record.source.kind} enqueue record must include fanout metadata`);
+	const singleMessage = record.source.kind === "send" || record.source.kind === "call" || isFanout;
+	assert(!singleMessage || record.messages.length === 1, `${record.source.kind} must enqueue exactly one message`);
+	const indexOffset = isFanout ? (record.fanout?.index ?? -1) : 0;
 	assert(
 		record.messages.every(
 			(message, index) =>
 				message.producerVisit === expectedProducerVisit &&
-				message.batchIndex === index &&
-				message.messageId === `${record.source.producerState}:message:${expectedProducerVisit}:${index}`,
+				message.batchIndex === indexOffset + index &&
+				message.messageId === `${record.source.producerState}:message:${expectedProducerVisit}:${indexOffset + index}`,
 		),
 		`Actor enqueue identity must use producer ${record.source.producerState} visit ${expectedProducerVisit} with canonical batch indexes`,
 	);
-	const singleton = record.source.kind === "send" || record.source.kind === "call";
-	assert(!singleton || record.messages.length === 1, `${record.source.kind} must enqueue exactly one message`);
-	const expectsCall = record.source.kind === "call" || record.source.kind === "callBatch";
+	const expectsCall =
+		record.source.kind === "call" || record.source.kind === "callBatch" || record.source.kind === "callAll";
 	const callId = first.callId;
 	const expectedCallId = `${record.source.producerState}:call:${expectedProducerVisit}`;
 	assert(
@@ -1973,7 +2019,17 @@ function assertActorMessagesEnqueued(
 		`Actor ${record.source.kind} call correlation is inconsistent`,
 	);
 	if (callId !== undefined) {
-		assert(projection.pendingActorCalls[callId] === undefined, `Duplicate actor call id ${callId}`);
+		if (record.source.kind === "callAll" && record.fanout !== undefined && record.fanout.index > 0) {
+			const existing = projection.pendingActorCalls[callId];
+			assert(
+				existing?.kind === "batch" &&
+					existing.resultKind === "map" &&
+					existing.messageIds.length === record.fanout.index,
+				`Actor callAll fan-out ${callId} out of order`,
+			);
+		} else {
+			assert(projection.pendingActorCalls[callId] === undefined, `Duplicate actor call id ${callId}`);
+		}
 	}
 	const ids = new Set(Object.keys(projection.liveActorMessages));
 	for (const envelope of record.messages) {
@@ -2144,30 +2200,47 @@ function assertActorCallResolved(projection: BranchProjection, record: ActorCall
 	}
 }
 
-function assertActorBatchCallResolved(projection: BranchProjection, record: ActorBatchCallResolvedRecord): unknown[] {
+function assertActorBatchCallResolved(
+	projection: BranchProjection,
+	record: ActorBatchCallResolvedRecord,
+): unknown[] | Record<string, unknown> {
 	const call = projection.pendingActorCalls[record.callId];
 	assert(
 		call?.kind === "batch" && call.callerState === record.callerState,
 		`Actor batch call result ${record.callId} has no matching pending caller`,
+	);
+	assert.equal(
+		call.messageIds.length,
+		call.expectedCount,
+		`Actor batch call ${record.callId} resolved before all fan-out items were enqueued`,
 	);
 	assert.deepStrictEqual(
 		record.messageIds,
 		call.messageIds,
 		`Actor batch call ${record.callId} resolution order or membership changed`,
 	);
-	assert(
-		projectedActorEndpoint(projection, call.occurrence) !== undefined,
-		`Actor batch call ${record.callId} targets a missing endpoint`,
-	);
-	return call.messageIds.map((messageId) => {
+	const outMap: Record<string, unknown> = {};
+	const outArray: unknown[] = [];
+	for (const messageId of call.messageIds) {
+		const occurrence = call.occurrences[messageId];
+		assert(
+			occurrence !== undefined && projectedActorEndpoint(projection, occurrence) !== undefined,
+			`Actor batch call ${record.callId} targets a missing endpoint`,
+		);
 		const message = projection.liveActorMessages[messageId];
 		assert(message?.status === "settled", `Actor batch call ${record.callId} resolved before all items settled`);
 		assert(
 			Object.hasOwn(message, "replyOutput"),
 			`Actor batch call ${record.callId} item ${messageId} has no single reply output`,
 		);
-		return message.replyOutput;
-	});
+		if (call.resultKind === "map") {
+			assert(message.memberKey !== undefined, `Actor callAll ${record.callId} item ${messageId} has no memberKey`);
+			outMap[message.memberKey] = message.replyOutput;
+		} else {
+			outArray.push(message.replyOutput);
+		}
+	}
+	return call.resultKind === "map" ? outMap : outArray;
 }
 
 function assertActorScope(projection: BranchProjection, record: ActorScopeRecord): ProjectedActorEndpointOccurrence {

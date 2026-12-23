@@ -501,7 +501,11 @@ export function hyperchartRunFromRuntime(
 		).values(),
 	];
 	const actorOccurrences: HyperchartActorOccurrenceInfo[] = latestProjectedActors.map((actor) => {
-		const pending = Object.values(projection.pendingActorCalls).find((call) => call.occurrence === actor.occurrence);
+		const pending = Object.values(projection.pendingActorCalls).find((call) =>
+			call.kind === "batch"
+				? Object.values(call.occurrences).includes(actor.occurrence)
+				: call.occurrence === actor.occurrence,
+		);
 		const messagesFor = (candidate: typeof actor) => messagesByOccurrence.get(candidate.occurrence) ?? [];
 		const pool = actor.definition.kind === "actorPool" ? (actor as ProjectedActorPoolOccurrence) : undefined;
 		const ordinary = pool === undefined ? (actor as ProjectedActorOccurrence) : undefined;
@@ -645,7 +649,7 @@ export function hyperchartRunFromRuntime(
 			};
 		});
 		const batchCalls = Object.values(projection.pendingActorCalls).flatMap((call) => {
-			if (call.kind !== "batch" || call.occurrence !== actor.occurrence) {
+			if (call.kind !== "batch" || !Object.values(call.occurrences).includes(actor.occurrence)) {
 				return [];
 			}
 			const items = call.messageIds.flatMap((messageId) => {
@@ -1677,14 +1681,29 @@ function runtimeFacts(
 				})),
 			];
 			facts.invokedAt ??= record.timestamp;
-			facts.attempts = (facts.attempts ?? 0) + 1;
-			if (record.source.kind === "send" || record.source.kind === "sendBatch") {
-				facts.completedAt = record.timestamp;
-				facts.completedEvent = { type: "ENQUEUED" };
+			if (record.fanout === undefined || record.fanout.index === 0) {
+				facts.attempts = (facts.attempts ?? 0) + 1;
+			}
+			const isFinalFanout = record.fanout === undefined || record.fanout.index === record.fanout.count - 1;
+			if (record.source.kind === "send" || record.source.kind === "sendBatch" || record.source.kind === "broadcast") {
+				if (isFinalFanout) {
+					facts.completedAt = record.timestamp;
+					facts.completedEvent = { type: "ENQUEUED" };
+				}
 			} else {
 				delete facts.completedAt;
 				delete facts.completedEvent;
 			}
+			continue;
+		}
+		if (record.type === "actor_broadcast_empty" && !skippedRecords.has(record)) {
+			const stateId = record.producerState;
+			const facts = factsAt(stateId, record.seqId);
+			facts.invokedAt ??= record.timestamp;
+			facts.attempts = (facts.attempts ?? 0) + 1;
+			facts.completedAt = record.timestamp;
+			facts.completedEvent =
+				record.source.kind === "callAll" ? { type: "ACTOR_REPLY", output: {} } : { type: "ENQUEUED" };
 			continue;
 		}
 		if (
@@ -3260,9 +3279,12 @@ function finalReached(finalPath: StatePath, ast: ChartAst, runtime: RuntimeFacts
 		}
 		const state = nodeAt(ast, statePath);
 		let target: string | undefined;
-		if ((state?.kind === "send" || state?.kind === "sendBatch") && eventType === "ENQUEUED") {
+		if (
+			(state?.kind === "send" || state?.kind === "sendBatch" || state?.kind === "broadcast") &&
+			eventType === "ENQUEUED"
+		) {
 			target = state.target;
-		} else if (state?.kind === "call" || state?.kind === "callBatch") {
+		} else if (state?.kind === "call" || state?.kind === "callBatch" || state?.kind === "callAll") {
 			target = state.transitions[eventType]?.target ?? (eventType === "ACTOR_REPLY" ? state.target : undefined);
 		} else if (state?.kind === "state" || state?.kind === "compound") {
 			target =

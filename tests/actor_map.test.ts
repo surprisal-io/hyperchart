@@ -7,7 +7,9 @@ import {
 	actorMap,
 	agent,
 	arg,
+	broadcast,
 	call,
+	callAll,
 	chart,
 	compound,
 	createBranchProjection,
@@ -18,6 +20,7 @@ import {
 	input,
 	inspectChartAst,
 	item,
+	json,
 	key,
 	map,
 	message,
@@ -64,6 +67,7 @@ class ActorMapRuntime implements Runtime {
 		private readonly onAgent: (
 			effect: AgentEffect,
 		) => { type: string; output?: unknown } | Promise<{ type: string; output?: unknown }>,
+		private readonly options: { failEnqueue?: string } = {},
 	) {
 		this.initialArgs = args;
 	}
@@ -90,7 +94,13 @@ class ActorMapRuntime implements Runtime {
 			} else if (effect.kind === "actor_create") {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "create", ok: true });
 			} else if (effect.kind === "actor_enqueue") {
-				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "enqueue", ok: true });
+				this.queue.send({
+					kind: "actor_effect",
+					effectId: effect.id,
+					operation: "enqueue",
+					ok: this.options.failEnqueue === undefined,
+					...(this.options.failEnqueue === undefined ? {} : { error: this.options.failEnqueue }),
+				});
 			} else if (effect.kind === "actor_reply") {
 				this.queue.send({ kind: "actor_effect", effectId: effect.id, operation: "reply", ok: true });
 			} else if (effect.kind === "agent") {
@@ -1122,5 +1132,374 @@ describe("actorMap and parametrized agent()", () => {
 		);
 		const runtime = new ActorMapRuntime(ast, { badModel: { nested: true } }, () => ({ type: "DONE" }));
 		await expect(loop(runtime)).rejects.toThrow(/non-primitive/);
+	});
+
+	describe("broadcast() and callAll()", () => {
+		const MemberInput = z.object({ role: z.string() });
+		const BroadcastProtocol = protocol({
+			NOTICE: message({ input: z.object({ topic: z.string() }) }),
+			PEER: message({ input: z.object({ from: z.string() }) }),
+		});
+		const AskProtocol = protocol({
+			VOTE: message({
+				input: z.object({ proposal: z.string() }),
+				reply: z.object({ by: z.string(), verdict: z.string() }),
+			}),
+			PING: message({ input: z.object({}) }),
+		});
+
+		it("broadcasts to all actorMap members and supports literal/dynamic exclude", async () => {
+			const Worker = actor({
+				input: MemberInput,
+				protocol: BroadcastProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { NOTICE: "handle", PEER: "ack_peer" } }),
+					handle: {
+						kind: "state",
+						action: agent("member", { task: t`${actorKey()}:${messageInput("NOTICE", "topic")}` }),
+						transitions: { OK: "ack" },
+					},
+					ack: reply({ target: "idle" }),
+					ack_peer: reply({ target: "idle" }),
+				},
+			});
+			const team = actorMap(Worker)(arg("team"));
+			const ast = parsed(
+				chart({
+					kind: "chart",
+					id: "broadcast-basic",
+					actors: { team },
+					initial: "announce",
+					states: {
+						announce: broadcast({
+							to: team,
+							exclude: arg("skip"),
+							event: "NOTICE",
+							input: { topic: "design" },
+							target: "done",
+						}),
+						done: final(),
+					},
+				}),
+			);
+
+			const seenTasks: string[] = [];
+			const runtime = new ActorMapRuntime(
+				ast,
+				{ team: { astra: { role: "arch" }, neon: { role: "min" }, opus: { role: "rev" } }, skip: "neon" },
+				(effect) => {
+					seenTasks.push(effect.task ?? "");
+					return { type: "OK" };
+				},
+			);
+			const finished = await loop(runtime);
+			expect(finished.projection.failure).toBeUndefined();
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(seenTasks.sort()).toEqual(["astra:design", "opus:design"]);
+
+			const replayInfo = explainReplay(ast, runtime.records);
+			expect(replayInfo.broken).toBeUndefined();
+			expect(replayInfo.stale).toEqual([]);
+
+			const inspected = inspectChartAst(ast);
+			const announceSpec = inspected.states.find((state) => state.id === "announce");
+			expect(announceSpec?.kind).toBe("broadcast");
+			expect(announceSpec?.actorMessageDefinition?.exclude).toBe('{arg("skip")}');
+			expect(announceSpec?.task).toBe('NOTICE → @team/* (except {arg("skip")})');
+			expect(hyperchartSource(ast)).toContain("broadcast(");
+
+			const run = hyperchartRunFromRuntime(inspected, ast, runtime.records);
+			const announceRun = run.states.find((state) => state.id === "announce");
+			expect(announceRun?.status).toBe("done");
+			expect(announceRun?.visits).toBeUndefined();
+			expect(announceRun?.actorMessageLink?.messages).toHaveLength(2);
+		});
+
+		it("supports broadcast({ exclude: self() }) from inside an actorMap member", async () => {
+			const bound = refs<
+				{ team: Record<string, { role: string }> },
+				Record<never, never>,
+				Record<never, never>,
+				Record<never, never>,
+				Record<never, never>,
+				{ team: typeof BroadcastProtocol }
+			>();
+			const teamRef = bound.actorRef("team");
+			const Peer = actor({
+				input: MemberInput,
+				protocol: BroadcastProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { NOTICE: "fanout", PEER: "record_peer" } }),
+					fanout: broadcast({
+						to: teamRef,
+						exclude: self(),
+						event: "PEER",
+						input: { from: actorKey() },
+						target: "ack_notice",
+					}),
+					record_peer: {
+						kind: "state",
+						action: agent("peer", { task: t`${actorKey()}<-${messageInput("PEER", "from")}` }),
+						transitions: { OK: "ack_peer" },
+					},
+					ack_notice: reply({ target: "idle" }),
+					ack_peer: reply({ target: "idle" }),
+				},
+			});
+
+			const ast = parsed(
+				bound.chart({
+					kind: "chart",
+					id: "broadcast-exclude-self",
+					actors: { team: actorMap(Peer)(bound.arg("team")) },
+					initial: "trigger",
+					states: {
+						trigger: send({ to: teamRef, key: "astra", event: "NOTICE", input: { topic: "go" }, target: "done" }),
+						done: final(),
+					},
+				}),
+			);
+
+			const deliveries: string[] = [];
+			const runtime = new ActorMapRuntime(
+				ast,
+				{ team: { astra: { role: "a" }, neon: { role: "n" }, opus: { role: "o" } } },
+				(effect) => {
+					deliveries.push(effect.task ?? "");
+					return { type: "OK" };
+				},
+			);
+			const finished = await loop(runtime);
+			expect(finished.projection.failure).toBeUndefined();
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(deliveries.sort()).toEqual(["neon<-astra", "opus<-astra"]);
+			expect(explainReplay(ast, runtime.records).broken).toBeUndefined();
+		});
+
+		it("completes cleanly when broadcast() or callAll() resolves to zero targets", async () => {
+			const Voter = actor({
+				input: MemberInput,
+				protocol: AskProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { VOTE: "decide", PING: "ack" } }),
+					decide: {
+						kind: "state",
+						action: agent("voter", { reply: z.object({ by: z.string(), verdict: z.string() }) }),
+						transitions: { OK: "send_vote" },
+					},
+					send_vote: reply({ output: result("decide"), target: "idle" }),
+					ack: reply({ target: "idle" }),
+				},
+			});
+			const team = actorMap(Voter)(arg("team"));
+			const ast = parsed(
+				chart({
+					kind: "chart",
+					id: "empty-broadcast-and-callall",
+					actors: { team },
+					initial: "bcast",
+					states: {
+						bcast: broadcast({ to: team, event: "PING", input: {}, target: "gather" }),
+						gather: callAll({ to: team, event: "VOTE", input: { proposal: "p1" }, target: "done" }),
+						done: final(),
+					},
+				}),
+			);
+
+			const runtime = new ActorMapRuntime(ast, { team: {} }, () => ({
+				type: "OK",
+				output: { by: "x", verdict: "yes" },
+			}));
+			const finished = await loop(runtime);
+			expect(finished.projection.failure).toBeUndefined();
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(finished.projection.results.gather).toEqual({});
+			expect(runtime.records.filter((record) => record.type === "actor_broadcast_empty")).toHaveLength(2);
+			expect(explainReplay(ast, runtime.records).broken).toBeUndefined();
+		});
+
+		it("collects Record<memberKey, ReplyOutput> from callAll() and exposes dot-path selectors", async () => {
+			const Voter = actor({
+				input: MemberInput,
+				protocol: AskProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { VOTE: "decide", PING: "ack" } }),
+					decide: {
+						kind: "state",
+						action: agent("voter", {
+							task: t`${actorKey()}:${messageInput("VOTE", "proposal")}`,
+							reply: z.object({ by: z.string(), verdict: z.string() }),
+						}),
+						transitions: { OK: "send_vote" },
+					},
+					send_vote: reply({ output: result("decide"), target: "idle" }),
+					ack: reply({ target: "idle" }),
+				},
+			});
+			const bound = refs<
+				{ team: Record<string, { role: string }> },
+				{ gather: Record<string, { by: string; verdict: string }> },
+				Record<never, never>,
+				Record<never, never>,
+				Record<never, never>,
+				{ team: typeof AskProtocol }
+			>();
+			const teamRef = bound.actorRef("team");
+			const ast = parsed(
+				bound.chart({
+					kind: "chart",
+					id: "call-all-votes",
+					actors: { team: actorMap(Voter)(bound.arg("team")) },
+					initial: "gather",
+					states: {
+						gather: callAll({
+							to: teamRef,
+							event: "VOTE",
+							input: { proposal: "join-spine" },
+							target: "summarize",
+						}),
+						summarize: {
+							kind: "state",
+							action: agent("mod", {
+								task: t`astra=${bound.result("gather", "astra.verdict")} all=${json(bound.result("gather"))}`,
+							}),
+							transitions: { DONE: "done" },
+						},
+						done: final(),
+					},
+				}),
+			);
+
+			let summaryTask = "";
+			const runtime = new ActorMapRuntime(
+				ast,
+				{ team: { opus: { role: "rev" }, astra: { role: "arch" }, neon: { role: "min" } } },
+				(effect) => {
+					if (effect.actionUid.state === "summarize") {
+						summaryTask = effect.task ?? "";
+						return { type: "DONE" };
+					}
+					const who = (effect.task ?? "").split(":")[0] ?? "";
+					return { type: "OK", output: { by: who, verdict: `yes-${who}` } };
+				},
+			);
+			const finished = await loop(runtime);
+			expect(finished.projection.failure).toBeUndefined();
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(finished.projection.results.gather).toEqual({
+				astra: { by: "astra", verdict: "yes-astra" },
+				neon: { by: "neon", verdict: "yes-neon" },
+				opus: { by: "opus", verdict: "yes-opus" },
+			});
+			expect(summaryTask).toContain("astra=yes-astra");
+			expect(summaryTask).toContain('"opus":{"by":"opus","verdict":"yes-opus"}');
+
+			const replayInfo = explainReplay(ast, runtime.records);
+			expect(replayInfo.broken).toBeUndefined();
+			expect(replayInfo.stale).toEqual([]);
+
+			const inspected = inspectChartAst(ast);
+			const gatherSpec = inspected.states.find((state) => state.id === "gather");
+			expect(gatherSpec?.kind).toBe("callAll");
+			expect(gatherSpec?.reply).toMatchObject({ type: "object" });
+			expect(hyperchartSource(ast)).toContain("callAll(");
+		});
+
+		it("rejects broadcast() and callAll() targeting non-actorMap, invalid reply, or exclude: self() outside actor", () => {
+			const Plain = actor({
+				input: MemberInput,
+				protocol: AskProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { VOTE: "ack", PING: "ack" } }),
+					ack: reply({ target: "idle" }),
+				},
+			});
+			const single = Plain(arg("one"));
+			const nonMapResult = normalizeChartConfig(
+				chart({
+					kind: "chart",
+					id: "bad-broadcast-target",
+					actors: { single },
+					initial: "bcast",
+					states: {
+						bcast: broadcast({ to: single, exclude: self(), event: "PING", input: {}, target: "done" }),
+						done: final(),
+					},
+				}),
+				{ kind: "inline", id: "bad-broadcast-target" },
+			);
+			expect(nonMapResult.ok).toBe(false);
+			if (!nonMapResult.ok) {
+				const codes = nonMapResult.diagnostics.map((d) => d.code);
+				expect(codes).toContain("ACTOR_MAP_REQUIRED");
+				expect(codes).toContain("SELF_OUTSIDE_ACTOR");
+			}
+
+			const team = actorMap(Plain)(arg("team"));
+			const voidCallAll = normalizeChartConfig(
+				chart({
+					kind: "chart",
+					id: "bad-callall-void",
+					actors: { team },
+					initial: "ask",
+					states: {
+						ask: callAll({ to: team, event: "PING" as never, input: {}, target: "done" }),
+						done: final(),
+					},
+				}),
+				{ kind: "inline", id: "bad-callall-void" },
+			);
+			expect(voidCallAll.ok).toBe(false);
+			if (!voidCallAll.ok) {
+				expect(voidCallAll.diagnostics.map((d) => d.code)).toContain("INVALID_CALL_BATCH_REPLY");
+			}
+		});
+
+		it("emits unified ActorEnqueueEffect with empty deliveries and attributes validation failures to the producer state", async () => {
+			const Worker = actor({
+				input: MemberInput,
+				protocol: BroadcastProtocol,
+				initial: "idle",
+				states: {
+					idle: receive({ on: { NOTICE: "ack", PEER: "ack_peer" } }),
+					ack: reply({ target: "idle" }),
+					ack_peer: reply({ target: "idle" }),
+				},
+			});
+			const team = actorMap(Worker)(arg("team"));
+			const ast = parsed(
+				chart({
+					kind: "chart",
+					id: "broadcast-effect-validation",
+					actors: { team },
+					initial: "announce",
+					states: {
+						announce: broadcast({ to: team, event: "NOTICE", input: { topic: "x" }, target: "done" }),
+						done: final(),
+					},
+				}),
+			);
+			const runtime = new ActorMapRuntime(ast, { team: {} }, () => ({ type: "OK" }), {
+				failEnqueue: "invalid topic",
+			});
+			const finished = await loop(runtime);
+			const enqueueEffects = runtime.effects.filter((effect) => effect.kind === "actor_enqueue");
+			expect(enqueueEffects).toHaveLength(1);
+			expect(enqueueEffects[0]).toMatchObject({
+				kind: "actor_enqueue",
+				inputs: [{ topic: "x" }],
+				producerVisit: 1,
+				deliveries: [],
+			});
+			expect(finished.projection.failure).toMatchObject({
+				origin: "announce",
+				error: "invalid topic",
+			});
+		});
 	});
 });

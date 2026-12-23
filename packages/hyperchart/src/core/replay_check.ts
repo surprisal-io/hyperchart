@@ -255,11 +255,12 @@ function staleRecordsFor(
 			},
 		];
 	}
-	if (record.type === "actor_messages_enqueued") {
+	if (record.type === "actor_messages_enqueued" || record.type === "actor_broadcast_empty") {
 		const actorContext = actorContextForState(ast, record.source.producerState);
 		const current = actorContext?.node ?? nodeAt(ast, record.source.producerState);
 		const selfSource = (current?.kind === "send" || current?.kind === "sendBatch") && current.self === true;
 		if (
+			record.type === "actor_messages_enqueued" &&
 			selfSource &&
 			(actorContext === undefined ||
 				record.occurrence !== actorContext.endpointOccurrence ||
@@ -281,8 +282,10 @@ function staleRecordsFor(
 		const matches =
 			(current?.kind === "send" ||
 				current?.kind === "sendBatch" ||
+				current?.kind === "broadcast" ||
 				current?.kind === "call" ||
-				current?.kind === "callBatch") &&
+				current?.kind === "callBatch" ||
+				current?.kind === "callAll") &&
 			stableStringify(current) === stableStringify(record.source.definition) &&
 			current.kind === record.source.kind &&
 			current.to === record.source.targetDeclaration &&
@@ -438,6 +441,9 @@ function brokenRecordFor(
 		}
 		if (record.type === "actor_messages_enqueued" || record.type === "actor_message" || record.type === "actor_scope") {
 			return { ...base, state: record.occurrence };
+		}
+		if (record.type === "actor_broadcast_empty") {
+			return { ...base, state: record.producerState };
 		}
 		if (record.type === "actor_call_resolved" || record.type === "actor_batch_call_resolved") {
 			return { ...base, state: record.callerState };

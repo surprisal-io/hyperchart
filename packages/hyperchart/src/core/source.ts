@@ -299,6 +299,18 @@ function actorStateDsl(state: ActorWorkflowStateAst, actorBindings: ReadonlyMap<
 			["target", stringDsl(state.target)],
 		])})`;
 	}
+	if (state.kind === "broadcast") {
+		return `broadcast(${objectDsl([
+			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			[
+				"exclude",
+				state.excludeSelf === true ? "self()" : state.exclude === undefined ? undefined : agentTextDsl(state.exclude),
+			],
+			["event", stringDsl(state.event)],
+			["input", hyperchartValueSource(state.input)],
+			["target", stringDsl(state.target)],
+		])})`;
+	}
 	if (state.kind === "call") {
 		return `call(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
@@ -315,6 +327,18 @@ function actorStateDsl(state: ActorWorkflowStateAst, actorBindings: ReadonlyMap<
 			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["inputs", hyperchartValueSource(state.inputs)],
+			["target", stringDsl(state.target)],
+		])})`;
+	}
+	if (state.kind === "callAll") {
+		return `callAll(${objectDsl([
+			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			[
+				"exclude",
+				state.excludeSelf === true ? "self()" : state.exclude === undefined ? undefined : agentTextDsl(state.exclude),
+			],
+			["event", stringDsl(state.event)],
+			["input", hyperchartValueSource(state.input)],
 			["target", stringDsl(state.target)],
 		])})`;
 	}
@@ -414,6 +438,18 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 			["target", stringDsl(state.target)],
 		])})`;
 	}
+	if (state.kind === "broadcast") {
+		return `broadcast(${objectDsl([
+			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			[
+				"exclude",
+				state.excludeSelf === true ? "self()" : state.exclude === undefined ? undefined : agentTextDsl(state.exclude),
+			],
+			["event", stringDsl(state.event)],
+			["input", hyperchartValueSource(state.input)],
+			["target", stringDsl(state.target)],
+		])})`;
+	}
 	if (state.kind === "call") {
 		return `call(${objectDsl([
 			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
@@ -430,6 +466,18 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 			["key", state.key === undefined ? undefined : agentTextDsl(state.key)],
 			["event", stringDsl(state.event)],
 			["inputs", hyperchartValueSource(state.inputs)],
+			["target", stringDsl(state.target)],
+		])})`;
+	}
+	if (state.kind === "callAll") {
+		return `callAll(${objectDsl([
+			["to", actorBindings.get(state.to) ?? stringDsl(state.to)],
+			[
+				"exclude",
+				state.excludeSelf === true ? "self()" : state.exclude === undefined ? undefined : agentTextDsl(state.exclude),
+			],
+			["event", stringDsl(state.event)],
+			["input", hyperchartValueSource(state.input)],
 			["target", stringDsl(state.target)],
 		])})`;
 	}

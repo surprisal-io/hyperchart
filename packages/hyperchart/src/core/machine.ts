@@ -321,14 +321,23 @@ export type ActorCreateEffect = Readonly<{
 	input: unknown;
 }>;
 
+export type ActorEnqueueDelivery = Readonly<{
+	occurrence: StatePath;
+	generation: number;
+	messages: readonly ActorMessageEnvelope[];
+	memberKey?: string;
+}>;
+
 export type ActorEnqueueEffect = Readonly<{
 	kind: "actor_enqueue";
 	id: EffectId;
-	occurrence: StatePath;
-	generation: number;
 	schema: SchemaAst;
+	/** Distinct message inputs to validate against `schema` before committing deliveries. */
+	inputs: readonly unknown[];
+	producerVisit: number;
 	source: ActorMessageSource;
-	messages: readonly ActorMessageEnvelope[];
+	/** Target deliveries in deterministic order (1 for send/call/batch, 0..N for broadcast/callAll). */
+	deliveries: readonly ActorEnqueueDelivery[];
 }>;
 
 export type ActorReplyEffect = Readonly<{
@@ -1801,10 +1810,7 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 				break;
 			}
 			if (!event.ok) {
-				const origin =
-					effect.kind === "actor_enqueue"
-						? (effect.messages[0]?.producerState ?? effect.occurrence)
-						: effect.occurrence;
+				const origin = effect.kind === "actor_enqueue" ? effect.source.producerState : effect.occurrence;
 				return createMachineOutput(state, [
 					{
 						kind: "append",
@@ -1820,71 +1826,95 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 					},
 				]);
 			}
-			if (effect.kind === "actor_create") {
-				return createMachineOutput(state, [
-					{
-						kind: "append",
-						id: effect.id,
-						records: [
+			switch (effect.kind) {
+				case "actor_create":
+					return createMachineOutput(state, [
+						{
+							kind: "append",
+							id: effect.id,
+							records: [
+								{
+									type: "actor_created",
+									declaration: effect.declaration.path,
+									occurrence: effect.occurrence,
+									...(effect.key === undefined ? {} : { key: effect.key }),
+									generation: effect.generation,
+									...(effect.owner === undefined ? {} : { owner: effect.owner }),
+									input: effect.input,
+									definition: effect.declaration,
+								},
+							],
+						},
+					]);
+				case "actor_enqueue": {
+					if (effect.deliveries.length === 0) {
+						return createMachineOutput(state, [
 							{
-								type: "actor_created",
-								declaration: effect.declaration.path,
-								occurrence: effect.occurrence,
-								...(effect.key === undefined ? {} : { key: effect.key }),
-								generation: effect.generation,
-								...(effect.owner === undefined ? {} : { owner: effect.owner }),
-								input: effect.input,
-								definition: effect.declaration,
+								kind: "append",
+								id: effect.id,
+								records: [
+									{
+										type: "actor_broadcast_empty",
+										producerState: effect.source.producerState,
+										producerVisit: effect.producerVisit,
+										source: effect.source,
+									},
+								],
 							},
-						],
-					},
-				]);
-			}
-			if (effect.kind === "actor_enqueue") {
-				return createMachineOutput(state, [
-					{
-						kind: "append",
-						id: effect.id,
-						records: [
-							{
-								type: "actor_messages_enqueued",
-								occurrence: effect.occurrence,
-								generation: effect.generation,
+						]);
+					}
+					const isFanout = effect.source.kind === "broadcast" || effect.source.kind === "callAll";
+					const count = effect.deliveries.length;
+					return createMachineOutput(state, [
+						{
+							kind: "append",
+							id: effect.id,
+							records: effect.deliveries.map((delivery, index) => ({
+								type: "actor_messages_enqueued" as const,
+								occurrence: delivery.occurrence,
+								generation: delivery.generation,
 								source: effect.source,
-								messages: effect.messages,
-							},
-						],
-					},
-				]);
+								messages: delivery.messages,
+								...(isFanout ? { fanout: { index, count, memberKey: delivery.memberKey ?? "" } } : {}),
+							})),
+						},
+					]);
+				}
+				case "actor_reply": {
+					const resolution = actorCallResolutionAfterReply(state, effect);
+					return createMachineOutput(state, [
+						{
+							kind: "append",
+							id: effect.id,
+							records: [
+								{
+									type: "actor_message",
+									kind: "replied",
+									occurrence: effect.occurrence,
+									messageId: effect.messageId,
+									message: effect.message,
+									...(effect.workerIndex === undefined ? {} : { workerIndex: effect.workerIndex }),
+									...(effect.replyEvent === undefined ? {} : { replyEvent: effect.replyEvent }),
+									...(Object.hasOwn(effect, "output") ? { output: effect.output } : {}),
+									...(effect.schema === undefined ? {} : { schema: effect.schema }),
+								},
+								{
+									type: "actor_message",
+									kind: "settled",
+									occurrence: effect.occurrence,
+									messageId: effect.messageId,
+									...(effect.workerIndex === undefined ? {} : { workerIndex: effect.workerIndex }),
+								},
+								...resolution,
+							],
+						},
+					]);
+				}
+				default: {
+					const exhaustive: never = effect;
+					throw new Error(`Unhandled actor effect: ${JSON.stringify(exhaustive)}`);
+				}
 			}
-			const resolution = actorCallResolutionAfterReply(state, effect);
-			return createMachineOutput(state, [
-				{
-					kind: "append",
-					id: effect.id,
-					records: [
-						{
-							type: "actor_message",
-							kind: "replied",
-							occurrence: effect.occurrence,
-							messageId: effect.messageId,
-							message: effect.message,
-							...(effect.workerIndex === undefined ? {} : { workerIndex: effect.workerIndex }),
-							...(effect.replyEvent === undefined ? {} : { replyEvent: effect.replyEvent }),
-							...(Object.hasOwn(effect, "output") ? { output: effect.output } : {}),
-							...(effect.schema === undefined ? {} : { schema: effect.schema }),
-						},
-						{
-							type: "actor_message",
-							kind: "settled",
-							occurrence: effect.occurrence,
-							messageId: effect.messageId,
-							...(effect.workerIndex === undefined ? {} : { workerIndex: effect.workerIndex }),
-						},
-						...resolution,
-					],
-				},
-			]);
 		}
 		case "timer": {
 			const running = state.projection.pendingActions.find(
@@ -2076,33 +2106,42 @@ function dueCompletionConsumptions(state: MachineState): RecordAppend[] {
 	});
 }
 
+function isPendingBatchComplete(
+	projection: BranchProjection,
+	pending: Extract<import("./projection.js").PendingActorCall, { kind: "batch" }>,
+	justSettledMessageId?: string,
+): boolean {
+	return (
+		pending.messageIds.length === pending.expectedCount &&
+		pending.messageIds.every((messageId) => {
+			const occurrence = pending.occurrences[messageId];
+			return (
+				occurrence !== undefined &&
+				projectedActorEndpoint(projection, occurrence) !== undefined &&
+				(messageId === justSettledMessageId || projectedActorMessage(projection, messageId)?.status === "settled")
+			);
+		})
+	);
+}
+
+function batchCallResolvedRecord(
+	pending: Extract<import("./projection.js").PendingActorCall, { kind: "batch" }>,
+): DurableRecordDraft {
+	return {
+		type: "actor_batch_call_resolved",
+		callId: pending.callId,
+		callerState: pending.callerState,
+		messageIds: pending.messageIds,
+		...(pending.resultKind === "map" ? { resultKind: "map" as const } : {}),
+	};
+}
+
 function dueActorBatchResolutions(state: MachineState): RecordAppend[] {
-	return Object.values(state.projection.pendingActorCalls).flatMap((pending) => {
-		if (pending.kind !== "batch") {
-			return [];
-		}
-		const endpoint = projectedActorEndpoint(state.projection, pending.occurrence);
-		if (
-			endpoint === undefined ||
-			!pending.messageIds.every((messageId) => projectedActorMessage(state.projection, messageId)?.status === "settled")
-		) {
-			return [];
-		}
-		return [
-			{
-				kind: "append",
-				id: `actor:batch-resolve:${pending.callId}`,
-				records: [
-					{
-						type: "actor_batch_call_resolved",
-						callId: pending.callId,
-						callerState: pending.callerState,
-						messageIds: pending.messageIds,
-					},
-				],
-			},
-		];
-	});
+	return Object.values(state.projection.pendingActorCalls).flatMap((pending) =>
+		pending.kind === "batch" && isPendingBatchComplete(state.projection, pending)
+			? [{ kind: "append", id: `actor:batch-resolve:${pending.callId}`, records: [batchCallResolvedRecord(pending)] }]
+			: [],
+	);
 }
 
 function actorCallResolutionAfterReply(state: MachineState, effect: ActorReplyEffect): DurableRecordDraft[] {
@@ -2111,22 +2150,8 @@ function actorCallResolutionAfterReply(state: MachineState, effect: ActorReplyEf
 	}
 	const pending = state.projection.pendingActorCalls[effect.callId];
 	if (pending?.kind === "batch") {
-		const endpoint = projectedActorEndpoint(state.projection, pending.occurrence);
-		const complete =
-			endpoint !== undefined &&
-			pending.messageIds.every(
-				(messageId) =>
-					messageId === effect.messageId || projectedActorMessage(state.projection, messageId)?.status === "settled",
-			);
-		return complete
-			? [
-					{
-						type: "actor_batch_call_resolved",
-						callId: pending.callId,
-						callerState: pending.callerState,
-						messageIds: pending.messageIds,
-					},
-				]
+		return isPendingBatchComplete(state.projection, pending, effect.messageId)
+			? [batchCallResolvedRecord(pending)]
 			: [];
 	}
 	return [
@@ -2268,7 +2293,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function resolveMessagingKey(state: MachineState, node: MessagingNode, producerState: StatePath): string | undefined {
-	if (node.key === undefined) {
+	if (!("key" in node) || node.key === undefined) {
 		return undefined;
 	}
 	return typeof node.key === "string" ? node.key : renderTemplate(state, node.key, producerState);
@@ -2343,14 +2368,25 @@ function dueActorCreates(state: MachineState): ActorCreateEffect[] {
 
 type MessagingNode = Extract<
 	ActorWorkflowStateAst | import("./types.js").StateAst,
-	{ kind: "send" | "sendBatch" | "call" | "callBatch" }
+	{ kind: "send" | "sendBatch" | "broadcast" | "call" | "callBatch" | "callAll" }
 >;
+
+function isMessagingNode(node: { kind: string } | undefined): node is MessagingNode {
+	return (
+		node?.kind === "send" ||
+		node?.kind === "sendBatch" ||
+		node?.kind === "broadcast" ||
+		node?.kind === "call" ||
+		node?.kind === "callBatch" ||
+		node?.kind === "callAll"
+	);
+}
 
 function messagingStates(state: MachineState): Array<{ path: StatePath; node: MessagingNode }> {
 	const states: Array<{ path: StatePath; node: MessagingNode }> = [];
 	for (const leaf of state.projection.activeLeaves) {
 		const node = nodeAt(state.ast, leaf);
-		if (node?.kind === "send" || node?.kind === "sendBatch" || node?.kind === "call" || node?.kind === "callBatch") {
+		if (isMessagingNode(node)) {
 			states.push({ path: leaf, node });
 		}
 	}
@@ -2359,47 +2395,79 @@ function messagingStates(state: MachineState): Array<{ path: StatePath; node: Me
 			continue;
 		}
 		const node = actor.definition.states[actor.currentState];
-		if (node?.kind === "send" || node?.kind === "sendBatch" || node?.kind === "call" || node?.kind === "callBatch") {
+		if (isMessagingNode(node)) {
 			states.push({ path: actorStatePath(actor.occurrence, actor.currentState), node });
 		}
 	}
 	return states;
 }
 
-function targetActorForProducer(
+function isLiveActor(endpoint: ProjectedActorEndpointOccurrence): boolean {
+	return endpoint.status !== "stopped" && endpoint.status !== "failed" && endpoint.status !== "cancelled";
+}
+
+function latestLiveActorEndpoints(
+	projection: BranchProjection,
+	predicate: (endpoint: ProjectedActorEndpointOccurrence) => boolean,
+): ProjectedActorEndpointOccurrence[] {
+	const latest = new Map<StatePath, ProjectedActorEndpointOccurrence>();
+	for (const endpoint of projectedActorEndpoints(projection)) {
+		if (!isLiveActor(endpoint) || !predicate(endpoint)) {
+			continue;
+		}
+		const existing = latest.get(endpoint.logicalOccurrence);
+		if (existing === undefined || endpoint.generation > existing.generation) {
+			latest.set(endpoint.logicalOccurrence, endpoint);
+		}
+	}
+	return [...latest.values()];
+}
+
+function targetActorsForProducer(
 	state: MachineState,
 	node: MessagingNode,
 	producerState: StatePath,
 	memberKey?: string,
-): ProjectedActorEndpointOccurrence | undefined {
-	if ("self" in node && node.self === true) {
-		const context = actorContextForState(state.ast, producerState);
-		if (context === undefined) {
-			return undefined;
-		}
-		const selfActor = projectedActorEndpoint(state.projection, context.endpointOccurrence);
-		if (
-			selfActor === undefined ||
-			selfActor.status === "stopped" ||
-			selfActor.status === "failed" ||
-			selfActor.status === "cancelled"
-		) {
-			return undefined;
-		}
-		return selfActor;
-	}
+): ProjectedActorEndpointOccurrence[] {
 	const scoped = instancePathFor(node.to, producerState);
-	const base = memberKey === undefined ? scoped : stripLastKey(scoped);
-	const logicalOccurrence = memberKey === undefined ? base : `${base}#${memberKey}`;
-	return projectedActorEndpoints(state.projection)
-		.filter(
-			(actor) =>
-				actor.logicalOccurrence === logicalOccurrence &&
-				actor.status !== "stopped" &&
-				actor.status !== "failed" &&
-				actor.status !== "cancelled",
-		)
-		.sort((left, right) => right.generation - left.generation)[0];
+	let matches: (endpoint: ProjectedActorEndpointOccurrence) => boolean;
+	switch (node.kind) {
+		case "broadcast":
+		case "callAll": {
+			const prefix = `${stripLastKey(scoped)}#`;
+			const senderOccurrence =
+				node.excludeSelf === true ? actorContextForState(state.ast, producerState)?.endpointOccurrence : undefined;
+			const excludedKey =
+				node.exclude === undefined
+					? undefined
+					: typeof node.exclude === "string"
+						? node.exclude
+						: renderTemplate(state, node.exclude, producerState);
+			matches = (endpoint) =>
+				endpoint.declaration === node.to &&
+				endpoint.logicalOccurrence.startsWith(prefix) &&
+				endpoint.definition.kind !== "actorPool" &&
+				endpoint.occurrence !== senderOccurrence &&
+				(excludedKey === undefined || (endpoint as ProjectedActorOccurrence).key !== excludedKey);
+			break;
+		}
+		case "send":
+		case "sendBatch":
+		case "call":
+		case "callBatch": {
+			if ("self" in node && node.self === true) {
+				const occurrence = actorContextForState(state.ast, producerState)?.endpointOccurrence;
+				matches = (endpoint) => occurrence !== undefined && endpoint.occurrence === occurrence;
+			} else {
+				const logicalOccurrence = memberKey === undefined ? scoped : `${stripLastKey(scoped)}#${memberKey}`;
+				matches = (endpoint) => endpoint.logicalOccurrence === logicalOccurrence;
+			}
+			break;
+		}
+	}
+	return latestLiveActorEndpoints(state.projection, matches).sort((left, right) =>
+		((left as ProjectedActorOccurrence).key ?? "").localeCompare((right as ProjectedActorOccurrence).key ?? ""),
+	);
 }
 
 function producerMayUseClosingActor(state: MachineState, producerState: StatePath): boolean {
@@ -2463,8 +2531,12 @@ function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
 	}
 	const pendingCreates = dueActorCreates(state);
 	for (const { path, node } of messagingStates(state)) {
+		const isFanout = node.kind === "broadcast" || node.kind === "callAll";
+		if (isFanout && pendingCreates.some((create) => create.declaration.path === node.to)) {
+			continue;
+		}
 		const memberKey = resolveMessagingKey(state, node, path);
-		if (node.key !== undefined && (memberKey === undefined || memberKey.length === 0)) {
+		if ("key" in node && node.key !== undefined && (memberKey === undefined || memberKey.length === 0)) {
 			return [
 				{
 					kind: "append",
@@ -2480,9 +2552,10 @@ function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
 				},
 			];
 		}
-		const target = targetActorForProducer(state, node, path, memberKey);
+		const targets = targetActorsForProducer(state, node, path, memberKey);
 		if (
-			target === undefined &&
+			!isFanout &&
+			targets.length === 0 &&
 			node.key !== undefined &&
 			!("self" in node && node.self === true) &&
 			state.ast.actors[node.to]?.kind === "actorMap"
@@ -2512,25 +2585,23 @@ function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
 				];
 			}
 		}
-		if (
-			target !== undefined &&
-			(target.status === "closing" || target.status === "draining") &&
-			!producerMayUseClosingActor(state, path)
-		) {
-			return [
-				{
-					kind: "append",
-					id: `failure:closing-admission:${path}:${target.occurrence}`,
-					records: [
-						{
-							type: "failure_intent",
-							origin: path,
-							error: `External ${node.kind} cannot target closing actor ${target.logicalOccurrence}`,
-							failureKind: "protocol",
-						},
-					],
-				},
-			];
+		for (const target of targets) {
+			if ((target.status === "closing" || target.status === "draining") && !producerMayUseClosingActor(state, path)) {
+				return [
+					{
+						kind: "append",
+						id: `failure:closing-admission:${path}:${target.occurrence}`,
+						records: [
+							{
+								type: "failure_intent",
+								origin: path,
+								error: `External ${node.kind} cannot target closing actor ${target.logicalOccurrence}`,
+								failureKind: "protocol",
+							},
+						],
+					},
+				];
+			}
 		}
 	}
 	return [];
@@ -2538,63 +2609,102 @@ function dueActorAdmissionFailures(state: MachineState): RecordAppend[] {
 
 function dueActorEnqueues(state: MachineState): ActorEnqueueEffect[] {
 	const effects: ActorEnqueueEffect[] = [];
+	const pendingCreates = dueActorCreates(state);
 	for (const { path, node } of messagingStates(state)) {
-		if (
-			(node.kind === "call" || node.kind === "callBatch") &&
-			Object.values(state.projection.pendingActorCalls).some((call) => call.callerState === path)
-		) {
+		const isCall = node.kind === "call" || node.kind === "callBatch" || node.kind === "callAll";
+		if (isCall && Object.values(state.projection.pendingActorCalls).some((call) => call.callerState === path)) {
+			continue;
+		}
+		const isFanout = node.kind === "broadcast" || node.kind === "callAll";
+		if (isFanout && pendingCreates.some((create) => create.declaration.path === node.to)) {
 			continue;
 		}
 		const memberKey = resolveMessagingKey(state, node, path);
-		if (node.key !== undefined && (memberKey === undefined || memberKey.length === 0)) {
+		if ("key" in node && node.key !== undefined && (memberKey === undefined || memberKey.length === 0)) {
 			continue;
 		}
-		const target = targetActorForProducer(state, node, path, memberKey);
-		if (target === undefined) {
+		const targets = targetActorsForProducer(state, node, path, memberKey);
+		const singleTarget = targets[0];
+		if (!isFanout && singleTarget === undefined) {
 			continue;
 		}
-		if ((target.status === "closing" || target.status === "draining") && !producerMayUseClosingActor(state, path)) {
+		if (
+			targets.some(
+				(target) =>
+					(target.status === "closing" || target.status === "draining") && !producerMayUseClosingActor(state, path),
+			)
+		) {
 			continue;
 		}
-		const contract = liveActorDeclaration(state, target).protocol[node.event];
+		const declaration = isFanout
+			? state.ast.actors[node.to]
+			: liveActorDeclaration(state, singleTarget as ProjectedActorEndpointOccurrence);
+		assert(declaration !== undefined, `${node.kind} in ${path} targets unknown actor declaration ${node.to}`);
+		const contract = declaration.protocol[node.event];
 		assert(contract !== undefined, `${node.kind} in ${path} names unknown protocol message ${node.event}`);
+		if (node.kind === "callBatch" || node.kind === "callAll") {
+			assert(contract.reply.kind === "single", `${node.kind}() in ${path} requires a single-reply protocol message`);
+		}
 		const visit = (state.projection.actorProducerVisits[path] ?? 0) + 1;
 		const batch = node.kind === "sendBatch" || node.kind === "callBatch";
-		const values = batch ? resolveValueAst(state, node.inputs, path) : [resolveValueAst(state, node.input, path)];
-		assert(Array.isArray(values), `${node.kind} in ${path} inputs must resolve to an array`);
-		assert(values.length > 0, `${node.kind} in ${path} must contain at least one message`);
-		assert(batch || values.length === 1, `${node.kind} in ${path} sends exactly one message`);
-		if (node.kind === "callBatch") {
-			assert(contract.reply.kind === "single", `callBatch() in ${path} requires a single-reply protocol message`);
-		}
-		const callId = node.kind === "call" || node.kind === "callBatch" ? `${path}:call:${visit}` : undefined;
-		const messages = values.map(
-			(input, batchIndex): ActorMessageEnvelope => ({
-				messageId: `${path}:message:${visit}:${batchIndex}`,
-				event: node.event,
-				input,
-				producerState: path,
-				producerVisit: visit,
-				...(callId === undefined ? {} : { callId }),
-				batchIndex,
-			}),
-		);
-		const source: ActorMessageSource = {
-			producerState: path,
-			kind: node.kind,
-			definition: node,
-			targetDeclaration: node.to,
-			event: node.event,
-			inputSchema: contract.input,
-		};
+		const inputs = batch ? resolveValueAst(state, node.inputs, path) : [resolveValueAst(state, node.input, path)];
+		assert(Array.isArray(inputs), `${node.kind} in ${path} inputs must resolve to an array`);
+		assert(inputs.length > 0, `${node.kind} in ${path} must contain at least one message`);
+		assert(batch || inputs.length === 1, `${node.kind} in ${path} sends exactly one message`);
+		const callId = isCall ? `${path}:call:${visit}` : undefined;
+		const deliveries: ActorEnqueueDelivery[] = isFanout
+			? targets.map((target, index) => {
+					const targetKey = (target as ProjectedActorOccurrence).key ?? "";
+					return {
+						occurrence: target.occurrence,
+						generation: target.generation,
+						memberKey: targetKey,
+						messages: [
+							{
+								messageId: `${path}:message:${visit}:${index}`,
+								event: node.event,
+								input: inputs[0],
+								producerState: path,
+								producerVisit: visit,
+								...(callId === undefined ? {} : { callId }),
+								batchIndex: index,
+								memberKey: targetKey,
+							},
+						],
+					};
+				})
+			: [
+					{
+						occurrence: (singleTarget as ProjectedActorEndpointOccurrence).occurrence,
+						generation: (singleTarget as ProjectedActorEndpointOccurrence).generation,
+						messages: inputs.map(
+							(input, batchIndex): ActorMessageEnvelope => ({
+								messageId: `${path}:message:${visit}:${batchIndex}`,
+								event: node.event,
+								input,
+								producerState: path,
+								producerVisit: visit,
+								...(callId === undefined ? {} : { callId }),
+								batchIndex,
+							}),
+						),
+					},
+				];
 		effects.push({
 			kind: "actor_enqueue",
 			id: `actor:enqueue:${path}:${visit}`,
-			occurrence: target.occurrence,
-			generation: target.generation,
 			schema: contract.input,
-			source,
-			messages,
+			inputs,
+			producerVisit: visit,
+			source: {
+				producerState: path,
+				kind: node.kind,
+				definition: node,
+				targetDeclaration: node.to,
+				event: node.event,
+				inputSchema: contract.input,
+			},
+			deliveries,
 		});
 	}
 	return effects;
@@ -2888,7 +2998,9 @@ function isActorQuiescent(actor: ProjectedActorEndpointOccurrence): boolean {
 
 function dueActorScopeFacts(state: MachineState): RecordAppend[] {
 	const appends: RecordAppend[] = [];
-	const enqueueTargets = new Set(dueActorEnqueues(state).map((effect) => effect.occurrence));
+	const enqueueTargets = new Set(
+		dueActorEnqueues(state).flatMap((effect) => effect.deliveries.map((delivery) => delivery.occurrence)),
+	);
 	const pendingCreateOwners = new Set(dueActorCreates(state).map((effect) => effect.owner ?? "__root__"));
 	const endpoints = projectedActorEndpoints(state.projection);
 	for (const actor of endpoints) {
