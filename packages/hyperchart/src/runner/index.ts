@@ -20,10 +20,12 @@ export type { ForkBranchOptions, ForkBranchResult } from "./branches.js";
 export {
 	findRewindMatch,
 	planHyperchartRunRewindToSeq,
+	resolveRetryRewindSeq,
 	rewindHyperchartRun,
 	rewindHyperchartRunToSeq,
 	semanticStatesForRecord,
 } from "./rewind.js";
+export type { RetryRewindReader } from "./rewind.js";
 export type { RunTerminalState } from "../execution/run_outcome.js";
 export type {
 	RewindMode,
