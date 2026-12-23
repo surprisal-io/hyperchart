@@ -9,12 +9,15 @@ import {
 	explainReplay,
 	final,
 	failed,
+	gate,
 	script,
 	z,
 	normalizeChartConfig,
 } from "../packages/hyperchart/src/index.js";
 import type { ChartCst, StateAst, ScriptActionAst } from "../packages/hyperchart/src/index.js";
-import { checkSchemaAsync } from "../packages/hyperchart/src/runtime/generic/schema.js";
+import { createBranchProjection } from "../packages/hyperchart/src/core/projection.js";
+import { prepareUserInteractionResponseFromProjection } from "../packages/hyperchart/src/execution/user_interaction.js";
+import { checkSchema, checkSchemaAsync } from "../packages/hyperchart/src/runtime/generic/schema.js";
 import { checkArtifactFile, resolveArtifactValue } from "../packages/hyperchart/src/runtime/generic/artifacts.js";
 import { ScriptRunner } from "../packages/hyperchart/src/runtime/generic/script_runner.js";
 import type { RenderedArtifact, AgentEffect } from "../packages/hyperchart/src/core/machine.js";
@@ -74,15 +77,115 @@ function scriptState(result: ReturnType<typeof parsed>): {
 }
 
 describe("runtime Zod contracts", () => {
-	it("keeps ordinary Zod schemas on the JSON Schema compatibility path", async () => {
-		const shape = z.string().refine((value) => value === "ok");
+	it("runs Zod safeParse automatically for ordinary schemas when schemaRegistry is supplied, falling back to JSON Schema without it", async () => {
+		const shape = z
+			.strictObject({
+				approved: z.boolean(),
+				critique: z.string(),
+			})
+			.refine(({ approved, critique }) => approved || critique.trim().length > 0, {
+				message: "A rejected experiment requires reviewer critique",
+			});
 		const result = parsed(scriptConfig(shape));
 		const { action } = scriptState(result);
 		if (action.reply === undefined) {
 			throw new Error("missing reply");
 		}
 		expect(action.reply.runtimeContract).toBeUndefined();
-		expect(await checkSchemaAsync(action.reply, "ok")).toEqual({ ok: true });
+		expect(await checkSchemaAsync(action.reply, { approved: true, critique: "" }, result.schemaRegistry)).toEqual({
+			ok: true,
+		});
+		expect(await checkSchemaAsync(action.reply, { approved: false, critique: "   " }, result.schemaRegistry)).toEqual({
+			ok: false,
+			errors: ["/: A rejected experiment requires reviewer critique"],
+		});
+		expect(checkSchema(action.reply, { approved: false, critique: "   " }, result.schemaRegistry)).toEqual({
+			ok: false,
+			errors: ["/: A rejected experiment requires reviewer critique"],
+		});
+		// Without schemaRegistry (e.g. pure JSON-AST consumers), uncontracted schemas fall back to JSON Schema.
+		expect(await checkSchemaAsync(action.reply, { approved: false, critique: "   " })).toEqual({ ok: true });
+	});
+
+	it("enforces ordinary Zod refinements across Pi finish validation and JSON-cloned gate replies", async () => {
+		const reviewShape = z
+			.strictObject({
+				approved: z.boolean(),
+				critique: z.string(),
+			})
+			.refine(({ approved, critique }) => approved || critique.trim().length > 0, {
+				message: "A rejected experiment requires reviewer critique",
+			});
+		const config = chart({
+			kind: "chart",
+			id: "ordinary-refine-gate",
+			initial: "wait",
+			states: {
+				wait: {
+					kind: "state",
+					action: gate({ event: "REVIEW", payload: {}, reply: reviewShape }),
+					transitions: { REVIEWED: "done" },
+				},
+				done: final(),
+			},
+		});
+		const result = parsed(config);
+		const waitState = result.ast.states.wait;
+		if (waitState?.kind !== "state" || waitState.action.kind !== "gate" || waitState.action.reply === undefined) {
+			throw new Error("missing gate state");
+		}
+		// Simulate reading OpenedGateLog from durable JSON log / checkpoint (new object identity).
+		const clonedReply = JSON.parse(JSON.stringify(waitState.action.reply));
+		const projection = createBranchProjection(result.ast);
+		const actionUid = waitState.action.uid;
+		projection.activeLeaves = ["wait"];
+		projection.pendingActions = [
+			{
+				actionUid,
+				definition: waitState.action,
+				seqId: 2,
+				invokeSeqId: 2,
+				visitId: 1,
+				sessionId: "sess-1",
+				phase: "running",
+				gateSeqId: 3,
+			},
+		];
+		projection.openUserInteractions[3] = {
+			type: "gate",
+			seqId: 3,
+			actionUid,
+			status: "open",
+		};
+		const openedGate = {
+			type: "gate" as const,
+			kind: "opened" as const,
+			seqId: 3,
+			parentId: 2,
+			branchId: "main",
+			timestamp: 3,
+			actionUid,
+			phaseSeqId: 2,
+			event: "REVIEW",
+			events: ["REVIEWED"],
+			reply: clonedReply,
+		};
+		await expect(
+			prepareUserInteractionResponseFromProjection(projection, "main", openedGate, {
+				ast: result.ast,
+				gateSeqId: 3,
+				event: { type: "REVIEWED", output: { approved: false, critique: "   " } },
+				schemaRegistry: result.schemaRegistry,
+			}),
+		).rejects.toThrow("A rejected experiment requires reviewer critique");
+		await expect(
+			prepareUserInteractionResponseFromProjection(projection, "main", openedGate, {
+				ast: result.ast,
+				gateSeqId: 3,
+				event: { type: "REVIEWED", output: { approved: false, critique: "Needs control group" } },
+				schemaRegistry: result.schemaRegistry,
+			}),
+		).resolves.toHaveLength(1);
 	});
 
 	it("uses sync refine/superRefine and async refine as exact validators", async () => {
