@@ -2429,10 +2429,12 @@ function targetActorsForProducer(
 	producerState: StatePath,
 	memberKey?: string,
 ): ProjectedActorEndpointOccurrence[] {
+	const scoped = instancePathFor(node.to, producerState);
+	let matches: (endpoint: ProjectedActorEndpointOccurrence) => boolean;
 	switch (node.kind) {
 		case "broadcast":
 		case "callAll": {
-			const prefix = `${stripLastKey(instancePathFor(node.to, producerState))}#`;
+			const prefix = `${stripLastKey(scoped)}#`;
 			const senderOccurrence =
 				node.excludeSelf === true ? actorContextForState(state.ast, producerState)?.endpointOccurrence : undefined;
 			const excludedKey =
@@ -2441,42 +2443,31 @@ function targetActorsForProducer(
 					: typeof node.exclude === "string"
 						? node.exclude
 						: renderTemplate(state, node.exclude, producerState);
-			return latestLiveActorEndpoints(
-				state.projection,
-				(endpoint) =>
-					endpoint.declaration === node.to &&
-					endpoint.logicalOccurrence.startsWith(prefix) &&
-					endpoint.definition.kind !== "actorPool",
-			)
-				.filter((endpoint) => {
-					const actor = endpoint as ProjectedActorOccurrence;
-					if (senderOccurrence !== undefined && actor.occurrence === senderOccurrence) {
-						return false;
-					}
-					if (excludedKey !== undefined && actor.key === excludedKey) {
-						return false;
-					}
-					return true;
-				})
-				.sort((left, right) =>
-					((left as ProjectedActorOccurrence).key ?? "").localeCompare((right as ProjectedActorOccurrence).key ?? ""),
-				);
+			matches = (endpoint) =>
+				endpoint.declaration === node.to &&
+				endpoint.logicalOccurrence.startsWith(prefix) &&
+				endpoint.definition.kind !== "actorPool" &&
+				endpoint.occurrence !== senderOccurrence &&
+				(excludedKey === undefined || (endpoint as ProjectedActorOccurrence).key !== excludedKey);
+			break;
 		}
 		case "send":
 		case "sendBatch":
 		case "call":
 		case "callBatch": {
 			if ("self" in node && node.self === true) {
-				const context = actorContextForState(state.ast, producerState);
-				const selfActor =
-					context === undefined ? undefined : projectedActorEndpoint(state.projection, context.endpointOccurrence);
-				return selfActor !== undefined && isLiveActor(selfActor) ? [selfActor] : [];
+				const occurrence = actorContextForState(state.ast, producerState)?.endpointOccurrence;
+				matches = (endpoint) => occurrence !== undefined && endpoint.occurrence === occurrence;
+			} else {
+				const logicalOccurrence = memberKey === undefined ? scoped : `${stripLastKey(scoped)}#${memberKey}`;
+				matches = (endpoint) => endpoint.logicalOccurrence === logicalOccurrence;
 			}
-			const scoped = instancePathFor(node.to, producerState);
-			const logicalOccurrence = memberKey === undefined ? scoped : `${stripLastKey(scoped)}#${memberKey}`;
-			return latestLiveActorEndpoints(state.projection, (endpoint) => endpoint.logicalOccurrence === logicalOccurrence);
+			break;
 		}
 	}
+	return latestLiveActorEndpoints(state.projection, matches).sort((left, right) =>
+		((left as ProjectedActorOccurrence).key ?? "").localeCompare((right as ProjectedActorOccurrence).key ?? ""),
+	);
 }
 
 function producerMayUseClosingActor(state: MachineState, producerState: StatePath): boolean {
