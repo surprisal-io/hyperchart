@@ -347,6 +347,7 @@ describe("durable chart-owned completion endpoints", () => {
 				ast,
 				projection: afterCancellation,
 				dispatched: new Set(),
+				freshInvokeSeqIds: new Set(),
 				poolAdmissionReservations: new Map(),
 			},
 			{ kind: "completion_effect", effectId: notifyEffect.id, operation: "notify", ok: true },

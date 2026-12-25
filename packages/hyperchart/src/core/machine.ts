@@ -102,6 +102,10 @@ export type MachineState = {
 	// same invoke/run/validation/feedback twice; starts empty on restart, so unfinished work
 	// re-runs.
 	dispatched: Set<EffectId>;
+	// Invoke seqIds committed during this machine lifetime (never populated for actions restored
+	// from a prior lifetime on restart or rewind). Used to clear unpinned declared outputs once
+	// before a brand-new invocation runs.
+	freshInvokeSeqIds: Set<number>;
 	// Accepted pool facts can be in flight while unrelated runtime events continue. These
 	// reservations are a machine-lifetime scheduling view only: projection remains the durable
 	// owner of mailbox and worker state once the matching append is acknowledged.
@@ -414,6 +418,16 @@ export type CancelEffect = Readonly<{
 	restore?: readonly RenderedArtifact[];
 }>;
 
+// Unpinned declared outputs of a newly created invoke are cleared before the action starts,
+// so stale files left on disk by an abandoned attempt (e.g. after rewind / retryFrom) cannot
+// pass artifact validation as if the new invocation wrote them.
+export type ClearOutputsEffect = Readonly<{
+	kind: "clear_outputs";
+	id: EffectId;
+	actionUid: ActionUID;
+	artifacts: readonly RenderedArtifact[];
+}>;
+
 // Borrowed working files are mounted from their selected snapshot (or empty) before the
 // invocation's first action effect, once per agent session, and the action's rollback paths are
 // returned to their `rollback.to` revision (or removed) when its outcome is accepted. The runtime performs
@@ -441,6 +455,7 @@ export type Effect =
 	| TimerEffect
 	| CancelEffect
 	| UserGateEffect
+	| ClearOutputsEffect
 	| BorrowEffect
 	| RestoreEffect;
 
@@ -655,6 +670,9 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 	for (const entry of fresh) {
 		state.dispatched.add(entry.id);
 	}
+	// Fresh invoke markers apply only to the immediate dispatch after invoke commit; an already
+	// running action must never receive a delayed clear_outputs on a later tick.
+	state.freshInvokeSeqIds.clear();
 
 	// Keep per-invocation dispatch reservations, but acknowledge bounded groups of simultaneous
 	// starts together. No executor runs before its invocation group is durably acknowledged.
@@ -926,7 +944,7 @@ function pendingEffects(state: MachineState, pending: PendingAction): Effect[] {
 		node?.action.kind === "gate" ||
 		node?.action.kind === "waitFor" ||
 		node?.action.kind === "notify";
-	const effects: Effect[] = [...borrowEffects(pending)];
+	const effects: Effect[] = [...clearOutputsEffects(state, pending), ...borrowEffects(pending)];
 	if (!journalAction || pending.phase === "validating") {
 		effects.push(pendingEffect(state, pending));
 	}
@@ -1959,6 +1977,11 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			// region's event exited the whole parallel. The runtime must kill it.
 			const abandoned: PendingAction[] = [];
 			state.projection = projectBranch(state.projection, state.ast, event.records, abandoned);
+			for (const record of event.records) {
+				if (record.type === "state_action" && record.kind === "invoke") {
+					state.freshInvokeSeqIds.add(record.seqId);
+				}
+			}
 			removePoolAdmissionReservations(state, event.effectId);
 			return createMachineOutput(
 				state,
@@ -1991,6 +2014,55 @@ function restoreEffects(pending: PendingAction, id: EffectId): RestoreEffect[] {
 		return [];
 	}
 	return [{ kind: "restore", id: `restore:${id}`, actionUid: pending.actionUid, artifacts }];
+}
+
+// Desired once for a brand-new invoke created in this machine lifetime: removes stale unpinned
+// declared outputs left on disk (e.g. from an abandoned attempt before a rewind). Skips restored
+// pending actions, retries/nudges, borrowed/rollback paths, pinned paths (e.g. reentry), and any
+// path declared by another active action.
+function clearOutputsEffects(state: MachineState, pending: PendingAction): ClearOutputsEffect[] {
+	if (
+		pending.phase !== "running" ||
+		pending.seqId !== pending.invokeSeqId ||
+		!state.freshInvokeSeqIds.has(pending.invokeSeqId)
+	) {
+		return [];
+	}
+	const declared = "artifacts" in pending.definition ? pending.definition.artifacts : undefined;
+	if (declared === undefined) {
+		return [];
+	}
+	const otherActivePaths = new Set<string>();
+	for (const other of state.projection.pendingActions) {
+		if (other.invokeSeqId === pending.invokeSeqId) {
+			continue;
+		}
+		for (const binding of Object.values(other.artifactBindings ?? {})) {
+			otherActivePaths.add(binding.path);
+		}
+	}
+	const seen = new Set<string>();
+	const artifacts: RenderedArtifact[] = [];
+	for (const [name, binding] of Object.entries(pending.artifactBindings ?? {})) {
+		const spec = declared[name];
+		if (
+			spec === undefined ||
+			spec.source !== undefined ||
+			binding.rollback !== undefined ||
+			state.projection.artifactPins[binding.path] !== undefined ||
+			otherActivePaths.has(binding.path) ||
+			seen.has(binding.path)
+		) {
+			continue;
+		}
+		seen.add(binding.path);
+		artifacts.push(binding);
+	}
+	if (artifacts.length === 0) {
+		return [];
+	}
+	const id = `clear_outputs:${actionUidKey(pending.actionUid)}:${pending.visitId}:${pending.invokeSeqId}`;
+	return [{ kind: "clear_outputs", id, actionUid: pending.actionUid, artifacts }];
 }
 
 // Desired in every phase of one session, so nudges and guard corrections keep the working edits;
@@ -3362,6 +3434,7 @@ export function createMachine(ast: ChartAst, projection: BranchProjection): Mach
 		ast,
 		projection,
 		dispatched: new Set(),
+		freshInvokeSeqIds: new Set(),
 		poolAdmissionReservations: new Map(),
 	};
 }

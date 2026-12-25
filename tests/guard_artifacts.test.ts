@@ -22,6 +22,7 @@ import { arg, input, joinArtifactOf, result, t, visit } from "../packages/hyperc
 import type {
 	ChartAst,
 	ChartCst,
+	ChartEvent,
 	Templatable,
 	ArtifactOfCst,
 	JoinArtifactOfCst,
@@ -237,9 +238,20 @@ describe("validation script env", () => {
 		expect(seen.event).toEqual({ type: "DONE" });
 	});
 
+	function writingAgent(workDir: string, files: Record<string, string>, event: ChartEvent = { type: "DONE" }) {
+		return {
+			start(_effect: unknown, emit: (outcome: { kind: "completed"; event: ChartEvent }) => void) {
+				void Promise.all(
+					Object.entries(files).map(([name, content]) => writeFile(join(workDir, name), content, "utf8")),
+				).then(() => emit({ kind: "completed", event }));
+			},
+			async cancel() {},
+			async dispose() {},
+		};
+	}
+
 	it("resolves an unnamed self artifactOf against action artifacts only", async () => {
 		const dir = await tempDir();
-		await writeFile(join(dir, "action.json"), "action");
 		const action = agent("worker", {
 			artifacts: { action: artifact("action.json") },
 			validation: {
@@ -269,14 +281,13 @@ describe("validation script env", () => {
 			}),
 		);
 		expect(
-			(await run(result.ast, dir, undefined, new FakeAgentExecutor({ work: [{ type: "DONE" }] }))).projection
+			(await run(result.ast, dir, undefined, writingAgent(dir, { "action.json": "action" }) as never)).projection
 				.activeLeaves,
 		).toEqual(["done"]);
 	});
 
 	it("reads the validating action's own artifact with exact shape and selector", async () => {
 		const dir = await tempDir();
-		await writeFile(join(dir, "report.json"), JSON.stringify({ ok: true }));
 		const action = agent("worker", {
 			artifacts: { report: artifact("report.json", z.object({ ok: z.boolean() })) },
 			validation: {
@@ -293,15 +304,17 @@ describe("validation script env", () => {
 				states: { work: { kind: "state", action, transitions: { DONE: "done" } }, done: final(), failed: failed() },
 			}),
 		);
-		const state = await run(resultChart.ast, dir, undefined, new FakeAgentExecutor({ work: [{ type: "DONE" }] }));
+		const state = await run(
+			resultChart.ast,
+			dir,
+			undefined,
+			writingAgent(dir, { "report.json": JSON.stringify({ ok: true }) }) as never,
+		);
 		expect(state.projection.activeLeaves).toEqual(["done"]);
 	});
 
 	it.each(["missing", "invalid"] as const)("rejects %s selected artifacts before invoking a guard", async (kind) => {
 		const dir = await tempDir();
-		if (kind === "invalid") {
-			await writeFile(join(dir, "report.json"), "not-json", "utf8");
-		}
 		const guard = script(node, ["-e", 'require("node:fs").writeFileSync("called","yes"); process.exit(0)'], {
 			env: { CHECK: { kind: "artifactOf", state: "work", artifact: "report", select: "ok" } },
 		});
@@ -317,7 +330,11 @@ describe("validation script env", () => {
 				states: { work: { kind: "state", action, transitions: { DONE: "done" } }, done: final(), failed: failed() },
 			}),
 		);
-		const state = await run(resultChart.ast, dir, undefined, new FakeAgentExecutor({ work: [{ type: "DONE" }] }));
+		const executor =
+			kind === "invalid"
+				? (writingAgent(dir, { "report.json": "not-json" }) as never)
+				: new FakeAgentExecutor({ work: [{ type: "DONE" }] });
+		const state = await run(resultChart.ast, dir, undefined, executor);
 		expect(state.projection.activeLeaves).toEqual(["work"]);
 		expect(state.projection.failure).toMatchObject({ origin: "work" });
 		expect(await readFile(join(dir, "called"), "utf8").catch(() => undefined)).toBeUndefined();
