@@ -12,6 +12,7 @@ import {
 	type AgentEffect,
 	type AgentOutcome,
 	type BorrowEffect,
+	type ClearOutputsEffect,
 	type Effect,
 	type GatePayloadEffect,
 	type MachineEvent,
@@ -422,6 +423,9 @@ export class ChartRuntime implements Runtime {
 					case "user_gate":
 						this.options.onUserGate?.(effect);
 						break;
+					case "clear_outputs":
+						await this.clearOutputs(effect);
+						break;
 					case "borrow":
 						await this.borrow(effect);
 						break;
@@ -624,6 +628,19 @@ export class ChartRuntime implements Runtime {
 			this.assertNotBorrowedByAnother(artifact, effect.actionUid);
 		}
 		return this.prepareReadPaths(effect);
+	}
+
+	/** Remove stale unpinned output files left on disk before a brand-new invocation runs. */
+	private async clearOutputs(effect: ClearOutputsEffect): Promise<void> {
+		const action = actionUidKey(effect.actionUid);
+		for (const artifact of effect.artifacts) {
+			const path = renderedArtifactPath(artifact, this.options.workDir);
+			const held = this.borrowedPaths.get(path);
+			if (held !== undefined && !held.holders.has(action)) {
+				continue;
+			}
+			await fsp.rm(path, { force: true });
+		}
 	}
 
 	/** Mount borrowed working files from their selected snapshot (or empty), holding rollback paths. */
