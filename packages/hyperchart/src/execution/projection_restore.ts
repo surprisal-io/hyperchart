@@ -31,7 +31,7 @@ import {
 } from "../runtime/generic/log_store.js";
 
 /** Serialized projection shape/version. Increment whenever BranchProjection replay semantics change. */
-export const PROJECTOR_VERSION = 10;
+export const PROJECTOR_VERSION = 11;
 export const PROJECTION_CHECKPOINT_SCHEMA_VERSION = 1;
 export const PROJECTION_CHECKPOINT_INTERVAL = 512;
 export const EXECUTION_REPLAY_BATCH_RECORDS = 500;
@@ -280,6 +280,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 				"inputs",
 				"results",
 				"stateVisits",
+				"mapSpawnVisits",
 				"sessions",
 				"artifactPins",
 				"artifactVersions",
@@ -310,6 +311,7 @@ function decodeBranchProjection(value: unknown): BranchProjection | undefined {
 		!isRecordOfJsonRecords(value.inputs) ||
 		!isRecordOfJson(value.results) ||
 		!isRecordOfPositiveIntegers(value.stateVisits) ||
+		!isRecordOfPositiveIntegers(value.mapSpawnVisits) ||
 		!isRecordOfNonEmptyStrings(value.sessions) ||
 		!isArtifactPins(value.artifactPins) ||
 		!isRecord(value.artifactVersions) ||

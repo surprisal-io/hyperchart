@@ -529,6 +529,8 @@ action: agent("planner", {
 transitions: { PLANNED: "write" },
 ```
 
+`reentry` applies when the containing state is entered again. Inside a `map`, `{ resume }` covers only visits within the current spawn of every enclosing map; a new spawn starts fresh unless a map declares `onReenter`. `"restart"` always starts fresh and overrides a map's `onReenter`.
+
 `reply` validates the completion event's `output`; it is for small routing data. Put large deliverables in artifacts.
 
 ### Exact runtime contracts

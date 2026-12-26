@@ -69,8 +69,10 @@ import {
 	actorEndpointCountForOwner,
 	allowedEventsForAction,
 	type BranchProjection,
+	enclosingMapOnReenter,
 	hasTransition,
 	isFinalState,
+	isReentryInScope,
 	type PendingAction,
 	type ProjectedActorEndpointOccurrence,
 	type ProjectedActorOccurrence,
@@ -1389,7 +1391,7 @@ function resumeRequestForAction(state: MachineState, actionUid: ActionUID, id: E
 	if (parts === null || parts.visitId <= 1) {
 		return undefined;
 	}
-	const match = onReenterForAction(state.ast, actionUid.state);
+	const match = onReenterForAction(state, actionUid.state);
 	if (match === undefined || match.policy === "restart") {
 		return undefined;
 	}
@@ -1402,24 +1404,20 @@ function resumeRequestForAction(state: MachineState, actionUid: ActionUID, id: E
 }
 
 function onReenterForAction(
-	ast: ChartAst,
+	state: MachineState,
 	statePath: StatePath,
 ): { policy: OnReenterAst; scope: StatePath } | undefined {
-	const own = actionStateAtMachine(ast, statePath);
-	if (own !== undefined && own.action.kind === "agent" && own.action.reentry !== undefined) {
-		const policy: OnReenterAst =
-			own.action.reentry === "restart" ? "restart" : { kind: "resume", message: own.action.reentry.resume };
-		return { policy, scope: statePath };
-	}
-	let cur = parentPath(statePath);
-	while (cur !== undefined) {
-		const node = nodeAt(ast, cur);
-		if (node?.kind === "map" && node.onReenter !== undefined) {
-			return { policy: node.onReenter, scope: cur };
+	const own = actionStateAtMachine(state.ast, statePath);
+	if (own?.action.kind === "agent" && own.action.reentry !== undefined) {
+		if (own.action.reentry === "restart") {
+			return { policy: "restart", scope: statePath };
 		}
-		cur = parentPath(cur);
+		// A visit from an earlier spawn belongs to another map visit: only map.onReenter spans those.
+		if (isReentryInScope(state, statePath)) {
+			return { policy: { kind: "resume", message: own.action.reentry.resume }, scope: statePath };
+		}
 	}
-	return undefined;
+	return enclosingMapOnReenter(state.ast, statePath);
 }
 
 function effectIdParts(id: EffectId): { actionUid: ActionUID; visitId: number; seqId: number } | null {

@@ -269,6 +269,8 @@ An agent state may request session reuse:
 onReenter: resume(t`Address this new input: ${input("notes")}`)
 ```
 
+Agents may also declare the policy on the action itself: `agent("worker", { reentry: { resume: t`...` } })`. Inside a `map` it covers only the current spawn. A loop such as `measure → check → measure` within one instance resumes, while entering the map again starts the same key fresh. With nested maps, a new spawn of any enclosing map ends the scope. To carry an agent session across map visits, declare `onReenter` on the map; it then also governs the first visit in a new spawn of an action that has its own `reentry: { resume }`.
+
 Session reuse is intentionally narrow. Map and parallel session identity becomes ambiguous when only part of a fan-out is revisited. Do not rely on partial fan-out reuse unless the chart and host define that identity explicitly.
 
 A repeated state path is not the same visit. Runtime history records visits independently so the inspector can show resolved inputs, invocations, artifacts, validation attempts, and stale completions from older traversals.

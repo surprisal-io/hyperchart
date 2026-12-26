@@ -634,7 +634,7 @@ export type AgentActionCst = {
 	onFail?: RecoveryPolicyCst;
 	/** Optional machine-owned acceptance guard for this agent's completion. */
 	validation?: AgentValidationCst;
-	/** Session behavior when the containing state is entered again. */
+	/** Session behavior when the containing state is entered again; inside a map, only within its current spawn. */
 	reentry?: AgentReentryCst;
 };
 
