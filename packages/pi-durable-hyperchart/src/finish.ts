@@ -37,7 +37,7 @@ import {
 	validateFinishParams,
 	type FinishParams,
 } from "@surprisal/hyperchart/runtime";
-import { HyperchartInvocationDoc, HyperchartSessionsDoc } from "./sessions_doc.js";
+import { HyperchartInvocationDoc } from "./sessions_doc.js";
 
 export { finishableEvents, validateFinishParams };
 
@@ -251,10 +251,7 @@ export const HyperchartExtension: Extension = defineExtension({
 				}
 				const invocation = await api.snapshot(HyperchartInvocationDoc, api.conversationId, context);
 				if (invocation?.finishSchema === undefined) {
-					const sessions = await api.snapshot(HyperchartSessionsDoc, context);
-					if (sessions === undefined || !Object.values(sessions.conversations).includes(api.conversationId)) {
-						return undefined;
-					}
+					return undefined;
 				}
 				return { tasks: [hookTask(TerminateRoundTask, null)] };
 			},
