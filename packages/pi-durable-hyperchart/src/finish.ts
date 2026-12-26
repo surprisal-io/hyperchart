@@ -43,15 +43,10 @@ import {
 export { finishableEvents, validateFinishParams };
 
 export type HyperchartInvocationState = {
-	/** Exact JSON Schema injected into the static `finish` tool for this invocation via `beforeRequest`. */
 	finishSchema?: JsonObject;
-	/** Marks the `finish` function `strict: true` in `beforeProviderRequest`. */
 	strictFinish?: boolean;
-	/** Provider sampling parameters merged onto the request body in `beforeProviderRequest`. */
 	samplingParams?: Record<string, JsonValue>;
-	/** Active Hyperchart invocation session ID (`effect.sessionId`), readable by static stage tools. */
 	invocationId?: string;
-	/** Active Hyperchart action UID, readable by static stage tools. */
 	actionUid?: {
 		chart: string;
 		state: string;
@@ -59,12 +54,6 @@ export type HyperchartInvocationState = {
 	};
 };
 
-/**
- * Conversation-scoped Pi Durable document carrying the active Hyperchart invocation's JSON config.
- *
- * Uses `fork: "initial"` so forked or child conversations start empty (`finishSchema === undefined`)
- * and never inherit `finish` or Hyperchart provider hooks.
- */
 export const HyperchartInvocationDoc = defineDoc<HyperchartInvocationState>({
 	kind: "hyperchart.invocation",
 	version: 1,
@@ -88,15 +77,11 @@ const OPEN_FINISH_SCHEMA: Schema<Record<string, unknown>> = unsafe<Record<string
 	additionalProperties: true,
 } as Schema<Record<string, unknown>>);
 
-/** Returns `true` when `tool` is Hyperchart's own static `finish` tool (survives object spread wrappers such as Pi Roam's `installedTool`). */
+// Survives object-spread wrappers such as Pi Roam's installedTool.
 export function isHyperchartFinishTool(tool: ToolRegistration): boolean {
 	return (tool as unknown as Record<symbol, unknown>)[HYPERCHART_FINISH_TOOL_MARKER] === true;
 }
 
-/**
- * Diagnostic codes produced by Pi Durable's tool runner for non-validation infrastructure failures
- * (aborted call, restart limit exceeded, interrupted non-replayable tool, unavailable/blocked tool).
- */
 const INFRASTRUCTURE_TOOL_DIAGNOSTIC_CODES = new Set([
 	"aborted",
 	"restart_limit",
@@ -108,10 +93,6 @@ const INFRASTRUCTURE_TOOL_DIAGNOSTIC_CODES = new Set([
 	"orphaned",
 ]);
 
-/**
- * Durable `afterTools` task that terminates a generation round whenever the round contained a
- * `finish` call (accepted, rejected, or in parallel with other tools).
- */
 export const TerminateRoundTask = defineTask<null, { phase: "run" }, AfterToolsDecision>({
 	name: "hyperchart.terminateRound",
 	version: 1,
@@ -129,15 +110,6 @@ export const TerminateRoundTask = defineTask<null, { phase: "run" }, AfterToolsD
 	},
 });
 
-/**
- * Static `finish` tool registered once on `HyperchartExtension`.
- *
- * Uses an open JSON Schema in the registry; `HyperchartExtension`'s `beforeRequest` hook swaps in
- * the active invocation's exact `finishSchema` from `HyperchartInvocationDoc` for Hyperchart
- * conversations and strips `finish` entirely for non-Hyperchart conversations. `execute()` is pure
- * and replay-safe: it verifies the conversation has an active `HyperchartInvocationDoc`, records
- * raw arguments in `details`, and leaves full schema/Zod/artifact validation to `readFinishOutcome`.
- */
 export const HyperchartFinishTool: ToolRegistration & {
 	readonly direct: true;
 	readonly [HYPERCHART_FINISH_TOOL_MARKER]: true;
@@ -171,10 +143,6 @@ export const HyperchartFinishTool: ToolRegistration & {
 	readonly [HYPERCHART_FINISH_TOOL_MARKER]: true;
 };
 
-/**
- * Marks the `finish` function strict in the provider request payload so providers with strict
- * tool calls constrain arguments during decoding. Leaves non-OpenAI shapes unchanged.
- */
 export function markFinishStrict(payload: unknown): unknown {
 	if (!isRecord(payload) || !Array.isArray(payload.tools)) {
 		return undefined;
@@ -197,27 +165,10 @@ export function markFinishStrict(payload: unknown): unknown {
 	return marked ? { ...payload, tools } : undefined;
 }
 
-/** Writes sampling parameters (temperature, top_p, ...) onto the top-level provider payload. */
 export function withSamplingParams(payload: unknown, params: Readonly<Record<string, unknown>>): unknown {
-	if (!isRecord(payload)) {
-		return undefined;
-	}
-	return { ...payload, ...params };
+	return isRecord(payload) ? { ...payload, ...params } : undefined;
 }
 
-/**
- * Single static Pi Durable extension for Hyperchart, installed once per `Harness` registry
- * (before `Harness.open()` or via Pi Roam `HarnessPlugins`).
- *
- * Isolates Hyperchart conversations from ordinary user chats and forked conversations through
- * `HyperchartInvocationDoc`:
- * - `beforeRequest`: injects the active `finishSchema` on Hyperchart conversations, or strips
- *   `finish` (and any resulting empty system message) when no invocation doc is active.
- * - `beforeProviderRequest`: applies `strictFinish` and `samplingParams` from `HyperchartInvocationDoc`.
- * - `afterTools`: inspects the round's `AssistantEntry` tool calls and schedules `TerminateRoundTask`
- *   whenever a Hyperchart conversation calls `finish` (covering single, parallel, rejected, and
- *   post-crash orphaned rounds in one place).
- */
 export const HyperchartExtension: Extension = defineExtension({
 	name: HYPERCHART_EXTENSION_NAME,
 	tools: [HyperchartFinishTool],
@@ -229,20 +180,18 @@ export const HyperchartExtension: Extension = defineExtension({
 				const finishSchema = invocation?.finishSchema;
 				const nextMessages: Message[] = [];
 				let changed = false;
-				let strippedOurFinish = false;
 
 				for (const message of request.messages) {
 					if (message.role !== "system") {
 						nextMessages.push(message);
 						continue;
 					}
-					const result = transformSystemMessageForFinish(message, finishSchema, strippedOurFinish);
-					strippedOurFinish = result.nextStrippedOurFinish;
-					if (result.message !== message) {
+					const next = transformSystemMessageForFinish(message, finishSchema);
+					if (next !== message) {
 						changed = true;
 					}
-					if (result.message !== undefined) {
-						nextMessages.push(result.message);
+					if (next !== undefined) {
+						nextMessages.push(next);
 					}
 				}
 
@@ -293,68 +242,31 @@ export const HyperchartExtension: Extension = defineExtension({
 	],
 });
 
-function isHyperchartOpenFinishTool(tool: Tool): boolean {
-	if (tool.name !== FINISH_TOOL_NAME || tool.description !== FINISH_TOOL_DESCRIPTION) {
-		return false;
-	}
-	const params = tool.parameters as unknown;
-	if (!isRecord(params)) {
-		return false;
-	}
-	const keys = Object.keys(params);
-	return (
-		params.type === "object" &&
-		params.additionalProperties === true &&
-		keys.every((key) => key === "type" || key === "additionalProperties")
-	);
-}
-
 function transformSystemMessageForFinish(
 	message: SystemMessage,
 	finishSchema: Record<string, unknown> | undefined,
-	previouslyStrippedOurFinish: boolean,
-): { message: SystemMessage | undefined; nextStrippedOurFinish: boolean } {
-	const hasOurFinishAdded = message.toolsAdded?.some(isHyperchartOpenFinishTool) === true;
-	const hasForeignFinishAdded =
-		message.toolsAdded?.some((tool) => tool.name === FINISH_TOOL_NAME && !isHyperchartOpenFinishTool(tool)) === true;
-	const hasFinishRemoved =
-		previouslyStrippedOurFinish && message.toolsRemoved?.some((tool) => tool.name === FINISH_TOOL_NAME) === true;
-
-	let nextStrippedOurFinish = previouslyStrippedOurFinish;
-	if (finishSchema === undefined) {
-		if (hasFinishRemoved) {
-			nextStrippedOurFinish = false;
-		}
-		if (hasOurFinishAdded) {
-			nextStrippedOurFinish = true;
-		} else if (hasForeignFinishAdded) {
-			nextStrippedOurFinish = false;
-		}
-	}
-
-	if (!hasOurFinishAdded && !hasFinishRemoved) {
-		return { message, nextStrippedOurFinish };
+): SystemMessage | undefined {
+	const hasFinishAdded = message.toolsAdded?.some((tool) => tool.name === FINISH_TOOL_NAME) === true;
+	const hasFinishRemoved = message.toolsRemoved?.some((tool) => tool.name === FINISH_TOOL_NAME) === true;
+	if (!hasFinishAdded && !hasFinishRemoved) {
+		return message;
 	}
 
 	if (finishSchema !== undefined) {
-		if (!hasOurFinishAdded || message.toolsAdded === undefined) {
-			return { message, nextStrippedOurFinish };
+		if (!hasFinishAdded || message.toolsAdded === undefined) {
+			return message;
 		}
-		const toolsAdded: Tool[] = message.toolsAdded.map((tool) =>
-			isHyperchartOpenFinishTool(tool) ? { ...tool, parameters: finishSchema as unknown as Tool["parameters"] } : tool,
-		);
-		return { message: { ...message, toolsAdded }, nextStrippedOurFinish };
+		return {
+			...message,
+			toolsAdded: message.toolsAdded.map((tool) =>
+				tool.name === FINISH_TOOL_NAME ? { ...tool, parameters: finishSchema as unknown as Tool["parameters"] } : tool,
+			),
+		};
 	}
 
-	// Non-Hyperchart conversation: strip ONLY Hyperchart's own `finish` tool (preserving any
-	// foreign extension's `finish` tool), and drop the system message if nothing remains.
-	const filteredAdded = message.toolsAdded?.filter((tool) => !isHyperchartOpenFinishTool(tool));
-	const filteredRemoved = hasFinishRemoved
-		? message.toolsRemoved?.filter((tool) => tool.name !== FINISH_TOOL_NAME)
-		: message.toolsRemoved;
-	const next: SystemMessage = {
-		...message,
-	};
+	const filteredAdded = message.toolsAdded?.filter((tool) => tool.name !== FINISH_TOOL_NAME);
+	const filteredRemoved = message.toolsRemoved?.filter((tool) => tool.name !== FINISH_TOOL_NAME);
+	const next: SystemMessage = { ...message };
 	if (filteredAdded === undefined || filteredAdded.length === 0) {
 		delete next.toolsAdded;
 	} else {
@@ -365,10 +277,7 @@ function transformSystemMessageForFinish(
 	} else {
 		next.toolsRemoved = filteredRemoved;
 	}
-	if (isEmptySystemMessage(next)) {
-		return { message: undefined, nextStrippedOurFinish };
-	}
-	return { message: next, nextStrippedOurFinish };
+	return isEmptySystemMessage(next) ? undefined : next;
 }
 
 function isEmptySystemMessage(message: SystemMessage): boolean {
@@ -382,13 +291,11 @@ function isEmptySystemMessage(message: SystemMessage): boolean {
 export type FinishReadOutcome = Readonly<{
 	captured?: ChartEvent;
 	rejection?: string;
-	/** Non-validation infrastructure failure on the `finish` tool call (e.g. aborted, restart_limit). */
 	infrastructureError?: Readonly<{ code: string; message: string }>;
 }>;
 
 export type ReadFinishOutcomeOptions = Readonly<{
 	settled?: SettledSubmissionRecord;
-	/** Lower-bound entry ID to start scanning from when `settled` is absent (e.g. unanswered submission recovery). */
 	fromEntryId?: EntryId;
 	schemaRegistry?: SchemaRegistry;
 	strictFinish?: boolean;
@@ -399,20 +306,6 @@ type StoredToolResult = Readonly<{
 	diagnostics: readonly ToolDiagnostic[];
 }>;
 
-/**
- * Reads and validates the `finish` outcome from persisted Pi Durable transcript entries.
- *
- * Used identically for both live turn completion and post-crash recovery:
- * - Anchors to `settled.answer` when available so a later run started by a race/steer cannot
- *   shadow the terminating round; otherwise scans after the latest `UserEntry`/`ResetEntry`.
- * - Preserves call order and takes the **first** valid `finish` call (e.g. `[finish(A), finish(B)]`).
- * - Re-applies `validateToolArguments` against the exact `finishSchema` to restore type coercion
- *   (e.g. `"5" -> 5`) lost because the static tool uses an open schema, then runs
- *   `validateFinishParams` with `schemaRegistry`.
- * - Distinguishes infrastructure failures (`aborted`, `restart_limit`, etc.) from validation
- *   rejections via `ToolResultEntry.data.diagnostics[].code`, and treats missing result entries
- *   (faulted tool task) as "no `finish`".
- */
 export async function readFinishOutcome(
 	entries: readonly EntryRecord[],
 	effect: AgentEffect,
@@ -453,47 +346,56 @@ export async function readFinishOutcome(
 		if (message?.role !== "assistant") {
 			continue;
 		}
-		for (const block of message.content) {
-			if (block.type !== "toolCall" || block.name !== FINISH_TOOL_NAME) {
-				continue;
-			}
-			const result = resultsByCallId.get(block.id);
-			if (result === undefined) {
-				// Tool task faulted or was orphaned without writing a ToolResultEntry -> treat as no finish.
-				continue;
-			}
-			if (result.message.isError) {
-				const infra = result.diagnostics.find(
-					(diag) => diag.code !== undefined && INFRASTRUCTURE_TOOL_DIAGNOSTIC_CODES.has(diag.code),
-				);
-				if (infra !== undefined) {
-					firstInfraError ??= { code: infra.code ?? "tool_error", message: infra.message };
-				} else {
-					firstRejection ??= extractToolResultErrorText(result);
-				}
-				continue;
-			}
-
-			const rawArgs = isRecord(result.message.details) ? result.message.details : block.arguments;
-			let coercedArgs: unknown;
-			try {
-				coercedArgs = validateToolArguments(exactFinishTool, {
-					type: "toolCall",
-					id: block.id,
-					name: FINISH_TOOL_NAME,
-					arguments: isRecord(rawArgs) ? rawArgs : {},
-				});
-			} catch (error) {
-				firstRejection ??= errorMessage(error);
-				continue;
-			}
-
-			const validated = await validateFinishParams(effect, coercedArgs as FinishParams, options.schemaRegistry);
-			if (validated.ok) {
-				return { captured: validated.event };
-			}
-			firstRejection ??= validated.errors.join("\n");
+		const finishCalls = message.content.filter(
+			(block): block is ToolCall => block.type === "toolCall" && block.name === FINISH_TOOL_NAME,
+		);
+		if (finishCalls.length === 0) {
+			continue;
 		}
+		if (finishCalls.length > 1) {
+			firstRejection ??= `finish must be called at most once per turn (received ${finishCalls.length} calls)`;
+			continue;
+		}
+
+		const block = finishCalls[0];
+		if (block === undefined) {
+			continue;
+		}
+		const result = resultsByCallId.get(block.id);
+		if (result === undefined) {
+			continue;
+		}
+		if (result.message.isError) {
+			const infra = result.diagnostics.find(
+				(diag) => diag.code !== undefined && INFRASTRUCTURE_TOOL_DIAGNOSTIC_CODES.has(diag.code),
+			);
+			if (infra !== undefined) {
+				firstInfraError ??= { code: infra.code ?? "tool_error", message: infra.message };
+			} else {
+				firstRejection ??= extractToolResultErrorText(result);
+			}
+			continue;
+		}
+
+		const rawArgs = isRecord(result.message.details) ? result.message.details : block.arguments;
+		let coercedArgs: unknown;
+		try {
+			coercedArgs = validateToolArguments(exactFinishTool, {
+				type: "toolCall",
+				id: block.id,
+				name: FINISH_TOOL_NAME,
+				arguments: isRecord(rawArgs) ? rawArgs : {},
+			});
+		} catch (error) {
+			firstRejection ??= errorMessage(error);
+			continue;
+		}
+
+		const validated = await validateFinishParams(effect, coercedArgs as FinishParams, options.schemaRegistry);
+		if (validated.ok) {
+			return { captured: validated.event };
+		}
+		firstRejection ??= validated.errors.join("\n");
 	}
 
 	if (firstRejection !== undefined) {
@@ -513,9 +415,7 @@ function selectFinishScanWindow(
 	if (settled?.status === "done" && settled.answer !== undefined) {
 		const answerIndex = entries.findIndex((entry) => entry.id === settled.answer);
 		if (answerIndex >= 0) {
-			// Start at `settled.answer` and scan through the tail so the first valid `finish` in
-			// `settled.answer` wins over any later steer turn, while a valid `finish` produced by a
-			// steer follow-up or a post-crash retry turn after a plain-text/rejected answer is still found.
+			// Scan forward from settled.answer so a steer follow-up or post-crash retry turn is still picked up.
 			return entries.slice(answerIndex);
 		}
 	}
@@ -539,22 +439,17 @@ function selectFinishScanWindow(
 
 function extractToolResultErrorText(result: StoredToolResult): string {
 	const fromContent = result.message.content
-		.filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
-		.map((block) => block.text)
+		.flatMap((block) => (block.type === "text" ? [block.text] : []))
 		.join("\n")
 		.trim();
 	if (fromContent.length > 0) {
 		return fromContent;
 	}
 	const fromDiagnostics = result.diagnostics
-		.map((diag) => diag.message)
-		.filter((msg) => msg.trim().length > 0)
-		.join("\n")
-		.trim();
-	if (fromDiagnostics.length > 0) {
-		return fromDiagnostics;
-	}
-	return "finish tool call failed";
+		.map((diag) => diag.message.trim())
+		.filter(Boolean)
+		.join("\n");
+	return fromDiagnostics.length > 0 ? fromDiagnostics : "finish tool call failed";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

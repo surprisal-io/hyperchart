@@ -6103,7 +6103,7 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("takes the first valid finish call in call order when multiple finish calls appear in one round", async () => {
+	it("rejects multiple finish calls in a single round", async () => {
 		const dir = await makeTempDir();
 		let scenario: "both-valid" | "first-invalid" = "both-valid";
 		const mock = createMockModels(() => {
@@ -6151,11 +6151,13 @@ describe("PiDurableAgentExecutor", () => {
 		});
 
 		try {
-			// Case 1: [finish(FIRST), finish(SECOND)] -> takes FIRST.
 			scenario = "both-valid";
 			const effect1 = makeEffect("double-finish:work:worker:1:1", "sess-double-1");
 			const outcome1 = await new Promise((resolve) => executor.start(effect1, resolve));
-			expect(outcome1).toEqual({ kind: "completed", event: { type: "FIRST" } });
+			expect(outcome1).toMatchObject({
+				kind: "failed",
+				failure: { kind: "validation", message: expect.stringContaining("at most once") },
+			});
 
 			const convId1 = await lookupDurableConversationId(
 				standalone.harness,
@@ -6164,13 +6166,17 @@ describe("PiDurableAgentExecutor", () => {
 			);
 			const conv1 = await standalone.harness.conversation(convId1 as ConversationId, BACKGROUND_CONTEXT);
 			const entries1 = conv1 === undefined ? [] : await readAllConversationEntries(conv1, BACKGROUND_CONTEXT);
-			expect(await readFinishOutcome(entries1, effect1)).toEqual({ captured: { type: "FIRST" } });
+			expect(await readFinishOutcome(entries1, effect1)).toEqual({
+				rejection: "finish must be called at most once per turn (received 2 calls)",
+			});
 
-			// Case 2: [finish(INVALID_EVENT), finish(SECOND)] -> skips invalid first, takes SECOND.
 			scenario = "first-invalid";
 			const effect2 = makeEffect("double-finish:work:worker:2:1", "sess-double-2");
 			const outcome2 = await new Promise((resolve) => executor.start(effect2, resolve));
-			expect(outcome2).toEqual({ kind: "completed", event: { type: "SECOND" } });
+			expect(outcome2).toMatchObject({
+				kind: "failed",
+				failure: { kind: "validation", message: expect.stringContaining("at most once") },
+			});
 
 			const convId2 = await lookupDurableConversationId(
 				standalone.harness,
@@ -6179,7 +6185,9 @@ describe("PiDurableAgentExecutor", () => {
 			);
 			const conv2 = await standalone.harness.conversation(convId2 as ConversationId, BACKGROUND_CONTEXT);
 			const entries2 = conv2 === undefined ? [] : await readAllConversationEntries(conv2, BACKGROUND_CONTEXT);
-			expect(await readFinishOutcome(entries2, effect2)).toEqual({ captured: { type: "SECOND" } });
+			expect(await readFinishOutcome(entries2, effect2)).toEqual({
+				rejection: "finish must be called at most once per turn (received 2 calls)",
+			});
 		} finally {
 			await executor.dispose();
 			await standalone.close();
@@ -6740,45 +6748,26 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("preserves foreign `finish` tool in user chats and detects shadowed `finish` in Hyperchart chats in both install orders (P1 #2)", async () => {
+	it("detects shadowed `finish` in Hyperchart chats when another extension overrides it", async () => {
 		const dir = await makeTempDir();
 
 		for (const order of ["foreign-first", "foreign-second"] as const) {
-			let foreignCalls = 0;
 			const foreignFinishTool = defineTool({
 				name: "finish",
 				description: "Foreign custom finish tool",
 				parameters: obj({ summary: str() }),
 				async execute(args) {
-					foreignCalls += 1;
 					return { output: [{ type: "text", text: `foreign:${args.summary}` }] };
 				},
 			});
 			const foreignExt = defineExtension({ name: "foreign-finish", tools: [foreignFinishTool] });
 
-			let userOfferedTools: string[] = [];
-			let userModelTurn = 0;
-			const mock = createMockModels((context) => {
-				const isUserChat = JSON.stringify(context.messages).includes("USER_FOREIGN_FINISH");
-				if (isUserChat) {
-					userModelTurn += 1;
-					if (userModelTurn === 1) {
-						userOfferedTools = context.messages
-							.filter((m): m is Extract<typeof m, { role: "system" }> => m.role === "system")
-							.flatMap((m) => m.toolsAdded ?? [])
-							.map((t) => t.name);
-						return makeAssistantMessage(
-							[{ type: "toolCall", id: `ff_${order}`, name: "finish", arguments: { summary: "ok" } }],
-							"toolUse",
-						);
-					}
-					return makeAssistantMessage([{ type: "text", text: "user done" }], "stop");
-				}
-				return makeAssistantMessage(
+			const mock = createMockModels(() =>
+				makeAssistantMessage(
 					[{ type: "toolCall", id: `hf_${order}`, name: "finish", arguments: { event: "DONE" } }],
 					"toolUse",
-				);
-			});
+				),
+			);
 
 			const extensions =
 				order === "foreign-first" ? [foreignExt, HyperchartExtension] : [HyperchartExtension, foreignExt];
@@ -6789,30 +6778,6 @@ describe("PiDurableAgentExecutor", () => {
 				extensions,
 			});
 
-			// 1. Ordinary user chat with all installed extensions must keep foreign `finish` intact.
-			const userConv = await standalone.harness.createConversation(
-				{
-					ownership: { kind: "ownerless" },
-					agent: {
-						model: { provider: "mock", modelId: "mock-model" },
-						instructions: "User chat",
-						cwd: dir,
-					},
-				},
-				BACKGROUND_CONTEXT,
-			);
-			const userSub = await userConv.submit({ type: "input", content: "USER_FOREIGN_FINISH" }, BACKGROUND_CONTEXT);
-			await userSub.wait(BACKGROUND_CONTEXT);
-			if (order === "foreign-second") {
-				// In foreign-second order, the foreign tool wins the `finish` slot on user chats and must NOT be stripped.
-				expect(userOfferedTools).toContain("finish");
-				expect(foreignCalls).toBe(1);
-			} else {
-				// In foreign-first order, Hyperchart's own `finish` is last-wins in pi-durable, so beforeRequest strips our finish.
-				expect(userOfferedTools).not.toContain("finish");
-			}
-
-			// 2. Hyperchart conversation: works when HyperchartExtension is later, fails fast when shadowed by foreign-second.
 			const executor = new PiDurableAgentExecutor({
 				harness: standalone.harness,
 				ownsHarness: true,
@@ -7444,71 +7409,6 @@ describe("PiDurableAgentExecutor", () => {
 			expect(mock3.getCallCount()).toBe(0);
 		} finally {
 			await e3.dispose();
-		}
-	});
-
-	it("resets strippedOurFinish in beforeRequest so a foreign finish tool's toolsRemoved is preserved (P2-2)", async () => {
-		const dir = await makeTempDir();
-		const foreignFinishTool = defineTool({
-			name: "finish",
-			description: "Foreign finish tool",
-			parameters: obj({ note: str() }),
-			async execute() {
-				return { output: [{ type: "text", text: "ok" }] };
-			},
-		});
-		const foreignExt = defineExtension({ name: "foreign-ext", tools: [foreignFinishTool] });
-
-		const seenSystemMessages: Array<{
-			toolsAdded?: readonly string[];
-			toolsRemoved?: readonly string[];
-		}> = [];
-		const mock = createMockModels((context) => {
-			seenSystemMessages.length = 0;
-			for (const msg of context.messages) {
-				if (msg.role === "system") {
-					seenSystemMessages.push({
-						...(msg.toolsAdded === undefined ? {} : { toolsAdded: msg.toolsAdded.map((t) => t.name) }),
-						...(msg.toolsRemoved === undefined ? {} : { toolsRemoved: msg.toolsRemoved.map((t) => t.name) }),
-					});
-				}
-			}
-			return makeAssistantMessage([{ type: "text", text: "ok" }], "stop");
-		});
-		const standalone = await openStandaloneDurableHarness({
-			storage: { kind: "memory" },
-			models: mock.models,
-			cwd: dir,
-			extensions: [HyperchartExtension, foreignExt],
-		});
-		try {
-			// Turn 1: user chat starts with HyperchartExtension only -> our `finish` is stripped.
-			const userConv = await standalone.harness.createConversation(
-				{
-					ownership: { kind: "ownerless" },
-					agent: {
-						model: { provider: "mock", modelId: "mock-model" },
-						instructions: "User chat",
-						cwd: dir,
-						extensions: [HyperchartExtension],
-					},
-				},
-				BACKGROUND_CONTEXT,
-			);
-			await (await userConv.submit({ type: "input", content: "turn 1" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-
-			// Turn 2: foreignExt added -> foreign `finish` appears in toolsAdded and resets strippedOurFinish.
-			await userConv.configure({ extensions: [HyperchartExtension, foreignExt] }, BACKGROUND_CONTEXT);
-			await (await userConv.submit({ type: "input", content: "turn 2" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-
-			// Turn 3: foreignExt removed (back to HyperchartExtension only, or empty) -> foreign `finish` MUST remain in toolsRemoved.
-			await userConv.configure({ extensions: [HyperchartExtension], tools: [] }, BACKGROUND_CONTEXT);
-			await (await userConv.submit({ type: "input", content: "turn 3" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-
-			const removedFinishCount = seenSystemMessages.filter((msg) => msg.toolsRemoved?.includes("finish")).length;
-			expect(removedFinishCount).toBe(1);
-		} finally {
-			await standalone.close();
 		}
 	});
 

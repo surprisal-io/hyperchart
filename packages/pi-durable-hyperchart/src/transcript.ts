@@ -28,7 +28,6 @@ export type DurableUsageSummary = Readonly<{
 	costUsd: number;
 }>;
 
-/** Reads and normalizes all entries of one Pi Durable conversation for the Hyperchart Inspector. */
 export async function readDurableSessionTranscript(
 	harness: Harness,
 	conversationId: ConversationId,
@@ -43,7 +42,6 @@ export async function readDurableSessionTranscript(
 	return transcriptMessagesFromDurableEntries(entries, options);
 }
 
-/** Collects every entry of a Pi Durable conversation in ascending entry order. */
 export async function readAllConversationEntries(
 	conversation: Awaited<ReturnType<Harness["conversation"]>>,
 	context: Context = BACKGROUND_CONTEXT,
@@ -64,7 +62,6 @@ export async function readAllConversationEntries(
 	return all;
 }
 
-/** Normalizes Pi Durable `EntryRecord` items into Hyperchart Inspector transcript messages. */
 export function transcriptMessagesFromDurableEntries(
 	entries: readonly EntryRecord[],
 	options: SessionTranscriptReadOptions = {},
@@ -73,7 +70,6 @@ export function transcriptMessagesFromDurableEntries(
 	return limitTranscriptMessages(combineToolLifecycle(messages), options);
 }
 
-/** Sums token and cost totals from a Pi Durable `UsageDoc` (`UsageState`). */
 export function usageFromDurableState(usage: UsageState | undefined): DurableUsageSummary {
 	let inputTokens = 0;
 	let outputTokens = 0;

@@ -88,35 +88,21 @@ export type DurableSessionOverridesContext = Readonly<{
 }>;
 
 export type DurableSessionOverrides = Readonly<{
-	/** Concrete model for this invocation (`"provider/modelId"` or `ModelRef`). */
 	model?: string | ModelRef;
 	thinkingLevel?: ModelThinkingLevel;
-	/** Tool name allowlist for this invocation (`finish` is always added automatically). */
 	tools?: readonly string[];
-	/**
-	 * Static Pi Durable extensions (or installed extension names) for this invocation.
-	 * `HyperchartExtension` is always ensured on the conversation; static stage tools can read
-	 * `HyperchartInvocationDoc` for `invocationId` / `actionUid`.
-	 */
 	extensions?:
 		| readonly (Extension | string)[]
 		| Readonly<{ add?: readonly (Extension | string)[]; remove?: readonly (Extension | string)[] }>;
 	cwd?: string;
 	appendSystemPrompt?: string;
 	maxTurns?: number;
-	/** Mark `finish` strict in OpenAI-shaped provider payloads (`beforeProviderRequest`). */
 	strictFinish?: boolean;
-	/** Sampling parameters (e.g. `temperature`, `top_p`) applied via `beforeProviderRequest`. */
 	samplingParams?: Readonly<Record<string, JsonValue>>;
 }>;
 
 export type DurableExecutorOptions = Readonly<{
-	/** Pi Durable Harness hosting agent conversations (shared host Harness or standalone). */
 	harness: Harness;
-	/**
-	 * When `true`, `dispose()` closes `harness`. Keep `false` (default) when sharing a host-owned
-	 * Harness (for example inside Pi Roam).
-	 */
 	ownsHarness?: boolean;
 	workDir: string;
 	projectDir?: string;
@@ -126,11 +112,6 @@ export type DurableExecutorOptions = Readonly<{
 	defaultModel?: string | ModelRef;
 	modelRoles?: Readonly<Record<string, string>>;
 	toolsets?: Readonly<Record<string, readonly string[]>>;
-	/**
-	 * Optional default extension allowlist applied when `resolveSessionOverrides().extensions` is
-	 * omitted. When unset, conversations inherit the host's `settings.extensions` with
-	 * `HyperchartExtension` added (`{ add: ["hyperchart"] }`).
-	 */
 	baseExtensions?: readonly (Extension | string)[];
 	parseModelRef?: (ref: string) => ModelRef;
 	resolveSessionOverrides?: (
@@ -187,7 +168,6 @@ type ConversationAgentConfig = Readonly<{
 	toolNames?: readonly string[];
 }>;
 
-/** Parses `"provider/modelId"` into a Pi Durable `ModelRef` (splits on the first `/`). */
 export function parseModelRef(ref: string): ModelRef {
 	const slash = ref.indexOf("/");
 	if (slash <= 0 || slash === ref.length - 1) {
@@ -226,14 +206,6 @@ function workspaceContextNote(projectDir: string, workDir: string): string {
 	].join("\n");
 }
 
-/**
- * Hyperchart `AgentExecutor` backed by `@earendil-works/pi-durable`.
- *
- * Uses a single static `HyperchartExtension` installed once on the `Harness` registry plus the
- * conversation-scoped `HyperchartInvocationDoc` for per-invocation `finish` schema, `strictFinish`,
- * `samplingParams`, and invocation metadata. Never mutates `Registry` at runtime, making it
- * directly usable inside Pi Roam plugins that receive only a `Harness`.
- */
 export class PiDurableAgentExecutor implements AgentExecutor {
 	private readonly live = new Map<string, LiveInvocation>();
 	private readonly runs = new Map<string, Map<number, Promise<void>>>();
@@ -243,7 +215,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 	private disposal: Promise<void> | undefined;
 
 	constructor(private readonly options: DurableExecutorOptions) {
-		// Fail fast if constructed on an already-closed or failed Harness without holding a listener.
+		// Fail fast on an already-closed/failed Harness without holding a listener.
 		options.harness.subscribeClose(() => {})();
 	}
 
@@ -779,15 +751,11 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				  }
 				| undefined;
 			if (restored) {
-				// 1. Abort any in-flight run on the restored conversation (abort() also awaits idle).
 				await conversation.abort(waitCancel.context);
 				if (this.isStopped(key, generation)) {
 					return undefined;
 				}
 
-				// 2. Check whether this exact effect.id was already submitted and placed in the
-				// transcript before a crash, and inspect transcript history to see whether any
-				// initial prompt was actually delivered before the crash.
 				const [submissionRecord, entries, priorAgent, priorInvocation] = await Promise.all([
 					this.options.harness.commit((tx) => tx.submissionByRequest(conversation.id, effect.id), waitCancel.context),
 					readAllConversationEntries(conversation, waitCancel.context),
@@ -807,7 +775,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				}
 				hasPriorInput = entries.slice(lastReset + 1).some((entry) => UserEntry.is(entry));
 
-				// Validate any pre-committed finish using the strictFinish mode that was active when it ran.
 				const recoveredStrictFinish = priorInvocation?.strictFinish === true;
 				if (
 					existingSubmission !== undefined &&
@@ -855,7 +822,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 						priorInvocation === undefined ? undefined : (copyJson(priorInvocation) as HyperchartInvocationState),
 				};
 
-				// 3. Reconfigure the restored conversation and update HyperchartInvocationDoc atomically.
 				await conversation.commit(async (tx) => {
 					await this.applyConversationConfigInTx(tx, conversation.id, agentConfig, invocationState);
 				}, waitCancel.context);
@@ -864,9 +830,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				}
 			}
 
-			// Validate that HyperchartExtension, our direct `finish` tool, and any requested
-			// extensions/tools actually resolved on the Harness. Roll back both documents on failure
-			// so invalid config never persists on the conversation.
 			try {
 				await this.validateResolvedAgent(conversation, agentConfig, waitCancel.context);
 			} catch (validationError) {
@@ -891,11 +854,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 						.filter((part): part is string => part !== undefined)
 						.join("\n\n");
 
-			// Stamp requestId: effect.id on the first submission for this effect.id so crash
-			// recovery can distinguish an already-submitted effect from a new nudge. If a prior
-			// submission for effect.id already exists (crashed before finish committed), omit
-			// requestId so Pi Durable admits a fresh retry turn instead of deduplicating against
-			// the aborted submission.
+			// Set requestId only on first submit; omit on retry after crash so Pi Durable admits a fresh turn.
 			const submission = await conversation.submit(
 				{
 					type: "input",
@@ -934,10 +893,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		agentConfig: ConversationAgentConfig,
 		invocationState: HyperchartInvocationState,
 	): Promise<{ conversation: Conversation; restored: boolean }> {
-		// 1. Always look up durableKey in HyperchartSessionsDoc first. Core mints a fresh sessionId
-		// for every restart while preserving sessionId across nudges (including across mixed
-		// general/validation scopes), so restarts naturally get a fresh durableKey while nudges and
-		// crash/reopen replays find and restore the existing conversation.
 		const mappedId = await lookupDurableConversationId(this.options.harness, durableKey, BACKGROUND_CONTEXT);
 		if (mappedId !== undefined) {
 			const existing = await this.options.harness.conversation(mappedId, BACKGROUND_CONTEXT);
@@ -946,9 +901,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			}
 		}
 
-		// 2. Explicit resume/reentry targeting a specific existing conversation ID.
-		// Only permit conversations registered in HyperchartSessionsDoc so a shared Harness
-		// (e.g. Pi Roam) cannot have an unrelated user conversation hijacked and reconfigured.
 		if (runOptions.resumeConversationId !== undefined) {
 			const owned = await isRegisteredDurableConversationId(
 				this.options.harness,
@@ -967,8 +919,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			}
 		}
 
-		// 3. Create conversation, configure AgentDoc, write HyperchartInvocationDoc, and record
-		// durableKey -> conversationId in HyperchartSessionsDoc atomically in a single commit.
 		const conversation = await this.options.harness.createConversation(
 			{
 				ownership: { kind: "ownerless" },
@@ -1025,7 +975,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			}
 			agentState.extensions = [...new Set(names)];
 		} else {
-			// Respect host settings.extensions while ensuring HyperchartExtension is active on this conversation.
 			agentState.extensions = { add: [HyperchartExtension.name] };
 		}
 
@@ -1168,8 +1117,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			return undefined;
 		}
 
-		// When the submission ended unanswered (abort, turn_limit, model_error, etc.), classify the
-		// run failure first so an aborted or errored run never turns into a validation nudge.
 		let captured: FinishReadOutcome["captured"];
 		let rejection: string | undefined;
 		let providerError: string | undefined;
@@ -1249,8 +1196,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		const watch = await live.conversation.watch(watchCancel.context);
 		live.watch = watch;
 
-		// Seed from the full transcript so counters stay exact even when a resumed/nudged
-		// conversation already exceeds watch()'s sliding window (50 initial / 100 max entries).
+		// Seed counters from full transcript because watch() keeps a sliding window.
 		const activity = new ConversationActivityCounter();
 		activity.record(initialEntries);
 
@@ -1441,10 +1387,6 @@ function isRunFailureReason(reason: string): reason is RunFailureReason {
 	return RUN_FAILURE_REASONS.has(reason);
 }
 
-/**
- * Classifies a Pi Durable `RunFailure` into a Hyperchart failure category using an exhaustive
- * map over `RunFailureReason`.
- */
 export function classifyDurableRunFailure(
 	runFailure: Pick<RunFailure, "reason" | "detail">,
 	fallbackModelError?: string,

@@ -23,14 +23,9 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { HyperchartExtension, HyperchartInvocationDoc, type HyperchartInvocationState } from "./finish.js";
 
 export type HyperchartSessionsState = {
-	/** Maps Hyperchart durable session key (`durableSessionKey(branchId, sessionId)`) to Pi Durable ConversationId. */
 	conversations: Record<string, ConversationId>;
 };
 
-/**
- * Session-scoped Pi Durable document that durably links Hyperchart invocation session keys to
- * their Pi Durable `ConversationId` so process restarts resume the exact conversation.
- */
 export const HyperchartSessionsDoc = defineDoc<HyperchartSessionsState>({
 	kind: "hyperchart.sessions",
 	version: 1,
@@ -39,25 +34,10 @@ export const HyperchartSessionsDoc = defineDoc<HyperchartSessionsState>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
 
-/**
- * Branch-scoped durable session key used in `HyperchartSessionsDoc` so forked branches never
- * collide on the same underlying Pi Durable conversation when sharing a `Harness`.
- *
- * Hyperchart core mints a fresh `sessionId` for every `restart` recovery and preserves `sessionId`
- * across nudges (including across mixed `general` / `validation` scopes), so `(branchId, sessionId)`
- * uniquely identifies each durable conversation.
- */
 export function durableSessionKey(branchId: string, sessionId: string): string {
 	return `${encodeURIComponent(branchId)}:${sessionId}`;
 }
 
-/**
- * Aborts any unfinished Hyperchart conversations recorded in `HyperchartSessionsDoc`.
- *
- * Shared-`Harness` hosts (such as Pi Roam) should call this immediately after `Harness.open()`,
- * before user conversations call `submit()`, so crashed Hyperchart runs do not wake up and spend
- * model turns before `PiDurableAgentExecutor` re-attaches.
- */
 export async function abortOrphanedHyperchartConversations(
 	harness: Harness,
 	context: Context = BACKGROUND_CONTEXT,
@@ -133,7 +113,6 @@ export async function recordDurableConversationId(
 	}, context);
 }
 
-/** Writes the active Hyperchart invocation config onto a conversation inside an existing commit. */
 export async function writeHyperchartInvocationInTx(
 	tx: Tx,
 	conversationId: ConversationId,
@@ -143,8 +122,7 @@ export async function writeHyperchartInvocationInTx(
 	if (state.finishSchema === undefined) {
 		delete doc.finishSchema;
 	} else {
-		// Normalize via JSON round-trip first: normalized Hyperchart reply schemas carry null
-		// prototypes and non-enumerable `~standard` metadata that chord's strict copyJson rejects.
+		// JSON round-trip strips null prototypes / non-enumerable ~standard metadata that copyJson rejects.
 		doc.finishSchema = JSON.parse(JSON.stringify(state.finishSchema)) as JsonObject;
 	}
 	if (state.strictFinish === undefined) {
@@ -183,7 +161,6 @@ export type StandaloneDurableHarnessOptions = Readonly<{
 	storage: StandaloneDurableStorageSpec;
 	models: Models | (() => Models);
 	cwd?: string;
-	/** Defaults to `[CodingTools]` when omitted. Pass `[]` for tool-less runs. `HyperchartExtension` is always installed. */
 	extensions?: readonly Extension[];
 	env?: (cwd: string | undefined) => ExecutionEnv | undefined | Promise<ExecutionEnv | undefined>;
 	settings?: HarnessSettings | (() => HarnessSettings | undefined);
@@ -196,10 +173,6 @@ export type StandaloneDurableHarness = Readonly<{
 	close(): Promise<void>;
 }>;
 
-/**
- * Convenience factory for opening a self-contained Pi Durable `Harness` + `Registry` outside of
- * Pi Roam (tests, CLI runners, background workers). Automatically installs `HyperchartExtension`.
- */
 export async function openStandaloneDurableHarness(
 	options: StandaloneDurableHarnessOptions,
 ): Promise<StandaloneDurableHarness> {
