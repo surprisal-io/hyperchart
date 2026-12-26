@@ -50,7 +50,7 @@ function usePauseBackgroundAnimations(active: boolean): void {
 }
 
 const InspectorGraphCanvas = React.memo(function InspectorGraphCanvas({
-	runId,
+	viewKey,
 	graph,
 	isMobile,
 	miniMapMaskColor,
@@ -59,7 +59,8 @@ const InspectorGraphCanvas = React.memo(function InspectorGraphCanvas({
 	onNodeDoubleClick,
 	onPaneClick,
 }: {
-	runId: string;
+	/** Names what is drawn; another run or scope opens fitted to its own nodes. */
+	viewKey: string;
 	graph: GraphLayout;
 	isMobile: boolean;
 	miniMapMaskColor: string;
@@ -70,7 +71,7 @@ const InspectorGraphCanvas = React.memo(function InspectorGraphCanvas({
 }) {
 	return (
 		<ReactFlow
-			key={runId}
+			key={viewKey}
 			nodes={graph.nodes}
 			edges={graph.edges}
 			nodeTypes={nodeTypes}
@@ -81,6 +82,8 @@ const InspectorGraphCanvas = React.memo(function InspectorGraphCanvas({
 			minZoom={0.12}
 			maxZoom={1.6}
 			nodesDraggable={false}
+			// The canvas's own double-click zoom would swallow the double click that opens a node's scope.
+			zoomOnDoubleClick={false}
 			onNodeClick={onNodeClick}
 			onNodeDoubleClick={onNodeDoubleClick}
 			onPaneClick={onPaneClick}
@@ -542,7 +545,7 @@ export function HyperchartInspectorDialogInner({
 									/>
 								) : (
 									<InspectorGraphCanvas
-										runId={run.runId}
+										viewKey={`${run.runId}:${currentScopeId ?? ""}`}
 										graph={focusedGraph}
 										isMobile={isMobile}
 										miniMapMaskColor={miniMapMaskColor}
