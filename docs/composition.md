@@ -154,6 +154,8 @@ Map behavior:
 
 The spawn fact pins each key/item pair. Replay does not silently substitute a new array from changed upstream code.
 
+`over` also accepts `artifactOf("plan", { artifact: "outline", select: "chapters" })`, so a large collection can stay in a declared artifact instead of an action reply. Its content is read from the accepted snapshot before step 2. See [map states](api/dsl.md#map-states).
+
 ## Fan-in artifacts
 
 Inside a map, declare one artifact per instance:

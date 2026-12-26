@@ -559,7 +559,8 @@ export type ArtifactFromCst = Readonly<{
 // hands the agent just the selected part.
 //
 // V is a phantom like InputRef's: the TS type of the (selected) artifact content, carried by the
-// typed layer (refs().artifactOf) for gate() payload leaves. Never present at runtime.
+// typed layer (refs().artifactOf) for gate() payload leaves and map({ over }). Never present at
+// runtime.
 export type ArtifactOfCst<V = unknown> = {
 	kind: "artifactOf";
 	// Absolute path of the producing action state; it must declare artifacts.
@@ -866,7 +867,7 @@ export function isInputRef(value: unknown): value is InputRef {
 	);
 }
 
-/** An artifactOf() leaf inside gate() payload data. */
+/** An artifactOf() ref in a content position: a gate() payload leaf or map({ over }). */
 export function isArtifactOfAst(value: unknown): value is ArtifactOfAst {
 	return typeof value === "object" && value !== null && "kind" in value && value.kind === "artifactOf";
 }
@@ -1027,14 +1028,16 @@ export type ParallelStateCst = ActorOwnerCst & {
 };
 
 // A dynamic fan-out: a compound-shaped container whose instances are spawned per key of the
-// `over` value (a Record resolved from run data). The keys AND items are pinned by a `spawned`
+// `over` value (a Record resolved from run data). With artifactOf() that value is the producer's
+// accepted, shape-validated JSON content (or its `select` dot-path), read once from the pinned
+// snapshot before the spawn. The keys AND items are pinned by a `spawned`
 // fact — the instance's input is frozen at birth (its future actor args). An instance completes
 // by reaching a final child; when all instances complete the map exits through onDone. The map's
 // own transitions catch what instances leave unhandled — exiting ALL instances (abort).
 export type MapStateCst = ActorOwnerCst & {
 	kind: "map";
 	input?: Record<string, SchemaCst>;
-	over: InputRef;
+	over: InputRef | ArtifactOfCst;
 	// At most this many instances run at once (invokes are gated, spawn is not); omitted = all.
 	concurrency?: number;
 	onReenter?: OnReenterCst;
@@ -1548,7 +1551,7 @@ export type MapStateAst = Readonly<{
 	id: StateId;
 	parent?: StatePath;
 	input?: Readonly<Record<string, SchemaAst>>;
-	over: InputRef;
+	over: InputRef | ArtifactOfAst;
 	concurrency?: number;
 	onReenter?: OnReenterAst;
 	initial: StateId;

@@ -300,7 +300,7 @@ type Refs<Args, Results, Files, Maps, Inputs, Actors, Completions> = {
 		): InputRef<ValueAt<Results[S], P>>;
 	};
 	// The phantom value type is the artifact's declared content (or the selected sub-value); gate()
-	// payloads receive exactly that value.
+	// payloads receive exactly that value, and map({ over }) takes its item type from it.
 	artifactOf: {
 		<S extends keyof Files & string>(state: S): ArtifactOfCst<Files[S][keyof Files[S]]>;
 		<S extends keyof Files & string, A extends keyof Files[S] & string>(

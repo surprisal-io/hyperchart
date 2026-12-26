@@ -508,7 +508,7 @@ describe("artifactOf() leaves in gate() payloads: execution", () => {
 			expect.arrayContaining([
 				expect.objectContaining({
 					kind: "durable_records",
-					records: [{ type: "failure_intent", origin: "admit", error: "boom" }],
+					records: [{ type: "failure_intent", origin: "admit", error: "boom", failureKind: "runtime" }],
 				}),
 			]),
 		);

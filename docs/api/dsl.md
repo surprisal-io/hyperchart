@@ -321,9 +321,22 @@ Reads a producer's declared artifact. Omit `artifact` only when the producer dec
 reads: [artifactOf("write", { artifact: "report" })]
 ```
 
-For an agent action, the runtime provides the selected file/read. For a script environment variable, an unselected artifact resolves to its path; a selected artifact resolves to the serialized selected value. As a leaf of a [`gate()` payload](#gateoptions), `artifactOf()` resolves to the parsed JSON content itself (or the `select`ed value), never to a path; there the producer artifact must declare a shape and `ifMissing` is not allowed. With `refs()`, the returned ref carries the artifact's content type (or the selected sub-type) as its value type.
+For an agent action, the runtime provides the selected file/read. For a script environment variable, an unselected artifact resolves to its path; a selected artifact resolves to the serialized selected value. As a leaf of a [`gate()` payload](#gateoptions), `artifactOf()` resolves to the parsed JSON content itself (or the `select`ed value), never to a path; there the producer artifact must declare a shape and `ifMissing` is not allowed. As the [`over` of a map](#map-states), it resolves to the same parsed content under the same rules. With `refs()`, the returned ref carries the artifact's content type (or the selected sub-type) as its value type.
 
-`artifactOf()` and `joinArtifactOf()` are not runtime data elsewhere: inside `emit()`/`notify()` payloads, actor inputs, or messages they are rejected with `ARTIFACT_REF_IN_DATA` instead of being embedded as literal objects.
+Artifact *content* can enter chart data only where the machine can wait for a runtime read before it writes the fact that records the value:
+
+| Position | `artifactOf()` | Why |
+|---|---|---|
+| `gate({ payload })` leaves | content | The gate opens after the read; `gate/opened` records the content. |
+| `map({ over })` | content | The map spawns after the read; `spawned` records the instances. |
+| agent `reads`, script/`tsAction()`/guard `env` | file, or its `select`ed value | The executor receives it at dispatch; it does not become chart data. |
+| transition `input` | rejected | Projection binds inputs while it applies the completion fact and recomputes them on replay; no fact would hold the content. |
+| `emit()` payloads | rejected | Emits commit atomically with the accepted completion, which must not wait for another read. |
+| `notify()` payloads | rejected | The payload is already checked in its own runtime round-trip; the consumer can read the artifact itself. |
+| actor placement inputs, messages, and replies | rejected | The machine re-derives them from the projection while it schedules actors, before any fact records them. |
+| templates (`` t`...` ``), including task text and keys | rejected | Templates render primitives; pass a file through `reads` or `env`. |
+
+A data position (`emit()`, `notify()`, actor values) reports `ARTIFACT_REF_IN_DATA`; transition inputs and templates report `INVALID_TEMPLATE` or `INVALID_BINDING`. `joinArtifactOf()` is never chart data. To carry a value into a rejected position, return it from an action's `reply` and use `result()`.
 
 #### `joinArtifactOf(state, options?)`
 
@@ -905,7 +918,7 @@ A transition handled at the parallel level exits all regions and cancels abandon
 ```ts
 function map(options: {
   input?: Record<string, z.ZodType>;
-  over: InputRef;
+  over: InputRef | ArtifactOfCst;
   concurrency?: number;
   onReenter?: OnReenterCst;
   initial: string;
@@ -916,6 +929,22 @@ function map(options: {
 ```
 
 `over` must resolve to an array or object. Arrays use stringified indexes as keys. Object keys must match `[A-Za-z0-9_-]+`. The runtime writes a `spawned` fact containing the keys and items; replay never re-resolves that generation.
+
+`over` may be `artifactOf(state, { artifact?, select? })`. The map then fans out over the producer's accepted JSON content, or its `select`ed value, without returning the collection through a `reply`:
+
+```ts
+generate: {
+  kind: "state",
+  action: agent("generator", { artifacts: { batch: artifact("batch.json", Batch) } }),
+  transitions: { GENERATED: "screen" },
+},
+screen: map({
+  over: artifactOf("generate", { artifact: "batch", select: "candidates" }),
+  // ...
+}),
+```
+
+With `refs()`, the item type in the `Maps` registry is checked against the element type of the selected content, so `item("screen", "id")` is typed from the artifact shape. The producer must dominate the map and declare the artifact with a shape, `select` must exist in that shape, and `ifMissing` is not allowed. The content is read once per map visit from the accepted snapshot pin, never from the live workspace file. A missing pin, missing or corrupt bytes, or content that does not match the shape fail closed: nothing is spawned and the run fails.
 
 ```ts
 const Item = z.object({ title: z.string() });
@@ -1093,9 +1122,11 @@ Normalization converts Zod to plain JSON Schema in the AST. Runtime validation u
 | `UNKNOWN_ARTIFACT` | The requested artifact name does not exist. |
 | `AMBIGUOUS_ARTIFACT` | Artifact name was omitted for a multi-artifact producer. |
 | `GATE_ARTIFACT_WITHOUT_SHAPE` | A `gate()` payload `artifactOf()` leaf names an artifact without a declared shape. |
-| `UNKNOWN_ARTIFACT_SELECTOR` | A `gate()` payload `artifactOf()` leaf selects a path that is not in the artifact shape. |
+| `MAP_ARTIFACT_WITHOUT_SHAPE` | A map `over: artifactOf()` names an artifact without a declared shape. |
+| `UNKNOWN_ARTIFACT_SELECTOR` | An `artifactOf()` in a `gate()` payload or map `over` selects a path that is not in the artifact shape. |
 | `INVALID_GATE_PAYLOAD` | A `gate()` payload is missing, or an `artifactOf()` leaf uses `ifMissing`. |
-| `ARTIFACT_REF_IN_DATA` | `artifactOf()`/`joinArtifactOf()` was embedded in runtime data other than a `gate()` payload. |
+| `INVALID_MAP` | A map has no `over`, an invalid `concurrency`, or an `over: artifactOf()` with `ifMissing`. |
+| `ARTIFACT_REF_IN_DATA` | `artifactOf()` was embedded in runtime data other than a `gate()` payload or map `over`, or `joinArtifactOf()` was used in any of them. |
 | `INVALID_MAP_REF` | A map-only ref is used outside a valid map scope. |
 | `INVALID_VISIT_REF` | `visit()` does not name an action state. |
 | `RESERVED_FAILED_TRANSITION` | An authored transition attempts to route global fail-fast `FAILED`. |
