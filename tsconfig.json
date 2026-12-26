@@ -11,7 +11,8 @@
 			"@surprisal/hyperchart/internal/utils/*": ["packages/hyperchart/src/utils/*.ts", "packages/hyperchart/src/utils/*"],
 			"@surprisal/hyperchart/package.json": ["packages/hyperchart/package.json"],
 			"@surprisal/hyperchart/*": ["packages/hyperchart/src/*/index.ts"],
-			"@surprisal/pi-hyperchart": ["packages/pi-hyperchart/src/command.ts"]
+			"@surprisal/pi-hyperchart": ["packages/pi-hyperchart/src/command.ts"],
+			"@surprisal/pi-durable-hyperchart": ["packages/pi-durable-hyperchart/src/index.ts"]
 		}
 	},
 	"include": [

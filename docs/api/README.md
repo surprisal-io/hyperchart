@@ -1,6 +1,6 @@
 # API reference
 
-This is the canonical reference for the three published packages. Task guides explain workflows; these pages document the complete supported import surface.
+This is the canonical reference for the four published packages. Task guides explain workflows; these pages document the complete supported import surface.
 
 ## Choose an entry point
 
@@ -13,6 +13,7 @@ This is the canonical reference for the three published packages. Task guides ex
 | `@surprisal/hyperchart/host` | [Host API](host.md) |
 | `@surprisal/hyperchart/inspect` and `/sessions` | [Hosting API](hosting.md) |
 | `@surprisal/pi-hyperchart`, `/command`, `/pi-host`, and Pi tools | [Pi API](pi.md) |
+| `@surprisal/pi-durable-hyperchart` | [Pi Durable backend](../../packages/pi-durable-hyperchart/README.md) |
 | `@surprisal/claude-hyperchart` and the Claude Code plugin surfaces | [Claude Code plugin](../claude-code.md) |
 | `@surprisal/hyperchart/react`, `/react/styles.css`, `@surprisal/pi-hyperchart/react`, and `/react/styles.css` | [React API](react.md) |
 | All packages' `/package.json` subpaths | Package metadata (`name`, version, exports, engines, and manifest fields) |
@@ -37,6 +38,8 @@ The supported package entry points are:
 @surprisal/hyperchart/react
 @surprisal/hyperchart/react/styles.css
 @surprisal/pi-hyperchart/package.json
+@surprisal/pi-durable-hyperchart
+@surprisal/pi-durable-hyperchart/package.json
 @surprisal/claude-hyperchart
 @surprisal/claude-hyperchart/package.json
 ```

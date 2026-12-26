@@ -1,0 +1,64 @@
+{
+	"name": "@surprisal/pi-durable-hyperchart",
+	"version": "0.6.0",
+	"description": "Pi Durable backend for Hyperchart workflows (foundation for Pi Roam and standalone durable hosts)",
+	"license": "MIT",
+	"type": "module",
+	"engines": {
+		"node": ">=22.19"
+	},
+	"keywords": [
+		"statecharts",
+		"workflow",
+		"agents",
+		"pi-durable",
+		"pi-roam"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/surprisal-io/hyperchart.git",
+		"directory": "packages/pi-durable-hyperchart"
+	},
+	"homepage": "https://github.com/surprisal-io/hyperchart#readme",
+	"bugs": {
+		"url": "https://github.com/surprisal-io/hyperchart/issues"
+	},
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"dist",
+		"src",
+		"README.md",
+		"LICENSE"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
+	"dependencies": {
+		"@surprisal/hyperchart": "0.6.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/chord": "^1.10.0",
+		"@earendil-works/pi-ai": "^1.10.0",
+		"@earendil-works/pi-durable": "^1.10.0",
+		"@earendil-works/pi-schema": "^1.10.0"
+	},
+	"devDependencies": {
+		"@earendil-works/chord": "^1.10.0",
+		"@earendil-works/pi-ai": "^1.10.0",
+		"@earendil-works/pi-durable": "^1.10.0",
+		"@earendil-works/pi-schema": "^1.10.0"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"prepack": "node ../../scripts/prepare-git-package.mjs @surprisal/pi-durable-hyperchart"
+	}
+}
