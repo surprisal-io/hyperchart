@@ -1,14 +1,17 @@
-import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withCancel, type Context } from "@earendil-works/chord/context";
+import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
+	AgentDoc,
 	AssistantEntry,
+	configure,
 	ConversationIdle,
 	LiveDoc,
 	ResetEntry,
 	SessionFailed,
 	UsageDoc,
 	UserEntry,
-	type AgentChange,
+	type AgentState,
 	type Conversation,
 	type ConversationId,
 	type ConversationView,
@@ -17,14 +20,14 @@ import {
 	type EntryRecord,
 	type Extension,
 	type Harness,
+	type JsonObject,
 	type LiveState,
 	type ModelRef,
-	type Registry,
 	type RunFailure,
 	type RunFailureReason,
 	type SettledSubmissionRecord,
 	type SubmissionRecord,
-	type ToolRegistration,
+	type Tx,
 	type UsageState,
 } from "@earendil-works/pi-durable";
 import { actionUidKey } from "@surprisal/hyperchart/internal/core/action_uid";
@@ -35,6 +38,7 @@ import { errorMessage } from "@surprisal/hyperchart/internal/utils/errors";
 import type { HyperchartSessionMessageInfo } from "@surprisal/hyperchart/host";
 import type { SessionTranscriptReadOptions } from "@surprisal/hyperchart/inspect";
 import {
+	buildFinishSchema,
 	buildRecoveryPrompt,
 	buildResumePrompt,
 	buildSessionPlan,
@@ -52,26 +56,20 @@ import {
 	type SessionPlan,
 } from "@surprisal/hyperchart/runtime";
 import type { SessionProgressPatch, SessionProgressSink } from "@surprisal/hyperchart/sessions";
-import {
-	createInvocationExtension,
-	FINISH_TOOL_NAME,
-	findCapturedFinishInEntries,
-	HyperchartDurableTasksExtension,
-	INVOCATION_EXTENSION_PREFIX,
-	isHyperchartInvocationExtension,
-	type CompletionSink,
-	type InvocationTarget,
-} from "./finish.js";
+import { FINISH_TOOL_NAME, HyperchartExtension, isHyperchartFinishTool, readFinishOutcome } from "./finish.js";
 import {
 	durableSessionKey,
+	HyperchartInvocationDoc,
 	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
 	recordDurableConversationId,
 	recordDurableConversationIdInTx,
+	writeHyperchartInvocationInTx,
+	type HyperchartInvocationState,
 } from "./sessions.js";
 import { readAllConversationEntries, readDurableSessionTranscript, usageFromDurableState } from "./transcript.js";
 
-export { buildSessionPlan, durableSessionKey };
+export { buildSessionPlan };
 export type { SessionPlan };
 
 export type DurableSessionOverridesContext = Readonly<{
@@ -87,55 +85,47 @@ export type DurableSessionOverrides = Readonly<{
 	/** Concrete model for this invocation (`"provider/modelId"` or `ModelRef`). */
 	model?: string | ModelRef;
 	thinkingLevel?: ModelThinkingLevel;
-	/** Concrete tool allowlist for this invocation; `finish` is always included. */
+	/** Tool name allowlist for this invocation (`finish` is always added automatically). */
 	tools?: readonly string[];
 	/**
-	 * Base extension selection for this invocation (replaces Harness default selection when passed
-	 * as an array, or edits it when passed as `{ add, remove }`). The per-invocation `finish`
-	 * extension is always added automatically.
+	 * Static Pi Durable extensions (or installed extension names) for this invocation.
+	 * `HyperchartExtension` is always ensured on the conversation; static stage tools can read
+	 * `HyperchartInvocationDoc` for `invocationId` / `actionUid`.
 	 */
 	extensions?:
 		| readonly (Extension | string)[]
 		| Readonly<{ add?: readonly (Extension | string)[]; remove?: readonly (Extension | string)[] }>;
-	/** Invocation-scoped context appended to the agent definition's system prompt. */
-	appendSystemPrompt?: string;
-	/** Custom Pi Durable tools registered only for this invocation. */
-	customTools?: readonly ToolRegistration[];
-	/** Constrain `finish` arguments using strict tool-call schemas on compatible providers. */
-	strictFinish?: boolean;
-	/** Top-level sampling parameters applied via `beforeProviderRequest`. */
-	samplingParams?: Readonly<Record<string, unknown>>;
-	/** Optional cap on tool rounds for this invocation's conversation. */
-	maxTurns?: number;
-	/** Optional working directory override for this invocation's `ExecutionEnv`. */
 	cwd?: string;
+	appendSystemPrompt?: string;
+	maxTurns?: number;
+	/** Mark `finish` strict in OpenAI-shaped provider payloads (`beforeProviderRequest`). */
+	strictFinish?: boolean;
+	/** Sampling parameters (e.g. `temperature`, `top_p`) applied via `beforeProviderRequest`. */
+	samplingParams?: Readonly<Record<string, JsonValue>>;
 }>;
 
 export type DurableExecutorOptions = Readonly<{
-	/** Host-owned (e.g. Pi Roam) or standalone Pi Durable Harness. */
+	/** Pi Durable Harness hosting agent conversations (shared host Harness or standalone). */
 	harness: Harness;
-	/** Mutable Registry backing `harness`, used to install/uninstall per-invocation extensions. */
-	registry: Registry;
 	/**
-	 * When `true`, `dispose()` closes `harness`. Leave `false` (default) when sharing a host
-	 * Harness (such as Pi Roam's session Harness).
+	 * When `true`, `dispose()` closes `harness`. Keep `false` (default) when sharing a host-owned
+	 * Harness (for example inside Pi Roam).
 	 */
 	ownsHarness?: boolean;
-	/** Branch-isolated workspace used as the conversation `cwd`. */
 	workDir: string;
-	/** Repository/project directory that owns the run. */
 	projectDir?: string;
 	branchId: string;
-	/** Directories searched for `<agent>.md` definitions. */
-	definitionDirs?: string[];
-	/** Optional custom agent definition loader (overrides `definitionDirs` filesystem lookup). */
-	loadDefinition?: (name: string) => AgentDefinition | Promise<AgentDefinition>;
+	definitionDirs?: readonly string[];
+	loadDefinition?: (name: string) => Promise<AgentDefinition> | AgentDefinition;
 	defaultModel?: string | ModelRef;
-	modelRoles?: Record<string, string>;
-	toolsets?: Record<string, string[]>;
-	/** Optional base extensions selected for every Hyperchart conversation. */
+	modelRoles?: Readonly<Record<string, string>>;
+	toolsets?: Readonly<Record<string, readonly string[]>>;
+	/**
+	 * Optional default extension allowlist applied when `resolveSessionOverrides().extensions` is
+	 * omitted. When unset, conversations inherit the host's `settings.extensions` with
+	 * `HyperchartExtension` added (`{ add: ["hyperchart"] }`).
+	 */
 	baseExtensions?: readonly (Extension | string)[];
-	/** Optional custom parser for `"provider/modelId"` strings. */
 	parseModelRef?: (ref: string) => ModelRef;
 	resolveSessionOverrides?: (
 		context: DurableSessionOverridesContext,
@@ -154,9 +144,8 @@ type LiveInvocation = {
 	conversation: Conversation;
 	effect: AgentEffect;
 	cwd: string;
-	sink: CompletionSink;
+	strictFinish: boolean;
 	generation: number;
-	invocationExtension: Extension;
 	cancelWait: (reason?: unknown) => void;
 	promptSubmitted: boolean;
 	progressState: RunProgressState;
@@ -182,67 +171,74 @@ type RunExecutionResult = Readonly<{
 	progressStats?: SessionProgressPatch;
 }>;
 
-/** Parses `"provider/modelId"` into a Pi Durable `ModelRef`. */
-export function parseModelRef(ref: string | ModelRef): ModelRef {
-	if (typeof ref !== "string") {
-		return ref;
-	}
+type ConversationAgentConfig = Readonly<{
+	model?: ModelRef;
+	thinkingLevel?: ModelThinkingLevel;
+	instructions: string;
+	cwd: string;
+	maxTurns?: number;
+	extensions?: DurableSessionOverrides["extensions"];
+	toolNames?: readonly string[];
+}>;
+
+/** Parses `"provider/modelId"` into a Pi Durable `ModelRef` (splits on the first `/`). */
+export function parseModelRef(ref: string): ModelRef {
 	const slash = ref.indexOf("/");
 	if (slash <= 0 || slash === ref.length - 1) {
-		throw new Error(`Invalid model reference '${ref}'; expected 'provider/modelId'`);
+		throw new Error(`Invalid model reference '${ref}': expected 'provider/modelId'`);
 	}
 	return { provider: ref.slice(0, slash), modelId: ref.slice(slash + 1) };
-}
-
-function parseConversationId(value: string): ConversationId | undefined {
-	const parsed = Number(value);
-	return Number.isSafeInteger(parsed) && parsed > 0 ? (parsed as ConversationId) : undefined;
 }
 
 function formatModelRef(ref: string | ModelRef): string {
 	return typeof ref === "string" ? ref : `${ref.provider}/${ref.modelId}`;
 }
 
-function workspaceContextNote(projectDir: string, branchWorkspace: string): string {
-	if (projectDir === branchWorkspace) {
-		return [
-			`Project/repository directory: ${projectDir}`,
-			`Branch workspace (current working directory): ${branchWorkspace}`,
-			`Working directory: ${branchWorkspace}`,
-		].join("\n");
+function parseConversationId(session: string): ConversationId | undefined {
+	if (!/^[1-9]\d*$/.test(session)) {
+		return undefined;
+	}
+	const parsed = Number(session);
+	if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+		return undefined;
+	}
+	return parsed as ConversationId;
+}
+
+function extensionName(item: Extension | string): string {
+	return typeof item === "string" ? item : item.name;
+}
+
+function workspaceContextNote(projectDir: string, workDir: string): string {
+	if (workDir === projectDir) {
+		return `Workspace directory: ${workDir}\nAll relative read and artifact paths resolve against this directory.`;
 	}
 	return [
-		`Project/repository directory: ${projectDir}`,
-		`Branch workspace (current working directory): ${branchWorkspace}`,
-		`Working directory: ${branchWorkspace}`,
-		"The branch workspace is an isolated Hyperchart artifact workspace, not a checkout of the project repository. Do not assume project files are present in it. If the task requires project files, use the project/repository path explicitly; edits there are outside branch-workspace isolation.",
+		`Workspace directory: ${workDir}`,
+		`Project directory: ${projectDir}`,
+		"Relative read and artifact paths resolve against the workspace directory.",
 	].join("\n");
 }
 
 /**
  * Hyperchart `AgentExecutor` backed by `@earendil-works/pi-durable`.
  *
- * Each Hyperchart action invocation maps to a Pi Durable `Conversation` inside the supplied
- * `Harness` (either a shared Pi Roam Harness or a standalone Harness), keeping Hyperchart's
- * durable journal authoritative for workflow state while reusing Pi Durable's conversations,
- * tools, hooks, abort semantics, usage accounting, and persistence.
+ * Uses a single static `HyperchartExtension` installed once on the `Harness` registry plus the
+ * conversation-scoped `HyperchartInvocationDoc` for per-invocation `finish` schema, `strictFinish`,
+ * `samplingParams`, and invocation metadata. Never mutates `Registry` at runtime, making it
+ * directly usable inside Pi Roam plugins that receive only a `Harness`.
  */
 export class PiDurableAgentExecutor implements AgentExecutor {
 	private readonly live = new Map<string, LiveInvocation>();
 	private readonly runs = new Map<string, Map<number, Promise<void>>>();
 	private readonly cancellations = new Map<string, { generation: number; promise: Promise<void> }>();
 	private readonly generations = new GenerationTracker();
-	private readonly activeExtensions = new Set<Extension>();
 	private disposed = false;
 	private disposal: Promise<void> | undefined;
 
 	constructor(private readonly options: DurableExecutorOptions) {
 		// Fail fast if constructed on an already-closed or failed Harness without holding a listener.
 		options.harness.subscribeClose(() => {})();
-		// Ensure Hyperchart's durable afterTools task is registered on the Harness registry.
-		if (options.registry.snapshot().extension(HyperchartDurableTasksExtension.name) === undefined) {
-			options.registry.install(HyperchartDurableTasksExtension);
-		}
 	}
 
 	start(effect: AgentEffect, emit: EmitAgentOutcome): void {
@@ -284,33 +280,48 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		);
 	}
 
-	async steer(actionKey: string, message: string): Promise<{ actionName: string; invokeSeqId: number } | undefined> {
-		if (this.disposed) {
+	async steer(target: string, message: string): Promise<{ actionName: string; invokeSeqId?: number } | undefined> {
+		const live = this.live.get(target);
+		if (live === undefined || !live.promptSubmitted) {
 			return undefined;
 		}
-		const live = this.live.get(actionKey);
-		const invokeSeqId = live === undefined ? undefined : effectInvokeSeqId(live.effect.id);
-		if (live === undefined || !live.promptSubmitted || live.sink.captured !== undefined || invokeSeqId === undefined) {
-			return undefined;
-		}
-		if (this.isStopped(actionKey, live.generation)) {
-			return undefined;
-		}
+		let admitted = false;
 		try {
-			await live.conversation.submit(
-				{ type: "input", content: message, whenBusy: "steer", whenIdle: "reject" },
-				BACKGROUND_CONTEXT,
-			);
-		} catch (error: unknown) {
+			admitted = await live.conversation.commit(async (tx) => {
+				const liveState = await tx.doc(LiveDoc, live.conversation.id);
+				const hasFinishInTools = liveState.tools?.some((slot) => slot.name === FINISH_TOOL_NAME) === true;
+				const hasFinishInGeneration =
+					liveState.generation?.message?.content?.some(
+						(block) => block.type === "toolCall" && block.name === FINISH_TOOL_NAME,
+					) === true;
+				if (hasFinishInTools || hasFinishInGeneration) {
+					return false;
+				}
+				await live.conversation.admit(tx, {
+					type: "input",
+					content: message,
+					whenBusy: "steer",
+					whenIdle: "reject",
+				});
+				return true;
+			}, BACKGROUND_CONTEXT);
+		} catch (error) {
 			if (error instanceof ConversationIdle) {
 				return undefined;
 			}
 			throw error;
 		}
-		return { actionName: live.effect.action.name, invokeSeqId };
+		if (!admitted) {
+			return undefined;
+		}
+		const invokeSeqId = effectInvokeSeqId(live.effect.id);
+		return {
+			actionName: live.effect.action.name,
+			...(invokeSeqId === undefined ? {} : { invokeSeqId }),
+		};
 	}
 
-	async readTranscript(
+	readTranscript(
 		conversationId: ConversationId,
 		options?: SessionTranscriptReadOptions,
 	): Promise<HyperchartSessionMessageInfo[] | undefined> {
@@ -368,10 +379,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 					failures.push(result.reason);
 				}
 			}
-			for (const extension of this.activeExtensions) {
-				this.uninstallIfCurrent(extension);
-			}
-			this.activeExtensions.clear();
 			this.runs.clear();
 			this.cancellations.clear();
 			if (this.options.ownsHarness === true) {
@@ -417,7 +424,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		}
 	}
 
-	private async abortStoredConversation(durableKey: string, target?: InvocationTarget): Promise<void> {
+	private async abortStoredConversation(durableKey: string): Promise<void> {
 		let mappedId: ConversationId | undefined;
 		try {
 			mappedId = await lookupDurableConversationId(this.options.harness, durableKey, BACKGROUND_CONTEXT);
@@ -442,16 +449,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		if (existing === undefined) {
 			return;
 		}
-		if (target !== undefined) {
-			target.conversationId = existing.id;
-		}
 		await this.abortConversation(existing);
-	}
-
-	private uninstallIfCurrent(extension: Extension): void {
-		if (this.options.registry.snapshot().extension(extension.name) === extension) {
-			this.options.registry.uninstall(extension);
-		}
 	}
 
 	private cancelAction(actionUid: ActionUID, superseded: boolean): Promise<void> {
@@ -609,38 +607,15 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		progressState: RunProgressState,
 	): Promise<RunExecutionResult | undefined> {
 		const durableKey = durableSessionKey(this.options.branchId, effect.sessionId);
-		const sink: CompletionSink = { captured: undefined };
-		const target: InvocationTarget = {};
 		const waitCancel = withCancel(BACKGROUND_CONTEXT);
-		let invocationExtension: Extension | undefined;
 		let live: LiveInvocation | undefined;
-
-		const installInvocationExtension = (overrides?: DurableSessionOverrides): Extension => {
-			if (invocationExtension !== undefined) {
-				return invocationExtension;
-			}
-			const created = createInvocationExtension({
-				name: `${INVOCATION_EXTENSION_PREFIX}${durableKey}`,
-				effect,
-				sink,
-				target,
-				...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
-				...(overrides?.customTools === undefined ? {} : { customTools: overrides.customTools }),
-				...(overrides?.strictFinish === undefined ? {} : { strictFinish: overrides.strictFinish }),
-				...(overrides?.samplingParams === undefined ? {} : { samplingParams: overrides.samplingParams }),
-			});
-			this.options.registry.install(created);
-			this.activeExtensions.add(created);
-			invocationExtension = created;
-			return created;
-		};
 
 		const abortBeforeLive = async (openedConversation?: Conversation): Promise<void> => {
 			try {
 				if (openedConversation !== undefined) {
 					await this.abortConversation(openedConversation);
 				} else {
-					await this.abortStoredConversation(durableKey, target);
+					await this.abortStoredConversation(durableKey);
 				}
 			} catch (error) {
 				throw new AbortCleanupError(error);
@@ -649,7 +624,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 
 		const abortStoredBestEffort = async (): Promise<void> => {
 			try {
-				await this.abortStoredConversation(durableKey, target);
+				await this.abortStoredConversation(durableKey);
 			} catch (abortError) {
 				console.error("[PiDurableAgentExecutor] Failed to abort stored conversation during setup failure:", abortError);
 			}
@@ -695,15 +670,14 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 
 			let definition: AgentDefinition;
 			let reads: Awaited<ReturnType<typeof resolveReads>>;
-			let plan: SessionPlan;
-			let overrides: DurableSessionOverrides | undefined;
 			let modelDisplay: string | undefined;
 			let thinkingLevel: ModelThinkingLevel | undefined;
 			let toolNames: string[] | undefined;
 			let cwd: string;
-			let agentChange: AgentChange;
+			let strictFinish: boolean;
+			let agentConfig: ConversationAgentConfig;
+			let invocationState: HyperchartInvocationState;
 			let opened: { conversation: Conversation; restored: boolean };
-			let activeExtension: Extension;
 			try {
 				definition = await this.resolveDefinition(effect.action.name);
 				if (this.isStopped(key, generation)) {
@@ -716,14 +690,20 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 					return undefined;
 				}
 
-				plan = buildSessionPlan(definition, effect, {
+				const plan = buildSessionPlan(definition, effect, {
 					...(this.options.defaultModel === undefined
 						? {}
 						: { defaultModel: formatModelRef(this.options.defaultModel) }),
-					...(this.options.modelRoles === undefined ? {} : { modelRoles: this.options.modelRoles }),
-					...(this.options.toolsets === undefined ? {} : { toolsets: this.options.toolsets }),
+					...(this.options.modelRoles === undefined ? {} : { modelRoles: { ...this.options.modelRoles } }),
+					...(this.options.toolsets === undefined
+						? {}
+						: {
+								toolsets: Object.fromEntries(
+									Object.entries(this.options.toolsets).map(([name, list]) => [name, [...list]]),
+								),
+							}),
 				});
-				overrides = await this.options.resolveSessionOverrides?.({
+				const overrides = await this.options.resolveSessionOverrides?.({
 					invocationId: effect.sessionId,
 					branchId: this.options.branchId,
 					actionUid: effect.actionUid,
@@ -732,24 +712,9 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 					...(definition.toolset === undefined ? {} : { declaredToolset: definition.toolset }),
 				});
 				if (this.isStopped(key, generation)) {
-					if (overrides?.customTools !== undefined && overrides.customTools.length > 0) {
-						try {
-							installInvocationExtension(overrides);
-						} catch (extError) {
-							console.error(
-								"[PiDurableAgentExecutor] Failed to install custom tools before aborting stopped invocation:",
-								extError,
-							);
-						}
-					}
 					await abortBeforeLive();
 					return undefined;
 				}
-
-				// Install invocationExtension right after overrides so any subsequent setup error
-				// (parseModel, buildAgentChange, openOrCreateConversation) still allows parked custom
-				// tools to run cancel() when aborting a restored conversation.
-				activeExtension = installInvocationExtension(overrides);
 
 				const modelInput = overrides?.model ?? plan.modelRef;
 				const model = modelInput === undefined ? undefined : this.parseModel(modelInput);
@@ -758,6 +723,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				const requestedTools = overrides?.tools ?? plan.tools;
 				toolNames = requestedTools === undefined ? undefined : [...new Set([...requestedTools, FINISH_TOOL_NAME])];
 				cwd = overrides?.cwd ?? this.options.workDir;
+				strictFinish = overrides?.strictFinish === true;
 				const instructions = [
 					definition.systemPrompt,
 					overrides?.appendSystemPrompt,
@@ -766,7 +732,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 					.filter((part): part is string => part !== undefined && part.trim().length > 0)
 					.join("\n\n");
 
-				agentChange = this.buildAgentChange(activeExtension, {
+				agentConfig = {
 					...(model === undefined ? {} : { model }),
 					...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 					instructions,
@@ -774,8 +740,19 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 					...(overrides?.maxTurns === undefined ? {} : { maxTurns: overrides.maxTurns }),
 					...(overrides?.extensions === undefined ? {} : { extensions: overrides.extensions }),
 					...(toolNames === undefined ? {} : { toolNames }),
-				});
-				opened = await this.openOrCreateConversation(runOptions, durableKey, agentChange, target);
+				};
+				invocationState = {
+					finishSchema: buildFinishSchema(effect, { strict: strictFinish }) as JsonObject,
+					...(strictFinish ? { strictFinish: true } : {}),
+					...(overrides?.samplingParams === undefined ? {} : { samplingParams: { ...overrides.samplingParams } }),
+					invocationId: effect.sessionId,
+					actionUid: {
+						chart: effect.actionUid.chart,
+						state: effect.actionUid.state,
+						action: effect.actionUid.action,
+					},
+				};
+				opened = await this.openOrCreateConversation(runOptions, durableKey, agentConfig, invocationState);
 			} catch (error) {
 				if (error instanceof AbortCleanupError) {
 					throw error;
@@ -797,9 +774,8 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				conversation,
 				effect,
 				cwd,
-				sink,
+				strictFinish,
 				generation,
-				invocationExtension: activeExtension,
 				cancelWait: waitCancel.cancel,
 				promptSubmitted: false,
 				progressState,
@@ -823,28 +799,29 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 
 			let existingSubmission: SubmissionRecord | undefined;
 			let hasPriorInput = false;
+			let rollbackState:
+				| {
+						agent: AgentState | undefined;
+						invocation: HyperchartInvocationState | undefined;
+				  }
+				| undefined;
 			if (restored) {
 				// 1. Abort any in-flight run on the restored conversation (abort() also awaits idle).
-				// `target.conversationId` is already bound in openOrCreateConversation so custom tool
-				// cancel() handlers run during abort().
 				await conversation.abort(waitCancel.context);
 				if (this.isStopped(key, generation)) {
 					return undefined;
 				}
-				sink.captured = undefined;
-				delete sink.rejection;
 
 				// 2. Check whether this exact effect.id was already submitted and placed in the
 				// transcript before a crash, and inspect transcript history to see whether any
 				// initial prompt was actually delivered before the crash.
-				existingSubmission = await this.options.harness.commit(
-					(tx) => tx.submissionByRequest(conversation.id, effect.id),
-					waitCancel.context,
-				);
-				if (this.isStopped(key, generation)) {
-					return undefined;
-				}
-				const entries = await readAllConversationEntries(conversation, waitCancel.context);
+				const [submissionRecord, entries, priorAgent, priorInvocation] = await Promise.all([
+					this.options.harness.commit((tx) => tx.submissionByRequest(conversation.id, effect.id), waitCancel.context),
+					readAllConversationEntries(conversation, waitCancel.context),
+					this.options.harness.snapshot(AgentDoc, conversation.id, waitCancel.context),
+					this.options.harness.snapshot(HyperchartInvocationDoc, conversation.id, waitCancel.context),
+				]);
+				existingSubmission = submissionRecord;
 				if (this.isStopped(key, generation)) {
 					return undefined;
 				}
@@ -857,26 +834,77 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				}
 				hasPriorInput = entries.slice(lastReset + 1).some((entry) => UserEntry.is(entry));
 
+				// Validate any pre-committed finish using the strictFinish mode that was active when it ran.
+				const recoveredStrictFinish = priorInvocation?.strictFinish === true;
 				if (
 					existingSubmission !== undefined &&
 					existingSubmission.type === "input" &&
 					existingSubmission.entry !== undefined
 				) {
-					const captured = await findCapturedFinishInEntries(entries, effect, this.options.schemaRegistry);
-					if (this.isStopped(key, generation)) {
-						return undefined;
-					}
-					if (captured !== undefined) {
-						sink.captured = captured;
-						return await this.finishTurn(key, generation, live);
+					if (existingSubmission.status === "done") {
+						const anchored = await readFinishOutcome(entries, effect, {
+							settled: existingSubmission,
+							...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
+							strictFinish: recoveredStrictFinish,
+						});
+						if (this.isStopped(key, generation)) {
+							return undefined;
+						}
+						if (anchored.captured !== undefined) {
+							return await this.finishTurn(key, generation, live, existingSubmission, entries, recoveredStrictFinish);
+						}
+					} else {
+						const recovered = await readFinishOutcome(entries, effect, {
+							fromEntryId: existingSubmission.entry,
+							...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
+							strictFinish: recoveredStrictFinish,
+						});
+						if (this.isStopped(key, generation)) {
+							return undefined;
+						}
+						if (recovered.captured !== undefined) {
+							return await this.finishTurn(
+								key,
+								generation,
+								live,
+								undefined,
+								entries,
+								recoveredStrictFinish,
+								existingSubmission.entry,
+							);
+						}
 					}
 				}
 
-				// 3. Reconfigure the restored conversation for the new turn.
-				await conversation.configure(agentChange, waitCancel.context);
+				rollbackState = {
+					agent: priorAgent === undefined ? undefined : (copyJson(priorAgent) as AgentState),
+					invocation:
+						priorInvocation === undefined ? undefined : (copyJson(priorInvocation) as HyperchartInvocationState),
+				};
+
+				// 3. Reconfigure the restored conversation and update HyperchartInvocationDoc atomically.
+				await conversation.commit(async (tx) => {
+					await this.applyConversationConfigInTx(tx, conversation.id, agentConfig, invocationState);
+				}, waitCancel.context);
 				if (this.isStopped(key, generation)) {
 					return undefined;
 				}
+			}
+
+			// Validate that HyperchartExtension, our direct `finish` tool, and any requested
+			// extensions/tools actually resolved on the Harness. Roll back both documents on failure
+			// so invalid config never persists on the conversation.
+			try {
+				await this.validateResolvedAgent(conversation, agentConfig, waitCancel.context);
+			} catch (validationError) {
+				await this.rollbackConversationConfig(
+					conversation,
+					restored ? rollbackState : { agent: undefined, invocation: undefined },
+				);
+				throw validationError;
+			}
+			if (this.isStopped(key, generation)) {
+				return undefined;
 			}
 
 			live.detachProgress = await this.attachProgress(live, definition);
@@ -920,14 +948,9 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				}
 				await live.detachProgress?.().catch(() => undefined);
 				if (this.isStopped(key, generation)) {
-					// Keep the invocation extension installed until abort finishes so Pi Durable can
-					// invoke cancel() on any parked custom tools before uninstalling.
 					live.abortPromise ??= this.abortConversation(live.conversation);
 					await live.abortPromise.catch(() => undefined);
 				}
-			}
-			if (invocationExtension !== undefined && this.activeExtensions.delete(invocationExtension)) {
-				this.uninstallIfCurrent(invocationExtension);
 			}
 		}
 	}
@@ -935,8 +958,8 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 	private async openOrCreateConversation(
 		runOptions: RunOptions,
 		durableKey: string,
-		agentChange: AgentChange,
-		target: InvocationTarget,
+		agentConfig: ConversationAgentConfig,
+		invocationState: HyperchartInvocationState,
 	): Promise<{ conversation: Conversation; restored: boolean }> {
 		// 1. Always look up durableKey in HyperchartSessionsDoc first. Core mints a fresh sessionId
 		// for every restart while preserving sessionId across nudges (including across mixed
@@ -946,7 +969,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		if (mappedId !== undefined) {
 			const existing = await this.options.harness.conversation(mappedId, BACKGROUND_CONTEXT);
 			if (existing !== undefined) {
-				target.conversationId = existing.id;
 				return { conversation: existing, restored: true };
 			}
 		}
@@ -967,18 +989,18 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			}
 			const existing = await this.options.harness.conversation(runOptions.resumeConversationId, BACKGROUND_CONTEXT);
 			if (existing !== undefined) {
-				target.conversationId = existing.id;
 				await recordDurableConversationId(this.options.harness, durableKey, existing.id, BACKGROUND_CONTEXT);
 				return { conversation: existing, restored: true };
 			}
 		}
 
+		// 3. Create conversation, configure AgentDoc, write HyperchartInvocationDoc, and record
+		// durableKey -> conversationId in HyperchartSessionsDoc atomically in a single commit.
 		const conversation = await this.options.harness.createConversation(
 			{
 				ownership: { kind: "ownerless" },
-				agent: agentChange,
 				init: async (tx, conversationId) => {
-					target.conversationId = conversationId;
+					await this.applyConversationConfigInTx(tx, conversationId, agentConfig, invocationState);
 					await recordDurableConversationIdInTx(tx, durableKey, conversationId);
 				},
 			},
@@ -987,116 +1009,161 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		return { conversation, restored: false };
 	}
 
-	private buildAgentChange(
-		invocationExtension: Extension,
-		config: {
-			model?: ModelRef;
-			thinkingLevel?: ModelThinkingLevel;
-			instructions: string;
-			cwd: string;
-			maxTurns?: number;
-			extensions?: DurableSessionOverrides["extensions"];
-			toolNames?: readonly string[];
-		},
-	): AgentChange {
-		const snapshot = this.options.registry.snapshot();
-		const resolveExt = (item: Extension | string): Extension => {
-			if (typeof item !== "string") {
-				const found = snapshot.extension(item.name);
-				if (found !== item) {
-					throw new Error(
-						found === undefined
-							? `Pi Durable extension '${item.name}' is not installed in the Harness registry`
-							: `Pi Durable extension '${item.name}' does not match the instance installed in the Harness registry`,
-					);
-				}
-				return item;
-			}
-			const found = snapshot.extension(item);
-			if (found === undefined) {
-				throw new Error(`Pi Durable extension '${item}' is not installed in the Harness registry`);
-			}
-			return found;
-		};
+	private async applyConversationConfigInTx(
+		tx: Tx,
+		conversationId: ConversationId,
+		config: ConversationAgentConfig,
+		invocationState: HyperchartInvocationState,
+	): Promise<void> {
+		await configure(tx, conversationId, {
+			model: config.model ?? null,
+			thinkingLevel: config.thinkingLevel ?? null,
+			instructions: config.instructions,
+			cwd: config.cwd,
+			maxTurns: config.maxTurns ?? null,
+		});
 
-		let rawExtensions: Extension[];
+		const agentState = await tx.doc(AgentDoc, conversationId);
 		if (config.extensions !== undefined) {
 			if (Array.isArray(config.extensions)) {
-				rawExtensions = [...config.extensions.map(resolveExt), invocationExtension];
+				const names = config.extensions.map(extensionName);
+				if (!names.includes(HyperchartExtension.name)) {
+					names.push(HyperchartExtension.name);
+				}
+				agentState.extensions = [...new Set(names)];
 			} else {
 				const spec = config.extensions as Readonly<{
 					add?: readonly (Extension | string)[];
 					remove?: readonly (Extension | string)[];
 				}>;
-				const removeSet = new Set((spec.remove ?? []).map((item) => resolveExt(item).name));
-				const base = snapshot
-					.installed()
-					.filter((ext) => !isHyperchartInvocationExtension(ext) && !removeSet.has(ext.name));
-				rawExtensions = [...base, ...(spec.add ?? []).map(resolveExt), invocationExtension];
+				const addNames = [...new Set([...(spec.add ?? []).map(extensionName), HyperchartExtension.name])];
+				const removeNames = [...new Set((spec.remove ?? []).map(extensionName))].filter(
+					(name) => name !== HyperchartExtension.name,
+				);
+				agentState.extensions = {
+					add: addNames,
+					...(removeNames.length === 0 ? {} : { remove: removeNames }),
+				};
 			}
 		} else if (this.options.baseExtensions !== undefined) {
-			rawExtensions = [...this.options.baseExtensions.map(resolveExt), invocationExtension];
-		} else {
-			// Select an explicit array excluding sibling concurrent `hyperchart-invocation:*` extensions
-			// so concurrent invocations sharing one Harness never see each other's `finish` schema.
-			const base = snapshot.installed().filter((ext) => !isHyperchartInvocationExtension(ext));
-			rawExtensions = [...base, invocationExtension];
-		}
-		// Always ensure Hyperchart's durable tasks extension is active on the conversation.
-		if (!rawExtensions.some((ext) => ext.name === HyperchartDurableTasksExtension.name)) {
-			rawExtensions.push(HyperchartDurableTasksExtension);
-		}
-		const extensions: AgentChange["extensions"] = rawExtensions;
-
-		let tools: ToolRegistration[] | undefined;
-		if (config.toolNames !== undefined) {
-			const availableByName = new Map<string, ToolRegistration>();
-			// Prefer invocationExtension's own tools (e.g. `finish` and customTools) first.
-			for (const tool of invocationExtension.tools ?? []) {
-				if (!availableByName.has(tool.name)) {
-					availableByName.set(tool.name, tool);
-				}
+			const names = this.options.baseExtensions.map(extensionName);
+			if (!names.includes(HyperchartExtension.name)) {
+				names.push(HyperchartExtension.name);
 			}
-			for (const ext of rawExtensions) {
-				if (ext === invocationExtension) {
-					continue;
+			agentState.extensions = [...new Set(names)];
+		} else {
+			// Respect host settings.extensions while ensuring HyperchartExtension is active on this conversation.
+			agentState.extensions = { add: [HyperchartExtension.name] };
+		}
+
+		if (config.toolNames !== undefined) {
+			agentState.tools = [...new Set(config.toolNames)];
+		} else {
+			delete agentState.tools;
+		}
+
+		await writeHyperchartInvocationInTx(tx, conversationId, invocationState);
+	}
+
+	private async rollbackConversationConfig(
+		conversation: Conversation,
+		previous: { agent: AgentState | undefined; invocation: HyperchartInvocationState | undefined } | undefined,
+	): Promise<void> {
+		if (previous === undefined) {
+			return;
+		}
+		try {
+			await conversation.commit(async (tx) => {
+				const agentDoc = await tx.doc(AgentDoc, conversation.id);
+				for (const prop of Object.keys(agentDoc) as (keyof AgentState)[]) {
+					delete agentDoc[prop];
 				}
-				for (const tool of ext.tools ?? []) {
-					if (!availableByName.has(tool.name)) {
-						availableByName.set(tool.name, tool);
+				if (previous.agent !== undefined) {
+					Object.assign(agentDoc, copyJson(previous.agent));
+				}
+				await writeHyperchartInvocationInTx(tx, conversation.id, previous.invocation ?? {});
+			}, BACKGROUND_CONTEXT);
+		} catch (rollbackError) {
+			if (!this.isCleanHarnessClose(rollbackError)) {
+				console.error("[PiDurableAgentExecutor] Failed to roll back invalid conversation config:", rollbackError);
+			}
+		}
+	}
+
+	private async validateResolvedAgent(
+		conversation: Conversation,
+		config: ConversationAgentConfig,
+		context: Context,
+	): Promise<void> {
+		const resolved = await conversation.agent(context);
+		const byName = new Map(resolved.extensions.map((ext) => [ext.name, ext] as const));
+
+		if (!byName.has(HyperchartExtension.name)) {
+			throw new Error(
+				`Pi Durable extension '${HyperchartExtension.name}' (HyperchartExtension) is not installed in the Harness registry`,
+			);
+		}
+
+		const finishTool = resolved.tools.find((tool) => tool.name === FINISH_TOOL_NAME);
+		if (finishTool === undefined) {
+			throw new Error(
+				`Hyperchart '${FINISH_TOOL_NAME}' tool is not directly callable by the model in resolved.tools (ensure HyperchartExtension is installed with direct: true and not filtered out)`,
+			);
+		}
+		if (!isHyperchartFinishTool(finishTool)) {
+			const ownerExt = [...resolved.extensions]
+				.reverse()
+				.find((ext) =>
+					ext.tools?.some(
+						(tool) => tool === finishTool || (tool.name === FINISH_TOOL_NAME && !isHyperchartFinishTool(tool)),
+					),
+				);
+			const ownerSuffix = ownerExt === undefined ? "" : ` ('${ownerExt.name}')`;
+			throw new Error(
+				`Tool '${FINISH_TOOL_NAME}' is shadowed by another extension${ownerSuffix}; Hyperchart requires its own '${FINISH_TOOL_NAME}' tool`,
+			);
+		}
+
+		const checkRequestedExtension = (item: Extension | string): void => {
+			const name = extensionName(item);
+			if (!byName.has(name)) {
+				throw new Error(`Pi Durable extension '${name}' is not installed in the Harness registry`);
+			}
+		};
+
+		if (config.extensions !== undefined) {
+			if (Array.isArray(config.extensions)) {
+				for (const item of config.extensions) {
+					checkRequestedExtension(item);
+				}
+			} else {
+				const spec = config.extensions as Readonly<{
+					add?: readonly (Extension | string)[];
+					remove?: readonly (Extension | string)[];
+				}>;
+				const removeSet = new Set((spec.remove ?? []).map(extensionName));
+				for (const item of spec.add ?? []) {
+					if (!removeSet.has(extensionName(item))) {
+						checkRequestedExtension(item);
 					}
 				}
 			}
-			const matched: ToolRegistration[] = [];
-			const missing: string[] = [];
-			const seen = new Set<string>();
-			for (const name of config.toolNames) {
-				if (seen.has(name)) {
-					continue;
-				}
-				seen.add(name);
-				const tool = availableByName.get(name);
-				if (tool === undefined) {
-					missing.push(name);
-				} else {
-					matched.push(tool);
-				}
+		} else if (this.options.baseExtensions !== undefined) {
+			for (const item of this.options.baseExtensions) {
+				checkRequestedExtension(item);
 			}
+		}
+
+		if (config.toolNames !== undefined) {
+			const availableTools = new Set<string>();
+			for (const tool of [...resolved.tools, ...resolved.callable, ...resolved.deferred]) {
+				availableTools.add(tool.name);
+			}
+			const missing = [...new Set(config.toolNames)].filter((name) => !availableTools.has(name));
 			if (missing.length > 0) {
 				throw new Error(`Unknown Pi Durable tool(s) in allowlist: ${missing.join(", ")}`);
 			}
-			tools = matched;
 		}
-
-		return {
-			model: config.model ?? null,
-			thinkingLevel: config.thinkingLevel ?? null,
-			instructions: config.instructions,
-			cwd: config.cwd,
-			extensions,
-			tools: tools ?? null,
-			maxTurns: config.maxTurns ?? null,
-		};
 	}
 
 	private async finishTurn(
@@ -1104,10 +1171,15 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		generation: number,
 		live: LiveInvocation,
 		settled?: SettledSubmissionRecord,
+		preloadedEntries?: readonly EntryRecord[],
+		strictFinishOverride?: boolean,
+		fromEntryId?: EntryId,
 	): Promise<RunExecutionResult | undefined> {
 		live.promptSubmitted = false;
 		const [entries, liveDoc, usageDoc] = await Promise.all([
-			readAllConversationEntries(live.conversation, BACKGROUND_CONTEXT),
+			preloadedEntries === undefined
+				? readAllConversationEntries(live.conversation, BACKGROUND_CONTEXT)
+				: Promise.resolve(preloadedEntries),
 			this.options.harness.snapshot(LiveDoc, live.conversation.id, BACKGROUND_CONTEXT),
 			this.options.harness.snapshot(UsageDoc, live.conversation.id, BACKGROUND_CONTEXT),
 		]);
@@ -1122,31 +1194,78 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		if (this.isStopped(key, generation)) {
 			return undefined;
 		}
+
+		// When the submission ended unanswered (abort, turn_limit, model_error, etc.), classify the
+		// run failure first so an aborted or errored run never turns into a validation nudge.
 		let providerError: string | undefined;
-		if (live.sink.captured === undefined) {
-			if (settled?.status === "unanswered") {
-				const classified = classifyUnansweredSubmission(settled, liveDoc, entries);
-				if (classified.kind === "runtime") {
-					return {
-						outcome: {
-							kind: "failed",
-							failure: {
-								kind: "runtime",
-								retryable: classified.retryable,
-								message: classified.message,
-							},
+		if (settled?.status === "unanswered") {
+			const classified = classifyUnansweredSubmission(settled, liveDoc, entries);
+			if (classified.kind === "runtime") {
+				return {
+					outcome: {
+						kind: "failed",
+						failure: {
+							kind: "runtime",
+							retryable: classified.retryable,
+							message: classified.message,
 						},
-						progressStats,
-					};
-				}
-				providerError = classified.message;
-			} else if (live.sink.rejection === undefined) {
-				providerError = lastAssistantErrorFromEntries(entries);
+					},
+					progressStats,
+				};
 			}
+			providerError = classified.message;
+			const outcome = await evaluateAgentTurn({
+				effect: live.effect,
+				sink: { captured: undefined },
+				isCancelled: () => this.isStopped(key, generation),
+				lastAssistantText: () => lastAssistantTextFromEntries(entries),
+				lastAssistantError: () => providerError,
+				checkArtifacts: () => checkEffectArtifacts(live.effect, live.cwd, this.options.schemaRegistry),
+			});
+			if (outcome === undefined) {
+				return undefined;
+			}
+			return { outcome, progressStats };
 		}
+
+		const finishResult = await readFinishOutcome(entries, live.effect, {
+			...(settled === undefined ? {} : { settled }),
+			...(fromEntryId === undefined ? {} : { fromEntryId }),
+			...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
+			strictFinish: strictFinishOverride ?? live.strictFinish,
+		});
+		if (this.isStopped(key, generation)) {
+			return undefined;
+		}
+
+		if (
+			finishResult.captured === undefined &&
+			finishResult.rejection === undefined &&
+			finishResult.infrastructureError !== undefined
+		) {
+			return {
+				outcome: {
+					kind: "failed",
+					failure: {
+						kind: "runtime",
+						retryable: false,
+						message: `finish tool failed (${finishResult.infrastructureError.code}): ${finishResult.infrastructureError.message}`,
+					},
+				},
+				progressStats,
+			};
+		}
+
+		if (finishResult.captured === undefined && finishResult.rejection === undefined) {
+			providerError = lastAssistantErrorFromEntries(entries);
+		}
+
 		const outcome = await evaluateAgentTurn({
 			effect: live.effect,
-			sink: live.sink,
+			sink: {
+				captured: finishResult.captured,
+				...(finishResult.rejection === undefined ? {} : { rejection: finishResult.rejection }),
+			},
 			isCancelled: () => this.isStopped(key, generation),
 			lastAssistantText: () => lastAssistantTextFromEntries(entries),
 			lastAssistantError: () => providerError,
@@ -1227,7 +1346,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			return this.options.loadDefinition(name);
 		}
 		if (this.options.definitionDirs !== undefined && this.options.definitionDirs.length > 0) {
-			return loadAgentDefinition(name, this.options.definitionDirs);
+			return loadAgentDefinition(name, [...this.options.definitionDirs]);
 		}
 		return {
 			name,

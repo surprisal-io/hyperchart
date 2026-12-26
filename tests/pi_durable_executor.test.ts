@@ -15,11 +15,17 @@ import {
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	AgentDoc,
+	AssistantEntry,
+	createRegistry,
 	defineExtension,
 	defineTool,
+	Harness,
+	hook,
 	LiveDoc,
 	MemoryStorage,
 	SessionFailed,
+	ToolResultEntry,
+	ToolTask,
 	UsageDoc,
 	UserEntry,
 	type ConversationId,
@@ -51,10 +57,9 @@ import {
 	classifyDurableRunFailure,
 	durableSessionKey,
 	findCapturedFinishInEntries,
-	HyperchartDurableTasksExtension,
+	HyperchartExtension,
+	HyperchartInvocationDoc,
 	HyperchartSessionsDoc,
-	INVOCATION_EXTENSION_PREFIX,
-	isHyperchartInvocationExtension,
 	lookupDurableConversationId,
 	markFinishStrict,
 	openStandaloneDurableHarness,
@@ -62,6 +67,7 @@ import {
 	PiDurableAgentExecutor,
 	readAllConversationEntries,
 	readDurableSessionTranscript,
+	readFinishOutcome,
 	recordDurableConversationId,
 	usageFromDurableState,
 	withSamplingParams,
@@ -320,7 +326,6 @@ describe("PiDurableAgentExecutor", () => {
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -415,7 +420,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -482,20 +486,19 @@ describe("PiDurableAgentExecutor", () => {
 			),
 		);
 
+		const pingExt = defineExtension({ name: "ping-ext", tools: [pingTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [pingExt],
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({ customTools: [pingTool] }),
 		});
 
 		try {
@@ -557,7 +560,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -615,7 +617,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -716,7 +717,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -768,7 +768,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -827,7 +826,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -850,7 +848,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec2 = new PiDurableAgentExecutor({
 			harness: second.harness,
-			registry: second.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -897,22 +894,21 @@ describe("PiDurableAgentExecutor", () => {
 			);
 		});
 
+		const waitExt = defineExtension({ name: "wait-ext", tools: [waitTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [waitExt],
 		});
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			sessionProgress: progress.sink,
-			resolveSessionOverrides: () => ({ customTools: [waitTool] }),
 		});
 
 		const actionUid = { chart: "steer-test", state: "work", action: "worker" };
@@ -992,18 +988,18 @@ describe("PiDurableAgentExecutor", () => {
 			);
 		});
 
+		const pingExt = defineExtension({ name: "ping-ext", tools: [pingTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [pingExt],
 		});
 
 		let phase: "restricted" | "unrestricted" | "no-model" = "restricted";
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -1015,16 +1011,14 @@ describe("PiDurableAgentExecutor", () => {
 						thinkingLevel: "high",
 						tools: ["finish"],
 						maxTurns: 1,
-						customTools: [pingTool],
 					};
 				}
 				if (phase === "unrestricted") {
 					return {
 						model: "mock/mock-model",
-						customTools: [pingTool],
 					};
 				}
-				return { customTools: [pingTool] };
+				return {};
 			},
 		});
 
@@ -1128,7 +1122,6 @@ describe("PiDurableAgentExecutor", () => {
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -1205,24 +1198,21 @@ describe("PiDurableAgentExecutor", () => {
 			return makeAssistantMessage([{ type: "text", text: "Forgot to call finish" }], "stop");
 		});
 
+		const stepExt = defineExtension({ name: "step-ext", tools: [stepTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [stepExt],
 			settings: { retry: { enabled: false } },
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({
-				customTools: [stepTool],
-				...(mode === "turn_limit" ? { maxTurns: 1 } : {}),
-			}),
+			resolveSessionOverrides: () => (mode === "turn_limit" ? { maxTurns: 1 } : {}),
 		});
 
 		const actionUid = { chart: "run-failure-chart", state: "work", action: "worker" };
@@ -1399,22 +1389,22 @@ describe("PiDurableAgentExecutor", () => {
 			);
 		});
 
+		const stepExt = defineExtension({ name: "step-ext", tools: [stepTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [stepExt],
 		});
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			sessionProgress: progress.sink,
-			resolveSessionOverrides: () => ({ customTools: [stepTool], maxTurns: 100 }),
+			resolveSessionOverrides: () => ({ maxTurns: 100 }),
 		});
 
 		const actionUid = { chart: "long-counters", state: "work", action: "worker" };
@@ -1526,22 +1516,21 @@ describe("PiDurableAgentExecutor", () => {
 			);
 		});
 
+		const pauseExt = defineExtension({ name: "pause-ext", tools: [pauseTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [pauseExt],
 		});
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			sessionProgress: progress.sink,
-			resolveSessionOverrides: () => ({ customTools: [pauseTool] }),
 		});
 
 		const actionUid = { chart: "nudge-progress", state: "work", action: "worker" };
@@ -1621,22 +1610,21 @@ describe("PiDurableAgentExecutor", () => {
 		const mock = createMockModels(() =>
 			makeAssistantMessage([{ type: "toolCall", id: "h1", name: "hang_step", arguments: {} }], "toolUse"),
 		);
+		const hangExt = defineExtension({ name: "hang-ext", tools: [hangTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [hangExt],
 		});
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			sessionProgress: progress.sink,
-			resolveSessionOverrides: () => ({ customTools: [hangTool] }),
 		});
 
 		const outcomes: unknown[] = [];
@@ -1691,11 +1679,12 @@ describe("PiDurableAgentExecutor", () => {
 		const mock2 = createMockModels(() =>
 			makeAssistantMessage([{ type: "toolCall", id: "h2", name: "hang_step_2", arguments: {} }], "toolUse"),
 		);
+		const hangExt2 = defineExtension({ name: "hang-ext-2", tools: [hangTool2] });
 		const standalone2 = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock2.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [hangExt2],
 		});
 		const origCreate = standalone2.harness.createConversation.bind(standalone2.harness);
 		const abortBoom = new Error("abort failed");
@@ -1711,13 +1700,11 @@ describe("PiDurableAgentExecutor", () => {
 		const progress2 = createMemoryProgressSink();
 		const executor2 = new PiDurableAgentExecutor({
 			harness: standalone2.harness,
-			registry: standalone2.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			sessionProgress: progress2.sink,
-			resolveSessionOverrides: () => ({ customTools: [hangTool2] }),
 		});
 		const actionUid2 = { chart: "dispose-err", state: "work", action: "worker" };
 		executor2.start(
@@ -1761,7 +1748,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir,
 			branchId: "main",
@@ -1832,7 +1818,6 @@ describe("PiDurableAgentExecutor", () => {
 		let requestedExtensions: readonly string[] | undefined;
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -1926,7 +1911,6 @@ describe("PiDurableAgentExecutor", () => {
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -2043,7 +2027,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -2128,7 +2111,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const mainExec = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -2136,7 +2118,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const forkExec = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "fork-1",
@@ -2206,7 +2187,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -2255,8 +2235,10 @@ describe("PiDurableAgentExecutor", () => {
 			const entriesAfterNewUser = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
 			expect(await findCapturedFinishInEntries(entriesAfterNewUser, effect)).toBeUndefined();
 
-			// Re-running the executor on the same durable key must NOT recover stale FIRST; it must call the model.
-			const secondOutcome = await new Promise((resolve) => executor.start(effect, resolve));
+			// Re-running the executor on the same durable key for a new turn must NOT recover stale FIRST; it must call the model.
+			const secondOutcome = await new Promise((resolve) =>
+				executor.start({ ...effect, id: "stale-finish:work:worker:2:1" }, resolve),
+			);
 			expect(secondOutcome).toEqual({ kind: "completed", event: { type: "SECOND" } });
 			expect(calls).toBe(2);
 
@@ -2284,9 +2266,17 @@ describe("PiDurableAgentExecutor", () => {
 			}),
 		]);
 
+		const finishSchemaFromContext = (context: TranscriptContext): unknown =>
+			context.messages
+				.filter((msg): msg is Extract<typeof msg, { role: "system" }> => msg.role === "system")
+				.flatMap((msg) => msg.toolsAdded ?? [])
+				.find((tool) => tool.name === "finish")?.parameters;
+
+		const seenSchemas = new Map<string, unknown>();
 		const mock = createMockModels(async (context) => {
 			const promptText = JSON.stringify(context.messages);
 			if (promptText.includes("TASK_ALPHA_SAME")) {
+				seenSchemas.set("TASK_ALPHA_SAME", finishSchemaFromContext(context));
 				arrivedA?.();
 				await new Promise<void>((resolve) => {
 					releaseA = resolve;
@@ -2297,6 +2287,7 @@ describe("PiDurableAgentExecutor", () => {
 				);
 			}
 			if (promptText.includes("TASK_BETA_SAME")) {
+				seenSchemas.set("TASK_BETA_SAME", finishSchemaFromContext(context));
 				arrivedB?.();
 				await new Promise<void>((resolve) => {
 					releaseB = resolve;
@@ -2307,6 +2298,7 @@ describe("PiDurableAgentExecutor", () => {
 				);
 			}
 			if (promptText.includes("TASK_EVENT_ONE")) {
+				seenSchemas.set("TASK_EVENT_ONE", finishSchemaFromContext(context));
 				arrivedA?.();
 				await new Promise<void>((resolve) => {
 					releaseA = resolve;
@@ -2316,6 +2308,7 @@ describe("PiDurableAgentExecutor", () => {
 					"toolUse",
 				);
 			}
+			seenSchemas.set("TASK_EVENT_TWO", finishSchemaFromContext(context));
 			arrivedB?.();
 			await new Promise<void>((resolve) => {
 				releaseB = resolve;
@@ -2332,6 +2325,13 @@ describe("PiDurableAgentExecutor", () => {
 			cwd: dir,
 			extensions: [],
 		});
+		const installedNames = () =>
+			standalone.registry
+				.snapshot()
+				.installed()
+				.map((ext) => ext.name);
+		expect(installedNames()).toEqual([HyperchartExtension.name]);
+
 		const schemaRegistry = new SchemaRegistry();
 		const schemaA = z.object({ tag: z.string() });
 		const schemaB = z.object({ count: z.number().int() });
@@ -2368,7 +2368,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const execA = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "branch-a",
@@ -2377,7 +2376,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const execB = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "branch-b",
@@ -2410,28 +2408,25 @@ describe("PiDurableAgentExecutor", () => {
 			const runB = start(runtimeB);
 			await bothStarted;
 
-			const installedDuring = standalone.registry.snapshot().installed().filter(isHyperchartInvocationExtension);
-			expect(installedDuring).toHaveLength(2);
-			expect(installedDuring.map((ext) => ext.name).every((name) => name.startsWith(INVOCATION_EXTENSION_PREFIX))).toBe(
-				true,
-			);
-			expect(new Set(installedDuring.map((ext) => ext.name)).size).toBe(2);
+			// Static architecture: Registry is never mutated at runtime (only HyperchartExtension).
+			expect(installedNames()).toEqual([HyperchartExtension.name]);
+			expect(JSON.stringify(seenSchemas.get("TASK_ALPHA_SAME"))).toContain('"tag"');
+			expect(JSON.stringify(seenSchemas.get("TASK_ALPHA_SAME"))).not.toContain('"count"');
+			expect(JSON.stringify(seenSchemas.get("TASK_BETA_SAME"))).toContain('"count"');
+			expect(JSON.stringify(seenSchemas.get("TASK_BETA_SAME"))).not.toContain('"tag"');
 
-			// Finish A first; B's invocation extension must remain installed and unaffected.
+			// Finish A first; B's HyperchartInvocationDoc and schema remain unaffected.
 			releaseA?.();
 			const finishedA = await runA;
 			expect(finishedA.projection.failure).toBeUndefined();
 			expect(finishedA.projection.results.work).toEqual({ tag: "alpha" });
-
-			const installedAfterA = standalone.registry.snapshot().installed().filter(isHyperchartInvocationExtension);
-			expect(installedAfterA).toHaveLength(1);
-			expect(installedAfterA[0]?.name).toContain(encodeURIComponent("branch-b"));
+			expect(installedNames()).toEqual([HyperchartExtension.name]);
 
 			releaseB?.();
 			const finishedB = await runB;
 			expect(finishedB.projection.failure).toBeUndefined();
 			expect(finishedB.projection.results.work).toEqual({ count: 7 });
-			expect(standalone.registry.snapshot().installed().filter(isHyperchartInvocationExtension)).toEqual([]);
+			expect(installedNames()).toEqual([HyperchartExtension.name]);
 
 			// Part 2: Distinct events ("APPROVED" vs "REJECTED") concurrently on the same two executors.
 			const bothDistinctStarted = Promise.all([
@@ -2466,19 +2461,17 @@ describe("PiDurableAgentExecutor", () => {
 			const outcomeBPromise = new Promise((resolve) => execB.start(effectB, resolve));
 			await bothDistinctStarted;
 
-			const distinctExts = standalone.registry.snapshot().installed().filter(isHyperchartInvocationExtension);
-			expect(distinctExts.map((ext) => ext.name).sort()).toEqual(
-				[
-					`${INVOCATION_EXTENSION_PREFIX}${durableSessionKey("branch-a", "same-session-id")}`,
-					`${INVOCATION_EXTENSION_PREFIX}${durableSessionKey("branch-b", "same-session-id")}`,
-				].sort(),
-			);
+			expect(installedNames()).toEqual([HyperchartExtension.name]);
+			expect(JSON.stringify(seenSchemas.get("TASK_EVENT_ONE"))).toContain('"APPROVED"');
+			expect(JSON.stringify(seenSchemas.get("TASK_EVENT_ONE"))).not.toContain('"REJECTED"');
+			expect(JSON.stringify(seenSchemas.get("TASK_EVENT_TWO"))).toContain('"REJECTED"');
+			expect(JSON.stringify(seenSchemas.get("TASK_EVENT_TWO"))).not.toContain('"APPROVED"');
 
 			releaseB?.();
 			expect(await outcomeBPromise).toEqual({ kind: "completed", event: { type: "REJECTED" } });
 			releaseA?.();
 			expect(await outcomeAPromise).toEqual({ kind: "completed", event: { type: "APPROVED" } });
-			expect(standalone.registry.snapshot().installed().filter(isHyperchartInvocationExtension)).toEqual([]);
+			expect(installedNames()).toEqual([HyperchartExtension.name]);
 		} finally {
 			await execA.dispose();
 			await execB.dispose();
@@ -2486,7 +2479,7 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("blocks finish, customTools, and hooks from an unrelated user Conversation on a shared Harness", async () => {
+	it("strips finish and isolates Hyperchart hooks from an unrelated user Conversation on a shared Harness", async () => {
 		const dir = await makeTempDir();
 		let holdStartedResolve: (() => void) | undefined;
 		const holdStarted = new Promise<void>((resolve) => {
@@ -2516,16 +2509,28 @@ describe("PiDurableAgentExecutor", () => {
 				return { output: [{ type: "text", text: "secret-ok" }] };
 			},
 		});
+		const stageExt = defineExtension({ name: "stage-ext", tools: [holdTool, secretTool] });
 
 		const userPayloads: unknown[] = [];
+		const userSystemMessages: Array<Extract<TranscriptContext["messages"][number], { role: "system" }>> = [];
+		const emptyUserSystemMessages: Array<Extract<TranscriptContext["messages"][number], { role: "system" }>> = [];
 		let userTurn = 0;
 		let hcTurn = 0;
 		const mock = createMockModels((context, options) => {
 			const serialized = JSON.stringify(context.messages);
+			if (serialized.includes("EMPTY_INSTRUCTIONS_PROMPT")) {
+				emptyUserSystemMessages.push(
+					...context.messages.filter((msg): msg is Extract<typeof msg, { role: "system" }> => msg.role === "system"),
+				);
+				return makeAssistantMessage([{ type: "text", text: "empty-sys-ok" }], "stop");
+			}
 			if (serialized.includes("USER_CHAT_PROMPT")) {
 				userTurn += 1;
+				userSystemMessages.push(
+					...context.messages.filter((msg): msg is Extract<typeof msg, { role: "system" }> => msg.role === "system"),
+				);
 				if (userTurn === 1) {
-					// User conversation attempts to call Hyperchart's finish and custom tool.
+					// User conversation attempts to call Hyperchart's finish and stage tool anyway.
 					return makeAssistantMessage(
 						[
 							{ type: "toolCall", id: "u_fin", name: "finish", arguments: { event: "DONE" } },
@@ -2562,17 +2567,17 @@ describe("PiDurableAgentExecutor", () => {
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [stageExt],
+			settings: { extensions: [HyperchartExtension] },
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			resolveSessionOverrides: () => ({
-				customTools: [holdTool, secretTool],
+				extensions: [stageExt],
 				strictFinish: true,
 				samplingParams: { temperature: 0.1 },
 			}),
@@ -2599,19 +2604,15 @@ describe("PiDurableAgentExecutor", () => {
 			);
 			await holdStarted;
 
-			// Verify isHyperchartInvocationExtension filters invocation extensions accurately.
-			const installed = standalone.registry.snapshot().installed();
-			const invocationExts = installed.filter(isHyperchartInvocationExtension);
-			const hostExts = installed.filter((ext) => !isHyperchartInvocationExtension(ext));
-			expect(invocationExts).toHaveLength(1);
-			expect(isHyperchartInvocationExtension(invocationExts[0] as (typeof installed)[number])).toBe(true);
-			expect(isHyperchartInvocationExtension((invocationExts[0] as (typeof installed)[number]).name)).toBe(true);
-			expect(isHyperchartInvocationExtension(HyperchartDurableTasksExtension)).toBe(false);
-			expect(isHyperchartInvocationExtension("ordinary-extension")).toBe(false);
-			expect(hostExts.some((ext) => ext.name === HyperchartDurableTasksExtension.name)).toBe(true);
+			// Registry stays static: only the host-installed stageExt and HyperchartExtension.
+			expect(
+				standalone.registry
+					.snapshot()
+					.installed()
+					.map((ext) => ext.name),
+			).toEqual([stageExt.name, HyperchartExtension.name]);
 
-			// Create an ordinary user Conversation WITHOUT filtering settings.extensions (worst case:
-			// it inherits every installed extension, including Hyperchart's invocation extension).
+			// Create an ordinary user Conversation that inherits HyperchartExtension via settings.extensions.
 			const payloadCountBeforeUser = mock.seenPayloads.length;
 			const userConv = await standalone.harness.createConversation(
 				{
@@ -2629,10 +2630,16 @@ describe("PiDurableAgentExecutor", () => {
 			expect(userSettled.status).toBe("done");
 			userPayloads.push(...mock.seenPayloads.slice(payloadCountBeforeUser));
 
-			// User chat's provider payload must NOT have Hyperchart's samplingParams or strict finish.
+			// beforeRequest must strip `finish` from toolsAdded completely.
+			const userOfferedTools = userSystemMessages.flatMap((msg) => msg.toolsAdded ?? []).map((t) => t.name);
+			expect(userOfferedTools).not.toContain("finish");
+
+			// User chat's provider payload must NOT have Hyperchart's samplingParams or finish tool.
 			expect(userPayloads.length).toBeGreaterThanOrEqual(1);
 			for (const payload of userPayloads) {
-				expect((payload as Record<string, unknown>).temperature).toBeUndefined();
+				const record = payload as { temperature?: unknown; tools?: Array<{ function?: { name?: string } }> };
+				expect(record.temperature).toBeUndefined();
+				expect((record.tools ?? []).map((t) => t.function?.name)).not.toContain("finish");
 			}
 			// User chat continued past turn 1 (afterTools did not terminate its round) and answered normally.
 			expect(userTurn).toBe(2);
@@ -2642,9 +2649,28 @@ describe("PiDurableAgentExecutor", () => {
 				.filter((msg): msg is Extract<NonNullable<typeof msg>, { role: "toolResult" }> => msg?.role === "toolResult");
 			expect(userToolResults).toHaveLength(2);
 			expect(userToolResults.every((msg) => msg.isError === true)).toBe(true);
-			// Hyperchart's customTool never ran for the user conversation, and Hyperchart was not completed!
+			const finishToolResult = userToolResults.find((msg) => msg.toolName === "finish");
+			expect(JSON.stringify(finishToolResult?.content)).toContain("finish tool is not enabled for this conversation");
+			// Hyperchart's stage tool never ran for the user conversation, and Hyperchart was not completed!
 			expect(secretToolCalls).toBe(0);
 			expect(hcResolved).toBe(false);
+
+			// User chat without instructions: stripping `finish` must also drop the resulting empty system message.
+			const emptyConv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const emptySub = await emptyConv.submit(
+				{ type: "input", content: "EMPTY_INSTRUCTIONS_PROMPT" },
+				BACKGROUND_CONTEXT,
+			);
+			expect((await emptySub.wait(BACKGROUND_CONTEXT)).status).toBe("done");
+			expect(emptyUserSystemMessages).toEqual([]);
 
 			// Now let Hyperchart finish normally.
 			releaseHold?.();
@@ -2652,6 +2678,104 @@ describe("PiDurableAgentExecutor", () => {
 			expect(secretToolCalls).toBe(1);
 		} finally {
 			releaseHold?.();
+			await executor.dispose();
+			await standalone.close();
+		}
+	});
+
+	it("does not interfere with an unrelated user Conversation that defines its own finish tool", async () => {
+		const dir = await makeTempDir();
+		let userFinishCalls = 0;
+		const userFinishTool = defineTool({
+			name: "finish",
+			description: "User-defined finish tool",
+			parameters: obj({ summary: str() }),
+			async execute(args) {
+				userFinishCalls += 1;
+				return { output: [{ type: "text", text: `user-finish:${args.summary}` }] };
+			},
+		});
+		const userFinishExt = defineExtension({ name: "user-finish-ext", tools: [userFinishTool] });
+
+		let userTurn = 0;
+		const userOfferedFinishDescriptions: string[] = [];
+		const mock = createMockModels((context) => {
+			const serialized = JSON.stringify(context.messages);
+			if (serialized.includes("USER_OWN_FINISH")) {
+				userTurn += 1;
+				const offeredFinish = context.messages
+					.filter((msg): msg is Extract<typeof msg, { role: "system" }> => msg.role === "system")
+					.flatMap((msg) => msg.toolsAdded ?? [])
+					.find((tool) => tool.name === "finish");
+				if (offeredFinish !== undefined) {
+					userOfferedFinishDescriptions.push(offeredFinish.description);
+				}
+				if (userTurn === 1) {
+					return makeAssistantMessage(
+						[{ type: "toolCall", id: "uf_1", name: "finish", arguments: { summary: "all good" } }],
+						"toolUse",
+					);
+				}
+				return makeAssistantMessage([{ type: "text", text: "user-turn-2-answer" }], "stop");
+			}
+			return makeAssistantMessage(
+				[{ type: "toolCall", id: "hc_f1", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			);
+		});
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [userFinishExt],
+			settings: { extensions: [userFinishExt] },
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: false,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			resolveSessionOverrides: () => ({ extensions: [] }),
+		});
+
+		const actionUid = { chart: "own-finish", state: "work", action: "worker" };
+		try {
+			const userConv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+						instructions: "User chat with custom finish tool",
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const userSub = await userConv.submit({ type: "input", content: "USER_OWN_FINISH" }, BACKGROUND_CONTEXT);
+			expect((await userSub.wait(BACKGROUND_CONTEXT)).status).toBe("done");
+			await userConv.waitForIdle(BACKGROUND_CONTEXT);
+
+			expect(userOfferedFinishDescriptions).toEqual(["User-defined finish tool", "User-defined finish tool"]);
+			expect(userFinishCalls).toBe(1);
+			expect(userTurn).toBe(2);
+
+			const hcOutcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "own-finish:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-own-finish",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "HYPERCHART_OWN_FINISH",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(hcOutcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+		} finally {
 			await executor.dispose();
 			await standalone.close();
 		}
@@ -2703,20 +2827,19 @@ describe("PiDurableAgentExecutor", () => {
 		const mock1 = createMockModels(() =>
 			makeAssistantMessage([{ type: "toolCall", id: "h1", name: "hold_before_crash", arguments: {} }], "toolUse"),
 		);
+		const holdExt1 = defineExtension({ name: "hold-ext", tools: [holdTool] });
 		const first = await openStandaloneDurableHarness({
 			storage: { kind: "sqlite", path: dbPath },
 			models: mock1.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [holdExt1],
 		});
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({ customTools: [holdTool] }),
 		});
 
 		exec1.start(restartEffect, () => {});
@@ -2737,7 +2860,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec2 = new PiDurableAgentExecutor({
 			harness: second.harness,
-			registry: second.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -2780,8 +2902,8 @@ describe("PiDurableAgentExecutor", () => {
 					async execute(args) {
 						finishCommittedResolve?.();
 						return {
-							output: [{ type: "text", text: "Recorded." }],
-							details: { type: args.event },
+							output: [{ type: "text", text: "Received." }],
+							details: args,
 						};
 					},
 				}),
@@ -2841,7 +2963,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -2997,7 +3118,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const executor = new PiDurableAgentExecutor({
 			harness: wrappedHarness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -3075,7 +3195,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -3095,16 +3214,19 @@ describe("PiDurableAgentExecutor", () => {
 		};
 
 		try {
-			let extensionsInsideEmit: string[] = [];
+			const installedBefore = standalone.registry
+				.snapshot()
+				.installed()
+				.map((ext) => ext.name);
+			let installedInsideEmit: string[] = [];
 			let statusInsideEmit: string | undefined;
 			let patchCountInsideEmit = 0;
 
 			const outcome = await new Promise((resolve) =>
 				executor.start(effect, (emitted) => {
-					extensionsInsideEmit = standalone.registry
+					installedInsideEmit = standalone.registry
 						.snapshot()
 						.installed()
-						.filter(isHyperchartInvocationExtension)
 						.map((ext) => ext.name);
 					statusInsideEmit = [...baseProgress.sessions.values()][0]?.status;
 					patchCountInsideEmit = baseProgress.patches.length;
@@ -3113,7 +3235,14 @@ describe("PiDurableAgentExecutor", () => {
 			);
 
 			expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
-			expect(extensionsInsideEmit).toEqual([]);
+			expect(installedBefore).toEqual([HyperchartExtension.name]);
+			expect(installedInsideEmit).toEqual([HyperchartExtension.name]);
+			expect(
+				standalone.registry
+					.snapshot()
+					.installed()
+					.map((ext) => ext.name),
+			).toEqual([HyperchartExtension.name]);
 			expect(statusInsideEmit).toBe("completed");
 			expect(baseProgress.patches.at(-1)?.patch.status).toBe("completed");
 
@@ -3191,7 +3320,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -3225,7 +3353,7 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("does not uninstall another executor's same-named invocation extension on dispose()", async () => {
+	it("does not disturb another executor or mutate the shared Harness registry on dispose()", async () => {
 		const dir = await makeTempDir();
 		let releaseA: (() => void) | undefined;
 		let releaseB: (() => void) | undefined;
@@ -3268,7 +3396,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const execA = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -3276,7 +3403,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const execB = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -3300,7 +3426,7 @@ describe("PiDurableAgentExecutor", () => {
 			);
 			await aStarted;
 
-			// Executor B installs an extension with the exact same durableKey/name while A is still active.
+			// Executor B takes over the same durableKey while A is still active.
 			const bOutcomePromise = new Promise((resolve) =>
 				execB.start(
 					{
@@ -3317,14 +3443,26 @@ describe("PiDurableAgentExecutor", () => {
 			);
 			await bStarted;
 
-			// Disposing A must NOT uninstall B's extension from the shared registry.
+			// Disposing A must leave the static shared registry untouched and let B finish cleanly.
 			await execA.dispose();
+			expect(
+				standalone.registry
+					.snapshot()
+					.installed()
+					.map((ext) => ext.name),
+			).toEqual([HyperchartExtension.name]);
 			releaseA?.();
 			releaseB?.();
 
 			const bOutcome = await bOutcomePromise;
 			expect(bOutcome).toEqual({ kind: "completed", event: { type: "DONE" } });
 			expect(calls).toBe(2);
+			expect(
+				standalone.registry
+					.snapshot()
+					.installed()
+					.map((ext) => ext.name),
+			).toEqual([HyperchartExtension.name]);
 		} finally {
 			await execA.dispose();
 			await execB.dispose();
@@ -3355,7 +3493,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -3419,7 +3556,7 @@ describe("PiDurableAgentExecutor", () => {
 			expect(settled.status).toBe("done");
 
 			await second.harness.waitForIdle(BACKGROUND_CONTEXT);
-			// Permanent HyperchartDurableTasksExtension afterTools hook must terminate the orphaned
+			// Static HyperchartExtension afterTools hook must terminate the orphaned
 			// conversation immediately after its first finish tool call instead of looping.
 			expect(orphanModelCalls).toBeLessThanOrEqual(1);
 			const liveDoc = await second.harness.snapshot(LiveDoc, orphanConvId as ConversationId, BACKGROUND_CONTEXT);
@@ -3452,7 +3589,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -3522,7 +3658,7 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("binds target.conversationId before abort() on restore and preserves `this` in custom tool cancel()", async () => {
+	it("aborts parked static tools on restore and preserves `this` in tool cancel()", async () => {
 		const dir = await makeTempDir();
 		let cancelThisMatchesTool = false;
 		let cancelInvoked = false;
@@ -3547,9 +3683,8 @@ describe("PiDurableAgentExecutor", () => {
 
 		const actionUid = { chart: "cancel-this", state: "work", action: "worker" };
 		const durableKey = durableSessionKey("main", "sess-cancel-this");
-		const invocationExtName = `${INVOCATION_EXTENSION_PREFIX}${durableKey}`;
 		const preExt = defineExtension({
-			name: invocationExtName,
+			name: "cancel-this-ext",
 			tools: [baseCancelableTool],
 		});
 
@@ -3575,12 +3710,11 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({ customTools: [baseCancelableTool] }),
+			resolveSessionOverrides: () => ({ extensions: [preExt] }),
 		});
 
 		try {
@@ -3679,7 +3813,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -3710,7 +3843,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec2 = new PiDurableAgentExecutor({
 			harness: second.harness,
-			registry: second.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -3747,11 +3879,12 @@ describe("PiDurableAgentExecutor", () => {
 		const mock = createMockModels(() =>
 			makeAssistantMessage([{ type: "toolCall", id: "s1", name: "slow_step", arguments: {} }], "toolUse"),
 		);
+		const slowExt = defineExtension({ name: "slow-ext", tools: [slowTool] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [slowExt],
 		});
 
 		const baseProgress = createMemoryProgressSink();
@@ -3766,13 +3899,11 @@ describe("PiDurableAgentExecutor", () => {
 		};
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
 			sessionProgress: slowProgress,
-			resolveSessionOverrides: () => ({ customTools: [slowTool] }),
 		});
 
 		const actionUid = { chart: "cancel-race", state: "work", action: "worker" };
@@ -3813,11 +3944,12 @@ describe("PiDurableAgentExecutor", () => {
 					return { output: [{ type: "text", text: "stopped" }] };
 				},
 			});
+			const hangExt2 = defineExtension({ name: "hang-ext-2", tools: [hangTool2] });
 			const standalone2 = await openStandaloneDurableHarness({
 				storage: { kind: "memory" },
 				models: mock.models,
 				cwd: dir,
-				extensions: [],
+				extensions: [hangExt2],
 			});
 			const origCreate = standalone2.harness.createConversation.bind(standalone2.harness);
 			let realAbort: ((ctx: typeof BACKGROUND_CONTEXT) => Promise<unknown>) | undefined;
@@ -3831,12 +3963,10 @@ describe("PiDurableAgentExecutor", () => {
 			};
 			const exec2 = new PiDurableAgentExecutor({
 				harness: standalone2.harness,
-				registry: standalone2.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
 				defaultModel: "mock/mock-model",
-				resolveSessionOverrides: () => ({ customTools: [hangTool2] }),
 			});
 			const actionUid2 = { chart: "cancel-err", state: "work", action: "worker" };
 			try {
@@ -3898,20 +4028,19 @@ describe("PiDurableAgentExecutor", () => {
 				"toolUse",
 			),
 		);
+		const slowSiblingExt = defineExtension({ name: "slow-sibling-ext", tools: [slowSibling] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [slowSiblingExt],
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({ customTools: [slowSibling] }),
 		});
 
 		const actionUid = { chart: "abort-beats-reject", state: "work", action: "worker" };
@@ -3974,7 +4103,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -4042,7 +4170,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -4142,7 +4269,6 @@ describe("PiDurableAgentExecutor", () => {
 		let selectedExt: typeof installedExt = uninstalledExt;
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -4190,13 +4316,9 @@ describe("PiDurableAgentExecutor", () => {
 					resolve,
 				),
 			);
-			expect(outcome2).toMatchObject({
-				kind: "failed",
-				failure: { kind: "runtime", retryable: false },
-			});
-			expect((outcome2 as { failure: { message: string } }).failure.message).toContain(
-				"Pi Durable extension 'my-ext' does not match the instance installed in the Harness registry",
-			);
+			// Pi Roam wraps installed extensions via object spread (`{ ...ext, tools }`), so matching
+			// by extension name must succeed even when the object identity differs.
+			expect(outcome2).toEqual({ kind: "completed", event: { type: "DONE" } });
 		} finally {
 			await executor.dispose();
 		}
@@ -4216,7 +4338,6 @@ describe("PiDurableAgentExecutor", () => {
 		const progress = createMemoryProgressSink();
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -4295,20 +4416,19 @@ describe("PiDurableAgentExecutor", () => {
 				"toolUse",
 			),
 		);
+		const slowSiblingExt = defineExtension({ name: "slow-sibling-ext", tools: [slowSibling] });
 		const standalone = await openStandaloneDurableHarness({
 			storage: { kind: "memory" },
 			models: mock.models,
 			cwd: dir,
-			extensions: [],
+			extensions: [slowSiblingExt],
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({ customTools: [slowSibling] }),
 		});
 
 		const actionUid = { chart: "steer-after-finish", state: "work", action: "worker" };
@@ -4399,7 +4519,6 @@ describe("PiDurableAgentExecutor", () => {
 		};
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -4430,7 +4549,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec2 = new PiDurableAgentExecutor({
 			harness: second.harness,
-			registry: second.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -4461,7 +4579,6 @@ describe("PiDurableAgentExecutor", () => {
 			() =>
 				new PiDurableAgentExecutor({
 					harness: standalone.harness,
-					registry: standalone.registry,
 					ownsHarness: false,
 					workDir: dir,
 					branchId: "main",
@@ -4494,7 +4611,6 @@ describe("PiDurableAgentExecutor", () => {
 			});
 			const executor = new PiDurableAgentExecutor({
 				harness: standalone.harness,
-				registry: standalone.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
@@ -4540,7 +4656,6 @@ describe("PiDurableAgentExecutor", () => {
 			});
 			const executor = new PiDurableAgentExecutor({
 				harness: standalone.harness,
-				registry: standalone.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
@@ -4600,7 +4715,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const exec1 = new PiDurableAgentExecutor({
 			harness: first.harness,
-			registry: first.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -4641,7 +4755,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const exec2 = new PiDurableAgentExecutor({
 			harness: second.harness,
-			registry: second.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -4701,7 +4814,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e1 = new PiDurableAgentExecutor({
 			harness: h1.harness,
-			registry: h1.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -4724,7 +4836,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e2 = new PiDurableAgentExecutor({
 			harness: h2.harness,
-			registry: h2.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -4752,7 +4863,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e3 = new PiDurableAgentExecutor({
 			harness: h3.harness,
-			registry: h3.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -4811,20 +4921,19 @@ describe("PiDurableAgentExecutor", () => {
 			const mock = createMockModels(() =>
 				makeAssistantMessage([{ type: "toolCall", id: `p_${mode}`, name: "remote_job", arguments: {} }], "toolUse"),
 			);
+			const parkedExt = defineExtension({ name: `parked-ext-${mode}`, tools: [parkedTool] });
 			const standalone = await openStandaloneDurableHarness({
 				storage: { kind: "memory" },
 				models: mock.models,
 				cwd: dir,
-				extensions: [],
+				extensions: [parkedExt],
 			});
 			const executor = new PiDurableAgentExecutor({
 				harness: standalone.harness,
-				registry: standalone.registry,
 				ownsHarness: true,
 				workDir: dir,
 				branchId: "main",
 				defaultModel: "mock/mock-model",
-				resolveSessionOverrides: () => ({ customTools: [parkedTool] }),
 			});
 
 			const actionUid = { chart: `parked-${mode}`, state: "work", action: "worker" };
@@ -4924,7 +5033,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -5006,7 +5114,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e1 = new PiDurableAgentExecutor({
 			harness: h1.harness,
-			registry: h1.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -5041,7 +5148,6 @@ describe("PiDurableAgentExecutor", () => {
 		const progress = createMemoryProgressSink();
 		const e2 = new PiDurableAgentExecutor({
 			harness: h2.harness,
-			registry: h2.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -5100,7 +5206,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e1 = new PiDurableAgentExecutor({
 			harness: h1.harness,
-			registry: h1.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -5138,7 +5243,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const e2 = new PiDurableAgentExecutor({
 			harness: h2.harness,
-			registry: h2.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -5194,7 +5298,6 @@ describe("PiDurableAgentExecutor", () => {
 			let holder:
 				| {
 						harness: Awaited<ReturnType<typeof openStandaloneDurableHarness>>["harness"];
-						registry: Awaited<ReturnType<typeof openStandaloneDurableHarness>>["registry"];
 				  }
 				| undefined;
 			let innerCleanupFinished = false;
@@ -5208,7 +5311,6 @@ describe("PiDurableAgentExecutor", () => {
 					}
 					const innerExec = new PiDurableAgentExecutor({
 						harness: holder.harness,
-						registry: holder.registry,
 						ownsHarness: false,
 						workDir: dir,
 						branchId: "main",
@@ -5253,7 +5355,7 @@ describe("PiDurableAgentExecutor", () => {
 				cwd: dir,
 				extensions: [hostExt],
 			});
-			holder = { harness: standalone.harness, registry: standalone.registry };
+			holder = { harness: standalone.harness };
 
 			const userConv = await standalone.harness.createConversation(
 				{
@@ -5275,10 +5377,10 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("aborts stored unfinished conversations on parseModel and duplicate customTools setup failures (P2-A)", async () => {
+	it("aborts stored unfinished conversations on parseModel and invalid extensions/tools setup failures (P2-A)", async () => {
 		const dir = await makeTempDir();
 
-		for (const failureKind of ["bad-model", "duplicate-tool"] as const) {
+		for (const failureKind of ["bad-model", "invalid-extension", "invalid-tools"] as const) {
 			const dbPath = join(dir, `setup-fail-${failureKind}.sqlite`);
 			const actionUid = { chart: `setup-${failureKind}`, state: "work", action: "worker" };
 			const effect = {
@@ -5304,6 +5406,7 @@ describe("PiDurableAgentExecutor", () => {
 					return { kind: "sleep", until: Date.now() + 60_000, checkpoint: { ok: true } };
 				},
 			});
+			const sleeperExt1 = defineExtension({ name: "sleeper-ext", tools: [sleeper] });
 			const mock1 = createMockModels(() =>
 				makeAssistantMessage([{ type: "toolCall", id: "sl_1", name: "sleeper_tool", arguments: {} }], "toolUse"),
 			);
@@ -5311,16 +5414,14 @@ describe("PiDurableAgentExecutor", () => {
 				storage: { kind: "sqlite", path: dbPath },
 				models: mock1.models,
 				cwd: dir,
-				extensions: [],
+				extensions: [sleeperExt1],
 			});
 			const e1 = new PiDurableAgentExecutor({
 				harness: h1.harness,
-				registry: h1.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
 				defaultModel: "mock/mock-model",
-				resolveSessionOverrides: () => ({ customTools: [sleeper] }),
 			});
 			e1.start(effect, () => {});
 			await parked;
@@ -5330,22 +5431,30 @@ describe("PiDurableAgentExecutor", () => {
 			await h1.close();
 			await e1.dispose();
 
+			const sleeperExt2 = defineExtension({ name: "sleeper-ext", tools: [sleeper] });
 			const mock2 = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
 			const h2 = await openStandaloneDurableHarness({
 				storage: { kind: "sqlite", path: dbPath },
 				models: mock2.models,
 				cwd: dir,
-				extensions: [],
+				extensions: [sleeperExt2],
 			});
 			const e2 = new PiDurableAgentExecutor({
 				harness: h2.harness,
-				registry: h2.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
 				defaultModel: failureKind === "bad-model" ? "nomodel" : "mock/mock-model",
-				resolveSessionOverrides: () =>
-					failureKind === "duplicate-tool" ? { customTools: [sleeper, sleeper] } : { customTools: [sleeper] },
+				resolveSessionOverrides: () => {
+					switch (failureKind) {
+						case "bad-model":
+							return {};
+						case "invalid-extension":
+							return { extensions: ["nonexistent-ext"] };
+						case "invalid-tools":
+							return { tools: ["nonexistent_tool"] };
+					}
+				},
 			});
 			try {
 				const outcome = await new Promise<{ kind: string }>((resolve) =>
@@ -5361,10 +5470,10 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("invokes parked custom tool cancel() on cancel during resolveSessionOverrides and on buildAgentChange error (P2-B)", async () => {
+	it("invokes parked static tool cancel() on cancel during resolveSessionOverrides and on invalid tool allowlist (P2-B)", async () => {
 		const dir = await makeTempDir();
 
-		for (const scenario of ["cancel-in-overrides", "build-agent-change-error"] as const) {
+		for (const scenario of ["cancel-in-overrides", "invalid-tool-allowlist"] as const) {
 			const dbPath = join(dir, `prelive-cancel-${scenario}.sqlite`);
 			const actionUid = { chart: `prelive-${scenario}`, state: "work", action: "worker" };
 			const effect = {
@@ -5395,6 +5504,7 @@ describe("PiDurableAgentExecutor", () => {
 					},
 				});
 
+			const parkedExt1 = defineExtension({ name: "parked-ext", tools: [makeParkedTool(() => {})] });
 			const mock1 = createMockModels(() =>
 				makeAssistantMessage([{ type: "toolCall", id: "ext_1", name: "parked_external", arguments: {} }], "toolUse"),
 			);
@@ -5402,16 +5512,14 @@ describe("PiDurableAgentExecutor", () => {
 				storage: { kind: "sqlite", path: dbPath },
 				models: mock1.models,
 				cwd: dir,
-				extensions: [],
+				extensions: [parkedExt1],
 			});
 			const e1 = new PiDurableAgentExecutor({
 				harness: h1.harness,
-				registry: h1.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
 				defaultModel: "mock/mock-model",
-				resolveSessionOverrides: () => ({ customTools: [makeParkedTool(() => {})] }),
 			});
 			e1.start(effect, () => {});
 			await parked;
@@ -5425,12 +5533,13 @@ describe("PiDurableAgentExecutor", () => {
 			const restoredTool = makeParkedTool(() => {
 				cancelCalls += 1;
 			});
+			const parkedExt2 = defineExtension({ name: "parked-ext", tools: [restoredTool] });
 			const mock2 = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
 			const h2 = await openStandaloneDurableHarness({
 				storage: { kind: "sqlite", path: dbPath },
 				models: mock2.models,
 				cwd: dir,
-				extensions: [],
+				extensions: [parkedExt2],
 			});
 
 			let enteredOverridesResolve: (() => void) | undefined;
@@ -5444,7 +5553,6 @@ describe("PiDurableAgentExecutor", () => {
 
 			const e2 = new PiDurableAgentExecutor({
 				harness: h2.harness,
-				registry: h2.registry,
 				ownsHarness: false,
 				workDir: dir,
 				branchId: "main",
@@ -5453,9 +5561,9 @@ describe("PiDurableAgentExecutor", () => {
 					if (scenario === "cancel-in-overrides") {
 						enteredOverridesResolve?.();
 						await holdOverrides;
-						return { customTools: [restoredTool] };
+						return {};
 					}
-					return { customTools: [restoredTool], tools: ["nonexistent_tool"] };
+					return { tools: ["nonexistent_tool"] };
 				},
 			});
 			try {
@@ -5513,7 +5621,6 @@ describe("PiDurableAgentExecutor", () => {
 		};
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -5572,7 +5679,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e1 = new PiDurableAgentExecutor({
 			harness: h1.harness,
-			registry: h1.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -5606,7 +5712,6 @@ describe("PiDurableAgentExecutor", () => {
 		});
 		const e2 = new PiDurableAgentExecutor({
 			harness: h2.harness,
-			registry: h2.registry,
 			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
@@ -5667,7 +5772,6 @@ describe("PiDurableAgentExecutor", () => {
 
 		const executor = new PiDurableAgentExecutor({
 			harness: standalone.harness,
-			registry: standalone.registry,
 			ownsHarness: false,
 			workDir: dir,
 			branchId: "main",
@@ -5724,6 +5828,1687 @@ describe("PiDurableAgentExecutor", () => {
 				await firstConv.abort(BACKGROUND_CONTEXT).catch(() => undefined);
 			}
 			await executor.dispose().catch(() => undefined);
+			await standalone.close();
+		}
+	});
+
+	it("does not inherit HyperchartInvocationDoc when forking an active Hyperchart conversation (fork: initial)", async () => {
+		const dir = await makeTempDir();
+		let holdStartedResolve: (() => void) | undefined;
+		const holdStarted = new Promise<void>((resolve) => {
+			holdStartedResolve = resolve;
+		});
+		let releaseHold: (() => void) | undefined;
+
+		const holdTool = defineTool({
+			name: "hold_for_fork",
+			description: "Holds the Hyperchart conversation open while a fork runs",
+			parameters: obj({}),
+			async execute() {
+				holdStartedResolve?.();
+				await new Promise<void>((resolve) => {
+					releaseHold = resolve;
+				});
+				return { output: [{ type: "text", text: "released" }] };
+			},
+		});
+		const holdExt = defineExtension({ name: "hold-fork-ext", tools: [holdTool] });
+
+		let forkTurn = 0;
+		const forkOfferedTools: string[] = [];
+		let hcTurn = 0;
+		const mock = createMockModels((context) => {
+			const serialized = JSON.stringify(context.messages);
+			if (serialized.includes("FORKED_USER_PROMPT")) {
+				forkTurn += 1;
+				forkOfferedTools.push(
+					...context.messages
+						.filter((msg): msg is Extract<typeof msg, { role: "system" }> => msg.role === "system")
+						.flatMap((msg) => msg.toolsAdded ?? [])
+						.map((tool) => tool.name),
+				);
+				if (forkTurn === 1) {
+					return makeAssistantMessage(
+						[{ type: "toolCall", id: "fork_f1", name: "finish", arguments: { event: "DONE" } }],
+						"toolUse",
+					);
+				}
+				return makeAssistantMessage([{ type: "text", text: "forked-answer" }], "stop");
+			}
+			hcTurn += 1;
+			if (hcTurn === 1) {
+				return makeAssistantMessage(
+					[{ type: "toolCall", id: "hc_hold", name: "hold_for_fork", arguments: {} }],
+					"toolUse",
+				);
+			}
+			return makeAssistantMessage(
+				[{ type: "toolCall", id: "hc_fin", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			);
+		});
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [holdExt],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: false,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+
+		const actionUid = { chart: "fork-iso", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "fork-iso:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-fork-iso",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "ORIGINAL_HYPERCHART_TASK",
+			events: ["DONE"],
+		};
+
+		try {
+			const hcOutcomePromise = new Promise((resolve) => executor.start(effect, resolve));
+			await holdStarted;
+
+			const convId = await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", effect.sessionId),
+				BACKGROUND_CONTEXT,
+			);
+			expect(convId).toBeTypeOf("number");
+			const originalConv = await standalone.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT);
+			expect(originalConv).toBeDefined();
+			if (originalConv === undefined) {
+				throw new Error("Expected original Hyperchart conversation");
+			}
+
+			// Confirm the original conversation has an active HyperchartInvocationDoc.
+			const originalInv = await standalone.harness.snapshot(
+				HyperchartInvocationDoc,
+				originalConv.id,
+				BACKGROUND_CONTEXT,
+			);
+			expect(originalInv?.finishSchema).toBeDefined();
+			expect(originalInv?.invocationId).toBe(effect.sessionId);
+
+			// Fork from the latest committed entry of the active Hyperchart conversation.
+			const originalEntries = await readAllConversationEntries(originalConv, BACKGROUND_CONTEXT);
+			const forkPoint = originalEntries.at(-1);
+			expect(forkPoint).toBeDefined();
+			if (forkPoint === undefined) {
+				throw new Error("Expected committed entry to fork from");
+			}
+			const forkedConv = await originalConv.fork(
+				forkPoint.id,
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+						instructions: "Forked conversation",
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+
+			// Because HyperchartInvocationDoc uses `fork: "initial"`, the fork starts empty.
+			const forkedInv = await standalone.harness.snapshot(HyperchartInvocationDoc, forkedConv.id, BACKGROUND_CONTEXT);
+			expect(forkedInv?.finishSchema).toBeUndefined();
+			expect(forkedInv?.invocationId).toBeUndefined();
+			expect(forkedInv?.actionUid).toBeUndefined();
+
+			const payloadCountBeforeFork = mock.seenPayloads.length;
+			const forkSub = await forkedConv.submit({ type: "input", content: "FORKED_USER_PROMPT" }, BACKGROUND_CONTEXT);
+			const forkSettled = await forkSub.wait(BACKGROUND_CONTEXT);
+			await forkedConv.waitForIdle(BACKGROUND_CONTEXT);
+			expect(forkSettled.status).toBe("done");
+
+			// beforeRequest strips `finish` from the forked conversation's toolsAdded and provider payloads.
+			expect(forkOfferedTools).not.toContain("finish");
+			const forkPayloads = mock.seenPayloads.slice(payloadCountBeforeFork);
+			expect(forkPayloads.length).toBeGreaterThanOrEqual(1);
+			for (const payload of forkPayloads) {
+				const tools = (payload as { tools?: Array<{ function?: { name?: string } }> }).tools ?? [];
+				expect(tools.map((tool) => tool.function?.name)).not.toContain("finish");
+			}
+
+			// Calling `finish` in the fork is rejected and afterTools does NOT terminate the fork's round.
+			expect(forkTurn).toBe(2);
+			const forkEntries = await readAllConversationEntries(forkedConv, BACKGROUND_CONTEXT);
+			const forkFinishResult = forkEntries
+				.map((entry) => entry.model?.[0])
+				.find(
+					(msg): msg is Extract<NonNullable<typeof msg>, { role: "toolResult" }> =>
+						msg?.role === "toolResult" && msg.toolName === "finish",
+				);
+			expect(forkFinishResult?.isError).toBe(true);
+			expect(JSON.stringify(forkFinishResult?.content)).toContain("finish tool is not enabled for this conversation");
+
+			// Original Hyperchart conversation finishes normally.
+			releaseHold?.();
+			expect(await hcOutcomePromise).toEqual({ kind: "completed", event: { type: "DONE" } });
+		} finally {
+			releaseHold?.();
+			await executor.dispose();
+			await standalone.close();
+		}
+	});
+
+	it("coerces stringified numbers and scalar arrays via validateToolArguments in readFinishOutcome and executor", async () => {
+		const dir = await makeTempDir();
+		const schemaRegistry = new SchemaRegistry();
+		const replySchema = z.object({
+			score: z.number(),
+			tags: z.array(z.string()),
+		});
+		const ast = parseChart(
+			chart({
+				kind: "chart",
+				id: "coercion-chart",
+				initial: "work",
+				states: {
+					work: {
+						kind: "state",
+						action: agent("worker", { task: "Return coerced output", reply: replySchema }),
+						transitions: { DONE: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+
+		const mock = createMockModels(() =>
+			makeAssistantMessage(
+				[
+					{
+						type: "toolCall",
+						id: "f_coerce",
+						name: "finish",
+						arguments: { event: "DONE", output: { score: "42", tags: "alpha" } },
+					},
+				],
+				"toolUse",
+			),
+		);
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: false,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			schemaRegistry,
+		});
+
+		try {
+			const runtime = new ChartRuntime({
+				ast,
+				branchId: "main",
+				logStore: new MemoryLogStore(),
+				agentExecutor: executor,
+				workDir: dir,
+				chartDir: dir,
+				schemaRegistry,
+			});
+			const finished = await start(runtime);
+			expect(finished.projection.failure).toBeUndefined();
+			expect(finished.projection.activeLeaves).toEqual(["done"]);
+			expect(finished.projection.results.work).toEqual({ score: 42, tags: ["alpha"] });
+
+			// Verify readFinishOutcome directly on the persisted transcript entries as well.
+			const sessionsDoc = await standalone.harness.snapshot(HyperchartSessionsDoc, BACKGROUND_CONTEXT);
+			const convId = Object.values(sessionsDoc?.conversations ?? {})[0];
+			expect(convId).toBeTypeOf("number");
+			const conv = await standalone.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT);
+			expect(conv).toBeDefined();
+			if (conv === undefined) {
+				throw new Error("Expected conversation to exist");
+			}
+			const entries = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
+			const workState = ast.states.work;
+			if (workState?.kind !== "state" || workState.action?.kind !== "agent") {
+				throw new Error("Expected agent state");
+			}
+			const directOutcome = await readFinishOutcome(
+				entries,
+				{
+					kind: "agent",
+					id: "coercion-chart:work:worker:1:1",
+					actionUid: workState.action.uid,
+					sessionId: "sess-direct",
+					action: { uid: workState.action.uid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+					task: "Return coerced output",
+					events: ["DONE"],
+					...(workState.action.reply === undefined ? {} : { reply: workState.action.reply }),
+				},
+				{ schemaRegistry },
+			);
+			expect(directOutcome).toEqual({
+				captured: { type: "DONE", output: { score: 42, tags: ["alpha"] } },
+			});
+		} finally {
+			await executor.dispose();
+			await standalone.close();
+		}
+	});
+
+	it("takes the first valid finish call in call order when multiple finish calls appear in one round", async () => {
+		const dir = await makeTempDir();
+		let scenario: "both-valid" | "first-invalid" = "both-valid";
+		const mock = createMockModels(() => {
+			if (scenario === "both-valid") {
+				return makeAssistantMessage(
+					[
+						{ type: "toolCall", id: "f_a", name: "finish", arguments: { event: "FIRST" } },
+						{ type: "toolCall", id: "f_b", name: "finish", arguments: { event: "SECOND" } },
+					],
+					"toolUse",
+				);
+			}
+			return makeAssistantMessage(
+				[
+					{ type: "toolCall", id: "f_bad", name: "finish", arguments: { event: "INVALID_EVENT" } },
+					{ type: "toolCall", id: "f_ok", name: "finish", arguments: { event: "SECOND" } },
+				],
+				"toolUse",
+			);
+		});
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: false,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+
+		const actionUid = { chart: "double-finish", state: "work", action: "worker" };
+		const makeEffect = (id: string, sessionId: string) => ({
+			kind: "agent" as const,
+			id,
+			actionUid,
+			sessionId,
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Call finish twice",
+			events: ["FIRST", "SECOND"],
+		});
+
+		try {
+			// Case 1: [finish(FIRST), finish(SECOND)] -> takes FIRST.
+			scenario = "both-valid";
+			const effect1 = makeEffect("double-finish:work:worker:1:1", "sess-double-1");
+			const outcome1 = await new Promise((resolve) => executor.start(effect1, resolve));
+			expect(outcome1).toEqual({ kind: "completed", event: { type: "FIRST" } });
+
+			const convId1 = await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", effect1.sessionId),
+				BACKGROUND_CONTEXT,
+			);
+			const conv1 = await standalone.harness.conversation(convId1 as ConversationId, BACKGROUND_CONTEXT);
+			const entries1 = conv1 === undefined ? [] : await readAllConversationEntries(conv1, BACKGROUND_CONTEXT);
+			expect(await readFinishOutcome(entries1, effect1)).toEqual({ captured: { type: "FIRST" } });
+
+			// Case 2: [finish(INVALID_EVENT), finish(SECOND)] -> skips invalid first, takes SECOND.
+			scenario = "first-invalid";
+			const effect2 = makeEffect("double-finish:work:worker:2:1", "sess-double-2");
+			const outcome2 = await new Promise((resolve) => executor.start(effect2, resolve));
+			expect(outcome2).toEqual({ kind: "completed", event: { type: "SECOND" } });
+
+			const convId2 = await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", effect2.sessionId),
+				BACKGROUND_CONTEXT,
+			);
+			const conv2 = await standalone.harness.conversation(convId2 as ConversationId, BACKGROUND_CONTEXT);
+			const entries2 = conv2 === undefined ? [] : await readAllConversationEntries(conv2, BACKGROUND_CONTEXT);
+			expect(await readFinishOutcome(entries2, effect2)).toEqual({ captured: { type: "SECOND" } });
+		} finally {
+			await executor.dispose();
+			await standalone.close();
+		}
+	});
+
+	it("anchors readFinishOutcome to settled.answer even when later UserEntry and AssistantEntry follow", async () => {
+		const dir = await makeTempDir();
+		let calls = 0;
+		const mock = createMockModels(() => {
+			calls += 1;
+			return makeAssistantMessage(
+				[
+					{
+						type: "toolCall",
+						id: `f_anchor_${calls}`,
+						name: "finish",
+						arguments: { event: calls === 1 ? "FIRST" : "SECOND" },
+					},
+				],
+				"toolUse",
+			);
+		});
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const actionUid = { chart: "anchor-test", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "anchor-test:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-anchor",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Anchor finish",
+			events: ["FIRST", "SECOND"],
+		};
+
+		try {
+			const conv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+						instructions: "Anchor test",
+					},
+					init: async (tx, conversationId) => {
+						const inv = await tx.doc(HyperchartInvocationDoc, conversationId);
+						inv.finishSchema = {
+							type: "object",
+							properties: { event: { type: "string", enum: ["FIRST", "SECOND"] } },
+							required: ["event"],
+							additionalProperties: false,
+						};
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+
+			const firstSub = await conv.submit({ type: "input", content: "First round" }, BACKGROUND_CONTEXT);
+			const firstSettled = await firstSub.wait(BACKGROUND_CONTEXT);
+			await conv.waitForIdle(BACKGROUND_CONTEXT);
+			expect(firstSettled.status).toBe("done");
+			expect(firstSettled.answer).toBeDefined();
+
+			// Append a later round (UserEntry + AssistantEntry + ToolResultEntry) after firstSettled.
+			const secondSub = await conv.submit({ type: "input", content: "Later round" }, BACKGROUND_CONTEXT);
+			const secondSettled = await secondSub.wait(BACKGROUND_CONTEXT);
+			await conv.waitForIdle(BACKGROUND_CONTEXT);
+			expect(secondSettled.status).toBe("done");
+
+			const entries = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
+			// Without settled, scanning after the latest UserEntry reads SECOND.
+			expect(await readFinishOutcome(entries, effect)).toEqual({ captured: { type: "SECOND" } });
+			// Anchored to firstSettled.answer, readFinishOutcome still reads FIRST!
+			expect(await readFinishOutcome(entries, effect, { settled: firstSettled })).toEqual({
+				captured: { type: "FIRST" },
+			});
+		} finally {
+			await standalone.close();
+		}
+	});
+
+	it("classifies aborted and restart_limit tool diagnostics as infrastructureError instead of validation rejection", async () => {
+		const dir = await makeTempDir();
+		const mock = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+
+		const actionUid = { chart: "infra-diag", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "infra-diag:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-infra-diag",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Run",
+			events: ["DONE"],
+		};
+
+		try {
+			for (const code of ["aborted", "restart_limit"] as const) {
+				const conv = await standalone.harness.createConversation(
+					{
+						ownership: { kind: "ownerless" },
+						agent: { model: { provider: "mock", modelId: "mock-model" }, instructions: "Test" },
+					},
+					BACKGROUND_CONTEXT,
+				);
+				const diagMessage = `finish tool hit ${code}`;
+				await conv.commit(async (tx) => {
+					await tx.appendEntry(UserEntry, conv.id, {
+						model: [{ role: "user", content: [{ type: "text", text: "Start" }], timestamp: Date.now() }],
+					});
+					await tx.appendEntry(AssistantEntry, conv.id, {
+						model: [
+							makeAssistantMessage(
+								[{ type: "toolCall", id: `call_${code}`, name: "finish", arguments: { event: "DONE" } }],
+								"toolUse",
+							),
+						],
+					});
+					await tx.appendEntry(ToolResultEntry, conv.id, {
+						model: [
+							{
+								role: "toolResult",
+								toolCallId: `call_${code}`,
+								toolName: "finish",
+								content: [{ type: "text", text: diagMessage }],
+								isError: true,
+								timestamp: Date.now(),
+							},
+						],
+						data: {
+							diagnostics: [{ severity: "error", code, message: diagMessage }],
+						},
+					});
+				}, BACKGROUND_CONTEXT);
+
+				const entries = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
+				const outcome = await readFinishOutcome(entries, effect);
+				expect(outcome.captured).toBeUndefined();
+				expect(outcome.rejection).toBeUndefined();
+				expect(outcome.infrastructureError).toEqual({ code, message: diagMessage });
+			}
+		} finally {
+			await standalone.close();
+		}
+	});
+
+	it("treats a faulted finish tool call without a ToolResultEntry as no finish", async () => {
+		const dir = await makeTempDir();
+		const mock = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+
+		const actionUid = { chart: "faulted-finish", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "faulted-finish:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-faulted-finish",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Run",
+			events: ["DONE"],
+		};
+
+		try {
+			const conv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: { model: { provider: "mock", modelId: "mock-model" }, instructions: "Test" },
+				},
+				BACKGROUND_CONTEXT,
+			);
+			await conv.commit(async (tx) => {
+				await tx.appendEntry(UserEntry, conv.id, {
+					model: [{ role: "user", content: [{ type: "text", text: "Start" }], timestamp: Date.now() }],
+				});
+				await tx.appendEntry(AssistantEntry, conv.id, {
+					model: [
+						makeAssistantMessage(
+							[{ type: "toolCall", id: "call_faulted", name: "finish", arguments: { event: "DONE" } }],
+							"toolUse",
+						),
+					],
+				});
+				// Deliberately write NO ToolResultEntry for call_faulted.
+			}, BACKGROUND_CONTEXT);
+
+			const entries = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
+			expect(await readFinishOutcome(entries, effect)).toEqual({});
+		} finally {
+			await standalone.close();
+		}
+	});
+
+	it("lets static stage tools read exact invocationId and actionUid from HyperchartInvocationDoc", async () => {
+		const dir = await makeTempDir();
+		let observedInvocation:
+			| {
+					invocationId: string | undefined;
+					actionUid: { chart: string; state: string; action: string } | undefined;
+					hasFinishSchema: boolean;
+			  }
+			| undefined;
+
+		const stageTool = defineTool({
+			name: "read_invocation_meta",
+			description: "Reads HyperchartInvocationDoc metadata",
+			parameters: obj({}),
+			async execute(_args, api, context) {
+				const doc = await api.snapshot(HyperchartInvocationDoc, api.conversationId, context);
+				observedInvocation = {
+					invocationId: doc?.invocationId,
+					actionUid: doc?.actionUid,
+					hasFinishSchema: doc?.finishSchema !== undefined,
+				};
+				return { output: [{ type: "text", text: "meta-read" }] };
+			},
+		});
+		const stageExt = defineExtension({ name: "stage-meta-ext", tools: [stageTool] });
+
+		let turn = 0;
+		const mock = createMockModels(() => {
+			turn += 1;
+			if (turn === 1) {
+				return makeAssistantMessage(
+					[{ type: "toolCall", id: "meta_1", name: "read_invocation_meta", arguments: {} }],
+					"toolUse",
+				);
+			}
+			return makeAssistantMessage(
+				[{ type: "toolCall", id: "fin_1", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			);
+		});
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [stageExt],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+
+		const actionUid = { chart: "stage-meta", state: "review", action: "reviewer" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "stage-meta:review:reviewer:1:1",
+						actionUid,
+						sessionId: "sess-stage-meta-42",
+						action: { uid: actionUid, kind: "agent", name: "reviewer", onFail: { nudge: 0, restart: 0 } },
+						task: "Inspect invocation doc and finish",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+			expect(observedInvocation).toEqual({
+				invocationId: "sess-stage-meta-42",
+				actionUid,
+				hasFinishSchema: true,
+			});
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("fails with a clear runtime error when HyperchartExtension is not installed on the Harness", async () => {
+		const dir = await makeTempDir();
+		const mock = createMockModels(() => {
+			throw new Error("Model must not be called when HyperchartExtension is missing");
+		});
+		// Open Harness manually with an empty Registry (no HyperchartExtension).
+		const emptyRegistry = createRegistry();
+		const harness = await Harness.open(
+			new MemoryStorage(),
+			{ models: mock.models, registry: emptyRegistry },
+			BACKGROUND_CONTEXT,
+		);
+		const executor = new PiDurableAgentExecutor({
+			harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+
+		const actionUid = { chart: "missing-hc-ext", state: "work", action: "worker" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "missing-hc-ext:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-missing-hc-ext",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Should fail fast",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toMatchObject({
+				kind: "failed",
+				failure: {
+					kind: "runtime",
+					retryable: false,
+					message: expect.stringContaining("HyperchartExtension"),
+				},
+			});
+			expect((outcome as { failure: { message: string } }).failure.message).toContain(
+				"not installed in the Harness registry",
+			);
+			expect(mock.getCallCount()).toBe(0);
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("respects host settings.extensions via { add: ['hyperchart'] } when overrides.extensions and baseExtensions are omitted", async () => {
+		const dir = await makeTempDir();
+		let enabledCalls = 0;
+		let disabledCalls = 0;
+		const enabledTool = defineTool({
+			name: "enabled_host_tool",
+			description: "Tool enabled in host settings.extensions",
+			parameters: obj({}),
+			async execute() {
+				enabledCalls += 1;
+				return { output: [{ type: "text", text: "enabled-ok" }] };
+			},
+		});
+		const disabledTool = defineTool({
+			name: "disabled_host_tool",
+			description: "Tool installed in registry but excluded from host settings.extensions",
+			parameters: obj({}),
+			async execute() {
+				disabledCalls += 1;
+				return { output: [{ type: "text", text: "disabled-ok" }] };
+			},
+		});
+		const enabledExt = defineExtension({ name: "enabled-host-ext", tools: [enabledTool] });
+		const disabledExt = defineExtension({ name: "disabled-host-ext", tools: [disabledTool] });
+
+		const offeredToolNames: string[] = [];
+		let turn = 0;
+		const mock = createMockModels((context) => {
+			turn += 1;
+			if (turn === 1) {
+				offeredToolNames.push(
+					...context.messages
+						.filter((msg): msg is Extract<typeof msg, { role: "system" }> => msg.role === "system")
+						.flatMap((msg) => msg.toolsAdded ?? [])
+						.map((tool) => tool.name),
+				);
+				return makeAssistantMessage(
+					[{ type: "toolCall", id: "e_1", name: "enabled_host_tool", arguments: {} }],
+					"toolUse",
+				);
+			}
+			return makeAssistantMessage(
+				[{ type: "toolCall", id: "f_1", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			);
+		});
+
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [enabledExt, disabledExt],
+			settings: { extensions: [enabledExt] },
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: false,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+
+		const actionUid = { chart: "host-settings-ext", state: "work", action: "worker" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "host-settings-ext:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-host-settings-ext",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Use enabled host tool and finish",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+
+			const convId = await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", "sess-host-settings-ext"),
+				BACKGROUND_CONTEXT,
+			);
+			const agentDoc = await standalone.harness.snapshot(AgentDoc, convId as ConversationId, BACKGROUND_CONTEXT);
+			expect(agentDoc?.extensions).toEqual({ add: [HyperchartExtension.name] });
+
+			expect(offeredToolNames).toContain("enabled_host_tool");
+			expect(offeredToolNames).toContain("finish");
+			expect(offeredToolNames).not.toContain("disabled_host_tool");
+			expect(enabledCalls).toBe(1);
+			expect(disabledCalls).toBe(0);
+		} finally {
+			await executor.dispose();
+			await standalone.close();
+		}
+	});
+
+	it("works with Pi Roam installedTool wrapper (direct: true) and rejects deferred finish upfront (P0 #1)", async () => {
+		const dir = await makeTempDir();
+		// Mimic Pi Roam's `plugins/harness/installed-tool.ts`: tools without `direct: true` become
+		// `{ ...tool, deferred: true, callers: ["tools"] }`; direct tools are spread-copied.
+		const wrapRoamExtension = (ext: typeof HyperchartExtension) => ({
+			...ext,
+			tools: (ext.tools ?? []).map((tool) => {
+				const isDirect = (tool as { direct?: boolean }).direct === true;
+				return isDirect ? { ...tool } : { ...tool, deferred: true as const, callers: ["tools" as const] };
+			}),
+		});
+
+		// Case 1: HyperchartExtension carries `direct: true` on HyperchartFinishTool -> succeeds.
+		{
+			let offeredNames: string[] = [];
+			const mock = createMockModels((context) => {
+				offeredNames = context.messages
+					.filter((m): m is Extract<typeof m, { role: "system" }> => m.role === "system")
+					.flatMap((m) => m.toolsAdded ?? [])
+					.map((t) => t.name);
+				return makeAssistantMessage(
+					[{ type: "toolCall", id: "f_roam", name: "finish", arguments: { event: "DONE" } }],
+					"toolUse",
+				);
+			});
+			const wrappedExt = wrapRoamExtension(HyperchartExtension);
+			const standalone = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions: [wrappedExt],
+			});
+			const executor = new PiDurableAgentExecutor({
+				harness: standalone.harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				defaultModel: "mock/mock-model",
+			});
+			const actionUid = { chart: "roam-direct", state: "work", action: "worker" };
+			try {
+				const outcome = await new Promise((resolve) =>
+					executor.start(
+						{
+							kind: "agent",
+							id: "roam-direct:work:worker:1:1",
+							actionUid,
+							sessionId: "sess-roam-direct",
+							action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+							task: "Finish via Roam wrapper",
+							events: ["DONE"],
+						},
+						resolve,
+					),
+				);
+				expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+				expect(offeredNames).toContain("finish");
+			} finally {
+				await executor.dispose();
+			}
+		}
+
+		// Case 2: If a host forces `finish` to be deferred / callers: ["tools"], validateResolvedAgent fails fast.
+		{
+			const deferredExt = {
+				...HyperchartExtension,
+				tools: (HyperchartExtension.tools ?? []).map((tool) => ({
+					...tool,
+					deferred: true as const,
+					callers: ["tools" as const],
+				})),
+			};
+			const mock = createMockModels(() => {
+				throw new Error("Model should not be called when finish is not directly callable");
+			});
+			const standalone = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions: [deferredExt],
+			});
+			const executor = new PiDurableAgentExecutor({
+				harness: standalone.harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				defaultModel: "mock/mock-model",
+			});
+			const actionUid = { chart: "roam-deferred", state: "work", action: "worker" };
+			try {
+				const outcome = await new Promise((resolve) =>
+					executor.start(
+						{
+							kind: "agent",
+							id: "roam-deferred:work:worker:1:1",
+							actionUid,
+							sessionId: "sess-roam-deferred",
+							action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+							task: "Should fail fast",
+							events: ["DONE"],
+						},
+						resolve,
+					),
+				);
+				expect(outcome).toMatchObject({
+					kind: "failed",
+					failure: { kind: "runtime", retryable: false },
+				});
+				expect((outcome as { failure: { message: string } }).failure.message).toContain(
+					"not directly callable by the model in resolved.tools",
+				);
+				expect(mock.getCallCount()).toBe(0);
+			} finally {
+				await executor.dispose();
+			}
+		}
+	});
+
+	it("preserves foreign `finish` tool in user chats and detects shadowed `finish` in Hyperchart chats in both install orders (P1 #2)", async () => {
+		const dir = await makeTempDir();
+
+		for (const order of ["foreign-first", "foreign-second"] as const) {
+			let foreignCalls = 0;
+			const foreignFinishTool = defineTool({
+				name: "finish",
+				description: "Foreign custom finish tool",
+				parameters: obj({ summary: str() }),
+				async execute(args) {
+					foreignCalls += 1;
+					return { output: [{ type: "text", text: `foreign:${args.summary}` }] };
+				},
+			});
+			const foreignExt = defineExtension({ name: "foreign-finish", tools: [foreignFinishTool] });
+
+			let userOfferedTools: string[] = [];
+			let userModelTurn = 0;
+			const mock = createMockModels((context) => {
+				const isUserChat = JSON.stringify(context.messages).includes("USER_FOREIGN_FINISH");
+				if (isUserChat) {
+					userModelTurn += 1;
+					if (userModelTurn === 1) {
+						userOfferedTools = context.messages
+							.filter((m): m is Extract<typeof m, { role: "system" }> => m.role === "system")
+							.flatMap((m) => m.toolsAdded ?? [])
+							.map((t) => t.name);
+						return makeAssistantMessage(
+							[{ type: "toolCall", id: `ff_${order}`, name: "finish", arguments: { summary: "ok" } }],
+							"toolUse",
+						);
+					}
+					return makeAssistantMessage([{ type: "text", text: "user done" }], "stop");
+				}
+				return makeAssistantMessage(
+					[{ type: "toolCall", id: `hf_${order}`, name: "finish", arguments: { event: "DONE" } }],
+					"toolUse",
+				);
+			});
+
+			const extensions =
+				order === "foreign-first" ? [foreignExt, HyperchartExtension] : [HyperchartExtension, foreignExt];
+			const standalone = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions,
+			});
+
+			// 1. Ordinary user chat with all installed extensions must keep foreign `finish` intact.
+			const userConv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+						instructions: "User chat",
+						cwd: dir,
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const userSub = await userConv.submit({ type: "input", content: "USER_FOREIGN_FINISH" }, BACKGROUND_CONTEXT);
+			await userSub.wait(BACKGROUND_CONTEXT);
+			if (order === "foreign-second") {
+				// In foreign-second order, the foreign tool wins the `finish` slot on user chats and must NOT be stripped.
+				expect(userOfferedTools).toContain("finish");
+				expect(foreignCalls).toBe(1);
+			} else {
+				// In foreign-first order, Hyperchart's own `finish` is last-wins in pi-durable, so beforeRequest strips our finish.
+				expect(userOfferedTools).not.toContain("finish");
+			}
+
+			// 2. Hyperchart conversation: works when HyperchartExtension is later, fails fast when shadowed by foreign-second.
+			const executor = new PiDurableAgentExecutor({
+				harness: standalone.harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				defaultModel: "mock/mock-model",
+			});
+			const actionUid = { chart: `conflict-${order}`, state: "work", action: "worker" };
+			try {
+				const outcome = await new Promise((resolve) =>
+					executor.start(
+						{
+							kind: "agent",
+							id: `conflict-${order}:work:worker:1:1`,
+							actionUid,
+							sessionId: `sess-conflict-${order}`,
+							action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+							task: "Hyperchart task",
+							events: ["DONE"],
+						},
+						resolve,
+					),
+				);
+				if (order === "foreign-first") {
+					expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+				} else {
+					expect(outcome).toMatchObject({
+						kind: "failed",
+						failure: { kind: "runtime", retryable: false },
+					});
+					expect((outcome as { failure: { message: string } }).failure.message).toContain(
+						"Tool 'finish' is shadowed by another extension ('foreign-finish')",
+					);
+				}
+			} finally {
+				await executor.dispose();
+			}
+		}
+	});
+
+	it("anchors crash recovery to existingSubmission.answer even if a later steer turn produced another finish or text (P1 #3)", async () => {
+		const dir = await makeTempDir();
+
+		for (const secondTurnKind of ["other-finish", "plain-text"] as const) {
+			const dbPath = join(dir, `anchor-recovery-${secondTurnKind}.sqlite`);
+			const actionUid = { chart: `anchor-${secondTurnKind}`, state: "work", action: "worker" };
+			const effect = {
+				kind: "agent" as const,
+				id: `anchor-${secondTurnKind}:work:worker:1:1`,
+				actionUid,
+				sessionId: `sess-anchor-${secondTurnKind}`,
+				action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+				task: "Produce DONE",
+				events: ["DONE", "OTHER"],
+			};
+
+			// First process: steer is admitted while model is generating turn 1 (which calls finish(DONE)),
+			// then steer runs turn 2 (calling finish(OTHER) or returning plain text).
+			let releaseTurn1: (() => void) | undefined;
+			let turn1StartedResolve: (() => void) | undefined;
+			const turn1Started = new Promise<void>((resolve) => {
+				turn1StartedResolve = resolve;
+			});
+			let turn2DoneResolve: (() => void) | undefined;
+			const turn2Done = new Promise<void>((resolve) => {
+				turn2DoneResolve = resolve;
+			});
+
+			let callNum = 0;
+			const mock1 = createMockModels(async () => {
+				callNum += 1;
+				if (callNum === 1) {
+					turn1StartedResolve?.();
+					await new Promise<void>((resolve) => {
+						releaseTurn1 = resolve;
+					});
+					return makeAssistantMessage(
+						[{ type: "toolCall", id: "f_turn1", name: "finish", arguments: { event: "DONE" } }],
+						"toolUse",
+					);
+				}
+				turn2DoneResolve?.();
+				if (secondTurnKind === "other-finish") {
+					return makeAssistantMessage(
+						[{ type: "toolCall", id: "f_turn2", name: "finish", arguments: { event: "OTHER" } }],
+						"toolUse",
+					);
+				}
+				return makeAssistantMessage([{ type: "text", text: "late follow-up text" }], "stop");
+			});
+
+			const h1 = await openStandaloneDurableHarness({
+				storage: { kind: "sqlite", path: dbPath },
+				models: mock1.models,
+				cwd: dir,
+				extensions: [],
+			});
+			const e1 = new PiDurableAgentExecutor({
+				harness: h1.harness,
+				ownsHarness: false,
+				workDir: dir,
+				branchId: "main",
+				defaultModel: "mock/mock-model",
+			});
+			const liveOutcomePromise = new Promise((resolve) => e1.start(effect, resolve));
+			await turn1Started;
+			const steered = await e1.steer(`anchor-${secondTurnKind}:work:worker`, "late steer before finish");
+			expect(steered).toEqual({ actionName: "worker", invokeSeqId: 1 });
+			releaseTurn1?.();
+			expect(await liveOutcomePromise).toEqual({ kind: "completed", event: { type: "DONE" } });
+			await turn2Done;
+			const convId = await lookupDurableConversationId(
+				h1.harness,
+				durableSessionKey("main", effect.sessionId),
+				BACKGROUND_CONTEXT,
+			);
+			const conv = await h1.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT);
+			await conv?.waitForIdle(BACKGROUND_CONTEXT);
+			await e1.dispose();
+			await h1.close();
+
+			// Second process simulates crash before journal recorded DONE: MUST recover DONE with 0 model calls.
+			const mock2 = createMockModels(() => {
+				throw new Error("Should not call model when anchored submission already captured DONE");
+			});
+			const h2 = await openStandaloneDurableHarness({
+				storage: { kind: "sqlite", path: dbPath },
+				models: mock2.models,
+				cwd: dir,
+				extensions: [],
+			});
+			const e2 = new PiDurableAgentExecutor({
+				harness: h2.harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				defaultModel: "mock/mock-model",
+			});
+			try {
+				const recovered = await new Promise((resolve) => e2.start(effect, resolve));
+				expect(recovered).toEqual({ kind: "completed", event: { type: "DONE" } });
+				expect(mock2.getCallCount()).toBe(0);
+			} finally {
+				await e2.dispose();
+			}
+		}
+	});
+
+	it("rejects steer() once finish appears in LiveDoc.generation.message during streaming (P2 #4)", async () => {
+		const dir = await makeTempDir();
+		let releaseFinishStream: (() => void) | undefined;
+		let finishInLiveResolve: (() => void) | undefined;
+		const finishInLive = new Promise<void>((resolve) => {
+			finishInLiveResolve = resolve;
+		});
+
+		const provider: Provider<Api> = {
+			id: "mock",
+			name: "Mock Provider",
+			auth: {
+				apiKey: {
+					name: "MOCK_API_KEY",
+					resolve: async () => ({ auth: { apiKey: "mock-key" } }),
+				},
+			},
+			getModels: () => [TEST_MODEL],
+			stream: () => runStream(),
+			streamSimple: () => runStream(),
+		};
+		function runStream() {
+			const stream = createAssistantMessageEventStream();
+			const partial = makeAssistantMessage(
+				[{ type: "toolCall", id: "f_stream", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			);
+			void (async () => {
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+				stream.push({
+					type: "toolcall_end",
+					contentIndex: 0,
+					toolCall: { type: "toolCall", id: "f_stream", name: "finish", arguments: { event: "DONE" } },
+					partial,
+				});
+				finishInLiveResolve?.();
+				await new Promise<void>((resolve) => {
+					releaseFinishStream = resolve;
+				});
+				stream.push({ type: "done", reason: "toolUse", message: partial });
+				stream.end();
+			})();
+			return stream;
+		}
+		const models = createModels();
+		models.setProvider(provider);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models,
+			cwd: dir,
+			extensions: [],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+
+		const actionUid = { chart: "steer-stream", state: "work", action: "worker" };
+		try {
+			const donePromise = new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "steer-stream:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-steer-stream",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Stream finish",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			await finishInLive;
+			const convId = await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", "sess-steer-stream"),
+				BACKGROUND_CONTEXT,
+			);
+			// Wait until throttled LiveDoc.generation.message contains the streamed finish toolCall.
+			while (convId !== undefined) {
+				const liveDoc = await standalone.harness.snapshot(LiveDoc, convId, BACKGROUND_CONTEXT);
+				if (liveDoc?.generation?.message?.content?.some((b) => b.type === "toolCall" && b.name === "finish") === true) {
+					break;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+
+			const steered = await executor.steer("steer-stream:work:worker", "too late during stream");
+			expect(steered).toBeUndefined();
+
+			releaseFinishStream?.();
+			expect(await donePromise).toEqual({ kind: "completed", event: { type: "DONE" } });
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("validates recovered finish using the persisted HyperchartInvocationDoc.strictFinish across restarts (P2 #6)", async () => {
+		const dir = await makeTempDir();
+		const dbPath = join(dir, "strict-change-recover.sqlite");
+		const outputSchema = z.object({ a: z.string(), b: z.string().optional() });
+		const registry = new SchemaRegistry();
+		const ast = parseChart(
+			chart({
+				kind: "chart",
+				id: "strict-recover",
+				initial: "work",
+				states: {
+					work: {
+						kind: "state",
+						action: agent("worker", { task: "Return { a }", reply: outputSchema }),
+						transitions: { DONE: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		const workState = ast.states.work;
+		if (workState?.kind !== "state" || workState.action?.kind !== "agent") {
+			throw new Error("Expected agent state");
+		}
+		const actionUid = workState.action.uid;
+		const effect = {
+			kind: "agent" as const,
+			id: "strict-recover:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-strict-recover",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Return { a }",
+			events: ["DONE"],
+			...(workState.action.reply === undefined ? {} : { reply: workState.action.reply }),
+		};
+
+		// First run: strictFinish: false -> optional field `b` omitted, finish succeeds.
+		const mock1 = createMockModels(() =>
+			makeAssistantMessage(
+				[{ type: "toolCall", id: "f_opt", name: "finish", arguments: { event: "DONE", output: { a: "ok" } } }],
+				"toolUse",
+			),
+		);
+		const h1 = await openStandaloneDurableHarness({
+			storage: { kind: "sqlite", path: dbPath },
+			models: mock1.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const e1 = new PiDurableAgentExecutor({
+			harness: h1.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			schemaRegistry: registry,
+			resolveSessionOverrides: () => ({
+				strictFinish: false,
+				samplingParams: { temperature: 0.2, top_p: undefined as unknown as number },
+			}),
+		});
+		const out1 = await new Promise((resolve) => e1.start(effect, resolve));
+		expect(out1).toEqual({ kind: "completed", event: { type: "DONE", output: { a: "ok" } } });
+		await e1.dispose();
+
+		// Second run: strictFinish flipped to `true` after restart -> recovery MUST validate with saved `false`.
+		const mock2 = createMockModels(() => {
+			throw new Error("Should recover prior finish using persisted strictFinish=false without calling model");
+		});
+		const h2 = await openStandaloneDurableHarness({
+			storage: { kind: "sqlite", path: dbPath },
+			models: mock2.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const e2 = new PiDurableAgentExecutor({
+			harness: h2.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			schemaRegistry: registry,
+			resolveSessionOverrides: () => ({ strictFinish: true }),
+		});
+		try {
+			const recovered = await new Promise((resolve) => e2.start(effect, resolve));
+			expect(recovered).toEqual({ kind: "completed", event: { type: "DONE", output: { a: "ok" } } });
+			expect(mock2.getCallCount()).toBe(0);
+		} finally {
+			await e2.dispose();
+		}
+	});
+
+	it("rolls back AgentDoc and HyperchartInvocationDoc when validateResolvedAgent fails on a restored conversation (P2 #7)", async () => {
+		const dir = await makeTempDir();
+		const actionUid = { chart: "rollback-cfg", state: "work", action: "worker" };
+		const effect1 = {
+			kind: "agent" as const,
+			id: "rollback-cfg:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-rollback-cfg",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Initial valid run",
+			events: ["DONE"],
+		};
+
+		const mock = createMockModels(() =>
+			makeAssistantMessage([{ type: "toolCall", id: "f_rb", name: "finish", arguments: { event: "DONE" } }], "toolUse"),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+
+		let failNext = false;
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			resolveSessionOverrides: () =>
+				failNext
+					? { tools: ["nonexistent_tool"], strictFinish: true, samplingParams: { temperature: 0.9 } }
+					: { strictFinish: false, samplingParams: { temperature: 0.1 } },
+		});
+		try {
+			expect(await new Promise((resolve) => executor.start(effect1, resolve))).toEqual({
+				kind: "completed",
+				event: { type: "DONE" },
+			});
+			const convId = (await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", effect1.sessionId),
+				BACKGROUND_CONTEXT,
+			)) as ConversationId;
+			const agentBefore = await standalone.harness.snapshot(AgentDoc, convId, BACKGROUND_CONTEXT);
+			const invBefore = await standalone.harness.snapshot(HyperchartInvocationDoc, convId, BACKGROUND_CONTEXT);
+
+			failNext = true;
+			const outcome2 = await new Promise((resolve) =>
+				executor.start({ ...effect1, id: "rollback-cfg:work:worker:2:1" }, resolve),
+			);
+			expect(outcome2).toMatchObject({ kind: "failed", failure: { kind: "runtime", retryable: false } });
+
+			// Both AgentDoc and HyperchartInvocationDoc must be restored to their pre-failure values.
+			const agentAfter = await standalone.harness.snapshot(AgentDoc, convId, BACKGROUND_CONTEXT);
+			const invAfter = await standalone.harness.snapshot(HyperchartInvocationDoc, convId, BACKGROUND_CONTEXT);
+			expect(agentAfter).toEqual(agentBefore);
+			expect(invAfter).toEqual(invBefore);
+
+			// Also verify rollback on a brand-new conversation when validateResolvedAgent fails.
+			const newOutcome = await new Promise((resolve) =>
+				executor.start({ ...effect1, id: "rollback-cfg:work:worker:3:1", sessionId: "sess-rollback-new" }, resolve),
+			);
+			expect(newOutcome).toMatchObject({ kind: "failed", failure: { kind: "runtime", retryable: false } });
+			const newConvId = (await lookupDurableConversationId(
+				standalone.harness,
+				durableSessionKey("main", "sess-rollback-new"),
+				BACKGROUND_CONTEXT,
+			)) as ConversationId;
+			expect(await standalone.harness.snapshot(AgentDoc, newConvId, BACKGROUND_CONTEXT)).toEqual({});
+			expect(await standalone.harness.snapshot(HyperchartInvocationDoc, newConvId, BACKGROUND_CONTEXT)).toEqual({});
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("surfaces a real Pi Durable ToolResultEntry infrastructure diagnostic (blocked) as runtime failure, not validation rejection", async () => {
+		const dir = await makeTempDir();
+		const blockerExt = defineExtension({
+			name: "policy-blocker",
+			hooks: [
+				hook(ToolTask, {
+					beforeTool: async (call) => {
+						if (call.name === "finish") {
+							return { block: "policy denied finish" };
+						}
+						return undefined;
+					},
+				}),
+			],
+		});
+		const mock = createMockModels(() =>
+			makeAssistantMessage(
+				[{ type: "toolCall", id: "f_blk", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [blockerExt],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+		const actionUid = { chart: "infra-blocked", state: "work", action: "worker" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "infra-blocked:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-infra-blocked",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Call finish",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toMatchObject({
+				kind: "failed",
+				failure: { kind: "runtime", retryable: false },
+			});
+			expect((outcome as { failure: { message: string } }).failure.message).toContain("finish tool failed (blocked)");
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("accepts a valid finish from a follow-up steer turn or post-crash retry after plain text / invalid finish (P1-1)", async () => {
+		const dir = await makeTempDir();
+
+		// Cases 1 & 2: steer during plain-text answer OR invalid finish -> follow-up turn calls valid finish(DONE).
+		for (const firstTurnKind of ["plain-text", "invalid-finish"] as const) {
+			let releaseTurn1: (() => void) | undefined;
+			let turn1StartedResolve: (() => void) | undefined;
+			const turn1Started = new Promise<void>((resolve) => {
+				turn1StartedResolve = resolve;
+			});
+			let callNum = 0;
+			const mock = createMockModels(async () => {
+				callNum += 1;
+				if (callNum === 1) {
+					turn1StartedResolve?.();
+					await new Promise<void>((resolve) => {
+						releaseTurn1 = resolve;
+					});
+					if (firstTurnKind === "plain-text") {
+						return makeAssistantMessage([{ type: "text", text: "Almost done" }], "stop");
+					}
+					return makeAssistantMessage(
+						[{ type: "toolCall", id: "f_bad", name: "finish", arguments: { event: "UNKNOWN_EVENT" } }],
+						"toolUse",
+					);
+				}
+				return makeAssistantMessage(
+					[{ type: "toolCall", id: "f_good", name: "finish", arguments: { event: "DONE" } }],
+					"toolUse",
+				);
+			});
+			const standalone = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions: [],
+			});
+			const executor = new PiDurableAgentExecutor({
+				harness: standalone.harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				defaultModel: "mock/mock-model",
+			});
+			const actionUid = { chart: `steer-followup-${firstTurnKind}`, state: "work", action: "worker" };
+			try {
+				const donePromise = new Promise((resolve) =>
+					executor.start(
+						{
+							kind: "agent",
+							id: `steer-followup-${firstTurnKind}:work:worker:1:1`,
+							actionUid,
+							sessionId: `sess-steer-followup-${firstTurnKind}`,
+							action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+							task: "Finish cleanly",
+							events: ["DONE"],
+						},
+						resolve,
+					),
+				);
+				await turn1Started;
+				const steered = await executor.steer(`steer-followup-${firstTurnKind}:work:worker`, "please call finish(DONE)");
+				expect(steered).toEqual({ actionName: "worker", invokeSeqId: 1 });
+				releaseTurn1?.();
+				expect(await donePromise).toEqual({ kind: "completed", event: { type: "DONE" } });
+				expect(callNum).toBe(2);
+			} finally {
+				await executor.dispose();
+			}
+		}
+
+		// Case 3: double crash where process 1 settled existingSubmission with plain text, process 2
+		// retried without requestId and committed finish(DONE) before crashing, and process 3 must recover DONE.
+		const dbPath = join(dir, "double-crash-after-done.sqlite");
+		const actionUid = { chart: "dc-done", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "dc-done:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-dc-done",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Complete task",
+			events: ["DONE", "OTHER"],
+		};
+
+		// Process 1: finishes submission with plain text (no finish).
+		const mock1 = createMockModels(() => makeAssistantMessage([{ type: "text", text: "forgot finish" }], "stop"));
+		const h1 = await openStandaloneDurableHarness({
+			storage: { kind: "sqlite", path: dbPath },
+			models: mock1.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const e1 = new PiDurableAgentExecutor({
+			harness: h1.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+		const out1 = await new Promise((resolve) => e1.start(effect, resolve));
+		expect(out1).toMatchObject({ kind: "failed", failure: { kind: "incomplete" } });
+		await e1.dispose();
+
+		// Process 2: retries same effect.id (omitting requestId) and commits finish(DONE), then crashes before journal.
+		const mock2 = createMockModels(() =>
+			makeAssistantMessage([{ type: "toolCall", id: "f_p2", name: "finish", arguments: { event: "DONE" } }], "toolUse"),
+		);
+		const h2 = await openStandaloneDurableHarness({
+			storage: { kind: "sqlite", path: dbPath },
+			models: mock2.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const e2 = new PiDurableAgentExecutor({
+			harness: h2.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+		const out2 = await new Promise((resolve) => e2.start(effect, resolve));
+		expect(out2).toEqual({ kind: "completed", event: { type: "DONE" } });
+		await e2.dispose();
+
+		// Process 3: must recover DONE with 0 model calls (not call model and get OTHER).
+		const mock3 = createMockModels(() =>
+			makeAssistantMessage(
+				[{ type: "toolCall", id: "f_p3", name: "finish", arguments: { event: "OTHER" } }],
+				"toolUse",
+			),
+		);
+		const h3 = await openStandaloneDurableHarness({
+			storage: { kind: "sqlite", path: dbPath },
+			models: mock3.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const e3 = new PiDurableAgentExecutor({
+			harness: h3.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+		try {
+			const recovered = await new Promise((resolve) => e3.start(effect, resolve));
+			expect(recovered).toEqual({ kind: "completed", event: { type: "DONE" } });
+			expect(mock3.getCallCount()).toBe(0);
+		} finally {
+			await e3.dispose();
+		}
+	});
+
+	it("resets strippedOurFinish in beforeRequest so a foreign finish tool's toolsRemoved is preserved (P2-2)", async () => {
+		const dir = await makeTempDir();
+		const foreignFinishTool = defineTool({
+			name: "finish",
+			description: "Foreign finish tool",
+			parameters: obj({ note: str() }),
+			async execute() {
+				return { output: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const foreignExt = defineExtension({ name: "foreign-ext", tools: [foreignFinishTool] });
+
+		const seenSystemMessages: Array<{
+			toolsAdded?: readonly string[];
+			toolsRemoved?: readonly string[];
+		}> = [];
+		const mock = createMockModels((context) => {
+			seenSystemMessages.length = 0;
+			for (const msg of context.messages) {
+				if (msg.role === "system") {
+					seenSystemMessages.push({
+						...(msg.toolsAdded === undefined ? {} : { toolsAdded: msg.toolsAdded.map((t) => t.name) }),
+						...(msg.toolsRemoved === undefined ? {} : { toolsRemoved: msg.toolsRemoved.map((t) => t.name) }),
+					});
+				}
+			}
+			return makeAssistantMessage([{ type: "text", text: "ok" }], "stop");
+		});
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [HyperchartExtension, foreignExt],
+		});
+		try {
+			// Turn 1: user chat starts with HyperchartExtension only -> our `finish` is stripped.
+			const userConv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+						instructions: "User chat",
+						cwd: dir,
+						extensions: [HyperchartExtension],
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			await (await userConv.submit({ type: "input", content: "turn 1" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+
+			// Turn 2: foreignExt added -> foreign `finish` appears in toolsAdded and resets strippedOurFinish.
+			await userConv.configure({ extensions: [HyperchartExtension, foreignExt] }, BACKGROUND_CONTEXT);
+			await (await userConv.submit({ type: "input", content: "turn 2" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+
+			// Turn 3: foreignExt removed (back to HyperchartExtension only, or empty) -> foreign `finish` MUST remain in toolsRemoved.
+			await userConv.configure({ extensions: [HyperchartExtension], tools: [] }, BACKGROUND_CONTEXT);
+			await (await userConv.submit({ type: "input", content: "turn 3" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+
+			const removedFinishCount = seenSystemMessages.filter((msg) => msg.toolsRemoved?.includes("finish")).length;
+			expect(removedFinishCount).toBe(1);
+		} finally {
 			await standalone.close();
 		}
 	});

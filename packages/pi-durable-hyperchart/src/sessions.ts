@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { copyJson } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	createRegistry,
@@ -8,6 +9,7 @@ import {
 	type ConversationId,
 	type Extension,
 	type HarnessSettings,
+	type JsonObject,
 	type Registry,
 	type Storage,
 	type Tx,
@@ -17,11 +19,16 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { HyperchartDurableTasksExtension } from "./finish.js";
-import { HyperchartSessionsDoc, type HyperchartSessionsState } from "./sessions_doc.js";
+import { HyperchartExtension } from "./finish.js";
+import {
+	HyperchartInvocationDoc,
+	HyperchartSessionsDoc,
+	type HyperchartInvocationState,
+	type HyperchartSessionsState,
+} from "./sessions_doc.js";
 
-export { HyperchartSessionsDoc };
-export type { HyperchartSessionsState };
+export { HyperchartInvocationDoc, HyperchartSessionsDoc };
+export type { HyperchartInvocationState, HyperchartSessionsState };
 
 /**
  * Branch-scoped durable session key used in `HyperchartSessionsDoc` so forked branches never
@@ -39,8 +46,8 @@ export function durableSessionKey(branchId: string, sessionId: string): string {
  * Aborts any unfinished Hyperchart conversations recorded in `HyperchartSessionsDoc`.
  *
  * Shared-`Harness` hosts (such as Pi Roam) should call this immediately after `Harness.open()`,
- * before user conversations call `submit()`, so crashed Hyperchart runs do not wake up and burn
- * model turns before `PiDurableAgentExecutor` re-attaches their per-invocation extensions.
+ * before user conversations call `submit()`, so crashed Hyperchart runs do not wake up and spend
+ * model turns before `PiDurableAgentExecutor` re-attaches.
  */
 export async function abortOrphanedHyperchartConversations(
 	harness: Harness,
@@ -117,6 +124,46 @@ export async function recordDurableConversationId(
 	}, context);
 }
 
+/** Writes the active Hyperchart invocation config onto a conversation inside an existing commit. */
+export async function writeHyperchartInvocationInTx(
+	tx: Tx,
+	conversationId: ConversationId,
+	state: HyperchartInvocationState,
+): Promise<void> {
+	const doc = await tx.doc(HyperchartInvocationDoc, conversationId);
+	if (state.finishSchema === undefined) {
+		delete doc.finishSchema;
+	} else {
+		// Normalize via JSON round-trip first: normalized Hyperchart reply schemas carry null
+		// prototypes and non-enumerable `~standard` metadata that chord's strict copyJson rejects.
+		doc.finishSchema = JSON.parse(JSON.stringify(state.finishSchema)) as JsonObject;
+	}
+	if (state.strictFinish === undefined) {
+		delete doc.strictFinish;
+	} else {
+		doc.strictFinish = state.strictFinish;
+	}
+	if (state.samplingParams === undefined) {
+		delete doc.samplingParams;
+	} else {
+		doc.samplingParams = copyJson(state.samplingParams, { omitUndefinedProperties: true }) as JsonObject;
+	}
+	if (state.invocationId === undefined) {
+		delete doc.invocationId;
+	} else {
+		doc.invocationId = state.invocationId;
+	}
+	if (state.actionUid === undefined) {
+		delete doc.actionUid;
+	} else {
+		doc.actionUid = {
+			chart: state.actionUid.chart,
+			state: state.actionUid.state,
+			action: state.actionUid.action,
+		};
+	}
+}
+
 export type StandaloneDurableStorageSpec =
 	| Readonly<{ kind: "memory" }>
 	| Readonly<{ kind: "sqlite"; path: string }>
@@ -127,7 +174,7 @@ export type StandaloneDurableHarnessOptions = Readonly<{
 	storage: StandaloneDurableStorageSpec;
 	models: Models | (() => Models);
 	cwd?: string;
-	/** Defaults to `[CodingTools]` when omitted. Pass `[]` for tool-less runs. */
+	/** Defaults to `[CodingTools]` when omitted. Pass `[]` for tool-less runs. `HyperchartExtension` is always installed. */
 	extensions?: readonly Extension[];
 	env?: (cwd: string | undefined) => ExecutionEnv | undefined | Promise<ExecutionEnv | undefined>;
 	settings?: HarnessSettings | (() => HarnessSettings | undefined);
@@ -142,7 +189,7 @@ export type StandaloneDurableHarness = Readonly<{
 
 /**
  * Convenience factory for opening a self-contained Pi Durable `Harness` + `Registry` outside of
- * Pi Roam (tests, CLI runners, background workers).
+ * Pi Roam (tests, CLI runners, background workers). Automatically installs `HyperchartExtension`.
  */
 export async function openStandaloneDurableHarness(
 	options: StandaloneDurableHarnessOptions,
@@ -153,8 +200,8 @@ export async function openStandaloneDurableHarness(
 	for (const extension of extensions) {
 		registry.install(extension);
 	}
-	if (registry.snapshot().extension(HyperchartDurableTasksExtension.name) === undefined) {
-		registry.install(HyperchartDurableTasksExtension);
+	if (registry.snapshot().extension(HyperchartExtension.name) === undefined) {
+		registry.install(HyperchartExtension);
 	}
 	const storage = await openStorage(options.storage, context);
 	const createdEnvs = new Map<string, NodeExecutionEnv>();

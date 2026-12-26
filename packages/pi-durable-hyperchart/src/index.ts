@@ -12,32 +12,35 @@ export type {
 	SessionPlan,
 } from "./durable_agent_executor.js";
 export {
-	createDurableFinishTool,
-	createInvocationExtension,
 	FINISH_TOOL_NAME,
 	finishableEvents,
 	findCapturedFinishInEntries,
-	HYPERCHART_TASKS_EXTENSION_NAME,
-	HyperchartDurableTasksExtension,
-	INVOCATION_EXTENSION_PREFIX,
-	isHyperchartInvocationExtension,
+	HYPERCHART_EXTENSION_NAME,
+	HYPERCHART_FINISH_TOOL_MARKER,
+	HyperchartExtension,
+	HyperchartFinishTool,
+	isHyperchartFinishTool,
 	markFinishStrict,
+	readFinishOutcome,
 	TerminateRoundTask,
 	validateFinishParams,
 	withSamplingParams,
 } from "./finish.js";
-export type { CompletionSink, InvocationExtensionOptions, InvocationTarget } from "./finish.js";
+export type { FinishReadOutcome, ReadFinishOutcomeOptions } from "./finish.js";
 export {
 	abortOrphanedHyperchartConversations,
 	durableSessionKey,
+	HyperchartInvocationDoc,
 	HyperchartSessionsDoc,
 	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
 	openStandaloneDurableHarness,
 	recordDurableConversationId,
 	recordDurableConversationIdInTx,
+	writeHyperchartInvocationInTx,
 } from "./sessions.js";
 export type {
+	HyperchartInvocationState,
 	HyperchartSessionsState,
 	StandaloneDurableHarness,
 	StandaloneDurableHarnessOptions,
