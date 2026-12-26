@@ -56,16 +56,22 @@ import {
 	type SessionPlan,
 } from "@surprisal/hyperchart/runtime";
 import type { SessionProgressPatch, SessionProgressSink } from "@surprisal/hyperchart/sessions";
-import { FINISH_TOOL_NAME, HyperchartExtension, isHyperchartFinishTool, readFinishOutcome } from "./finish.js";
+import {
+	FINISH_TOOL_NAME,
+	HyperchartExtension,
+	HyperchartInvocationDoc,
+	isHyperchartFinishTool,
+	readFinishOutcome,
+	type FinishReadOutcome,
+	type HyperchartInvocationState,
+} from "./finish.js";
 import {
 	durableSessionKey,
-	HyperchartInvocationDoc,
 	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
 	recordDurableConversationId,
 	recordDurableConversationIdInTx,
 	writeHyperchartInvocationInTx,
-	type HyperchartInvocationState,
 } from "./sessions.js";
 import { readAllConversationEntries, readDurableSessionTranscript, usageFromDurableState } from "./transcript.js";
 
@@ -360,15 +366,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				} catch (error) {
 					failures.push(error);
 				}
-				await this.patchProgress(entry.effect, {
-					status: "cancelled",
-					completedAt: Date.now(),
-					currentTool: undefined,
-					currentToolArgs: undefined,
-					currentToolStartedAt: undefined,
-					currentText: undefined,
-					currentReasoning: undefined,
-				});
+				await this.patchTerminalProgress(entry.effect, "cancelled");
 				entry.abortPromise ??= this.abortConversation(entry.conversation);
 				await entry.abortPromise;
 			});
@@ -385,7 +383,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				try {
 					await this.options.harness.close(BACKGROUND_CONTEXT);
 				} catch (error) {
-					if (error instanceof SessionFailed || !isHarnessClosedError(error)) {
+					if (!this.isCleanHarnessClose(error)) {
 						failures.push(error);
 					}
 				}
@@ -425,31 +423,22 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 	}
 
 	private async abortStoredConversation(durableKey: string): Promise<void> {
-		let mappedId: ConversationId | undefined;
 		try {
-			mappedId = await lookupDurableConversationId(this.options.harness, durableKey, BACKGROUND_CONTEXT);
+			const mappedId = await lookupDurableConversationId(this.options.harness, durableKey, BACKGROUND_CONTEXT);
+			if (mappedId === undefined) {
+				return;
+			}
+			const existing = await this.options.harness.conversation(mappedId, BACKGROUND_CONTEXT);
+			if (existing === undefined) {
+				return;
+			}
+			await existing.abort(BACKGROUND_CONTEXT);
 		} catch (error) {
 			if (this.isCleanHarnessClose(error)) {
 				return;
 			}
 			throw error;
 		}
-		if (mappedId === undefined) {
-			return;
-		}
-		let existing: Conversation | undefined;
-		try {
-			existing = await this.options.harness.conversation(mappedId, BACKGROUND_CONTEXT);
-		} catch (error) {
-			if (this.isCleanHarnessClose(error)) {
-				return;
-			}
-			throw error;
-		}
-		if (existing === undefined) {
-			return;
-		}
-		await this.abortConversation(existing);
 	}
 
 	private cancelAction(actionUid: ActionUID, superseded: boolean): Promise<void> {
@@ -483,15 +472,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				} catch (error) {
 					failures.push(error);
 				}
-				await this.patchProgress(live.effect, {
-					status: "cancelled",
-					completedAt: Date.now(),
-					currentTool: undefined,
-					currentToolArgs: undefined,
-					currentToolStartedAt: undefined,
-					currentText: undefined,
-					currentReasoning: undefined,
-				});
+				await this.patchTerminalProgress(live.effect, "cancelled");
 			}
 			const abortWork: Promise<void>[] = [];
 			if (live !== undefined) {
@@ -577,15 +558,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				!progressState.cancelledClaimed &&
 				this.isStopped(key, generation)
 			) {
-				await this.patchProgress(effect, {
-					status: "cancelled",
-					completedAt: Date.now(),
-					currentTool: undefined,
-					currentToolArgs: undefined,
-					currentToolStartedAt: undefined,
-					currentText: undefined,
-					currentReasoning: undefined,
-				});
+				await this.patchTerminalProgress(effect, "cancelled");
 			}
 		}
 		if (outcomeToEmit === undefined || this.isStopped(key, generation)) {
@@ -1197,6 +1170,8 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 
 		// When the submission ended unanswered (abort, turn_limit, model_error, etc.), classify the
 		// run failure first so an aborted or errored run never turns into a validation nudge.
+		let captured: FinishReadOutcome["captured"];
+		let rejection: string | undefined;
 		let providerError: string | undefined;
 		if (settled?.status === "unanswered") {
 			const classified = classifyUnansweredSubmission(settled, liveDoc, entries);
@@ -1214,57 +1189,45 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				};
 			}
 			providerError = classified.message;
-			const outcome = await evaluateAgentTurn({
-				effect: live.effect,
-				sink: { captured: undefined },
-				isCancelled: () => this.isStopped(key, generation),
-				lastAssistantText: () => lastAssistantTextFromEntries(entries),
-				lastAssistantError: () => providerError,
-				checkArtifacts: () => checkEffectArtifacts(live.effect, live.cwd, this.options.schemaRegistry),
+		} else {
+			const finishResult = await readFinishOutcome(entries, live.effect, {
+				...(settled === undefined ? {} : { settled }),
+				...(fromEntryId === undefined ? {} : { fromEntryId }),
+				...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
+				strictFinish: strictFinishOverride ?? live.strictFinish,
 			});
-			if (outcome === undefined) {
+			if (this.isStopped(key, generation)) {
 				return undefined;
 			}
-			return { outcome, progressStats };
-		}
-
-		const finishResult = await readFinishOutcome(entries, live.effect, {
-			...(settled === undefined ? {} : { settled }),
-			...(fromEntryId === undefined ? {} : { fromEntryId }),
-			...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
-			strictFinish: strictFinishOverride ?? live.strictFinish,
-		});
-		if (this.isStopped(key, generation)) {
-			return undefined;
-		}
-
-		if (
-			finishResult.captured === undefined &&
-			finishResult.rejection === undefined &&
-			finishResult.infrastructureError !== undefined
-		) {
-			return {
-				outcome: {
-					kind: "failed",
-					failure: {
-						kind: "runtime",
-						retryable: false,
-						message: `finish tool failed (${finishResult.infrastructureError.code}): ${finishResult.infrastructureError.message}`,
+			if (
+				finishResult.captured === undefined &&
+				finishResult.rejection === undefined &&
+				finishResult.infrastructureError !== undefined
+			) {
+				return {
+					outcome: {
+						kind: "failed",
+						failure: {
+							kind: "runtime",
+							retryable: false,
+							message: `finish tool failed (${finishResult.infrastructureError.code}): ${finishResult.infrastructureError.message}`,
+						},
 					},
-				},
-				progressStats,
-			};
-		}
-
-		if (finishResult.captured === undefined && finishResult.rejection === undefined) {
-			providerError = lastAssistantErrorFromEntries(entries);
+					progressStats,
+				};
+			}
+			captured = finishResult.captured;
+			rejection = finishResult.rejection;
+			if (captured === undefined && rejection === undefined) {
+				providerError = lastAssistantErrorFromEntries(entries);
+			}
 		}
 
 		const outcome = await evaluateAgentTurn({
 			effect: live.effect,
 			sink: {
-				captured: finishResult.captured,
-				...(finishResult.rejection === undefined ? {} : { rejection: finishResult.rejection }),
+				captured,
+				...(rejection === undefined ? {} : { rejection }),
 			},
 			isCancelled: () => this.isStopped(key, generation),
 			lastAssistantText: () => lastAssistantTextFromEntries(entries),
@@ -1367,28 +1330,12 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		progressStats?: SessionProgressPatch,
 	): Promise<void> {
 		if (outcome.kind === "completed") {
-			await this.patchProgress(effect, {
-				...progressStats,
-				status: outcome.event.type === "FAILED" ? "failed" : "completed",
-				completedAt: Date.now(),
-				currentTool: undefined,
-				currentToolArgs: undefined,
-				currentToolStartedAt: undefined,
-				currentText: undefined,
-				currentReasoning: undefined,
-			});
+			await this.patchTerminalProgress(effect, outcome.event.type === "FAILED" ? "failed" : "completed", progressStats);
 			return;
 		}
-		await this.patchProgress(effect, {
+		await this.patchTerminalProgress(effect, "failed", {
 			...progressStats,
-			status: "failed",
-			completedAt: Date.now(),
 			error: outcome.failure.message,
-			currentTool: undefined,
-			currentToolArgs: undefined,
-			currentToolStartedAt: undefined,
-			currentText: undefined,
-			currentReasoning: undefined,
 		});
 	}
 
@@ -1402,28 +1349,11 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			return undefined;
 		}
 		if (this.isCleanHarnessClose(error)) {
-			await this.patchProgress(effect, {
-				status: "cancelled",
-				completedAt: Date.now(),
-				currentTool: undefined,
-				currentToolArgs: undefined,
-				currentToolStartedAt: undefined,
-				currentText: undefined,
-				currentReasoning: undefined,
-			});
+			await this.patchTerminalProgress(effect, "cancelled");
 			return undefined;
 		}
 		const message = errorMessage(error);
-		await this.patchProgress(effect, {
-			status: "failed",
-			completedAt: Date.now(),
-			error: message,
-			currentTool: undefined,
-			currentToolArgs: undefined,
-			currentToolStartedAt: undefined,
-			currentText: undefined,
-			currentReasoning: undefined,
-		});
+		await this.patchTerminalProgress(effect, "failed", { error: message });
 		if (this.isStopped(key, generation)) {
 			return undefined;
 		}
@@ -1431,6 +1361,23 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			kind: "failed",
 			failure: { kind: "runtime", retryable: false, message },
 		};
+	}
+
+	private patchTerminalProgress(
+		effect: AgentEffect,
+		status: "completed" | "failed" | "cancelled",
+		extra?: SessionProgressPatch,
+	): Promise<void> {
+		return this.patchProgress(effect, {
+			...extra,
+			status,
+			completedAt: Date.now(),
+			currentTool: undefined,
+			currentToolArgs: undefined,
+			currentToolStartedAt: undefined,
+			currentText: undefined,
+			currentReasoning: undefined,
+		});
 	}
 
 	private async patchProgress(effect: AgentEffect, patch: SessionProgressPatch): Promise<void> {
@@ -1441,13 +1388,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			.patchSessionProgress(effect.actionUid, effect.id, patch, this.options.branchId)
 			.catch(() => {});
 	}
-}
-
-function isHarnessClosedError(error: unknown): boolean {
-	if (error instanceof SessionFailed) {
-		return false;
-	}
-	return error instanceof Error && (error.message === "Harness is closed" || error.message === "Session is closed");
 }
 
 function lastAssistantTextFromEntries(entries: readonly EntryRecord[]): string | undefined {
@@ -1472,17 +1412,29 @@ export type DurableRunFailureClassification =
 	| Readonly<{ kind: "provider"; message: string }>
 	| Readonly<{ kind: "runtime"; retryable: boolean; message: string }>;
 
+const RUNTIME_RUN_FAILURE_MESSAGES: Record<
+	Exclude<RunFailureReason, "model_error">,
+	(detail: string | undefined) => string
+> = {
+	aborted: (detail) => (detail ? `Durable run was aborted: ${detail}` : "Durable run was aborted"),
+	reset: (detail) =>
+		detail
+			? `Durable conversation was reset before answering: ${detail}`
+			: "Durable conversation was reset before answering",
+	turn_limit: (detail) => (detail ? `Durable run reached turn limit (${detail})` : "Durable run reached turn limit"),
+	no_model: (detail) => (detail ? `No model available: ${detail}` : "No model is configured or available"),
+	faulted: (detail) => (detail ? `Durable run faulted: ${detail}` : "Durable run faulted"),
+	orphaned: (detail) => (detail ? `Durable run was orphaned (${detail})` : "Durable run was orphaned"),
+	interrupted: (detail) => (detail ? `Durable run was interrupted: ${detail}` : "Durable run was interrupted"),
+	restart_limit: (detail) =>
+		detail ? `Durable run exceeded restart limit: ${detail}` : "Durable run exceeded restart limit",
+	nothing_to_answer: (detail) =>
+		detail ? `Durable run had nothing to answer: ${detail}` : "Durable run had nothing to answer",
+};
+
 const RUN_FAILURE_REASONS: ReadonlySet<string> = new Set<RunFailureReason>([
 	"model_error",
-	"no_model",
-	"aborted",
-	"reset",
-	"faulted",
-	"orphaned",
-	"interrupted",
-	"restart_limit",
-	"nothing_to_answer",
-	"turn_limit",
+	...(Object.keys(RUNTIME_RUN_FAILURE_MESSAGES) as Exclude<RunFailureReason, "model_error">[]),
 ]);
 
 function isRunFailureReason(reason: string): reason is RunFailureReason {
@@ -1491,84 +1443,25 @@ function isRunFailureReason(reason: string): reason is RunFailureReason {
 
 /**
  * Classifies a Pi Durable `RunFailure` into a Hyperchart failure category using an exhaustive
- * switch over `RunFailureReason`.
+ * map over `RunFailureReason`.
  */
 export function classifyDurableRunFailure(
 	runFailure: Pick<RunFailure, "reason" | "detail">,
 	fallbackModelError?: string,
 ): DurableRunFailureClassification {
-	const detail = runFailure.detail;
-	switch (runFailure.reason) {
-		case "model_error":
-			return {
-				kind: "provider",
-				message: detail ?? fallbackModelError ?? "Model request failed",
-			};
-		case "aborted":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run was aborted: ${detail}` : "Durable run was aborted",
-			};
-		case "reset":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail
-					? `Durable conversation was reset before answering: ${detail}`
-					: "Durable conversation was reset before answering",
-			};
-		case "turn_limit":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run reached turn limit (${detail})` : "Durable run reached turn limit",
-			};
-		case "no_model":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `No model available: ${detail}` : "No model is configured or available",
-			};
-		case "faulted":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run faulted: ${detail}` : "Durable run faulted",
-			};
-		case "orphaned":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run was orphaned (${detail})` : "Durable run was orphaned",
-			};
-		case "interrupted":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run was interrupted: ${detail}` : "Durable run was interrupted",
-			};
-		case "restart_limit":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run exceeded restart limit: ${detail}` : "Durable run exceeded restart limit",
-			};
-		case "nothing_to_answer":
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: detail ? `Durable run had nothing to answer: ${detail}` : "Durable run had nothing to answer",
-			};
-		default: {
-			const exhaustive: never = runFailure.reason;
-			return {
-				kind: "runtime",
-				retryable: false,
-				message: `Durable run ended with ${String(exhaustive)}`,
-			};
-		}
+	const { reason, detail } = runFailure;
+	if (reason === "model_error") {
+		return {
+			kind: "provider",
+			message: detail ?? fallbackModelError ?? "Model request failed",
+		};
 	}
+	const formatMessage = RUNTIME_RUN_FAILURE_MESSAGES[reason];
+	return {
+		kind: "runtime",
+		retryable: false,
+		message: formatMessage !== undefined ? formatMessage(detail) : `Durable run ended with ${String(reason)}`,
+	};
 }
 
 function classifyUnansweredSubmission(

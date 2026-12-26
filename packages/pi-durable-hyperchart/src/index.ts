@@ -14,11 +14,11 @@ export type {
 export {
 	FINISH_TOOL_NAME,
 	finishableEvents,
-	findCapturedFinishInEntries,
 	HYPERCHART_EXTENSION_NAME,
 	HYPERCHART_FINISH_TOOL_MARKER,
 	HyperchartExtension,
 	HyperchartFinishTool,
+	HyperchartInvocationDoc,
 	isHyperchartFinishTool,
 	markFinishStrict,
 	readFinishOutcome,
@@ -26,11 +26,10 @@ export {
 	validateFinishParams,
 	withSamplingParams,
 } from "./finish.js";
-export type { FinishReadOutcome, ReadFinishOutcomeOptions } from "./finish.js";
+export type { FinishReadOutcome, HyperchartInvocationState, ReadFinishOutcomeOptions } from "./finish.js";
 export {
 	abortOrphanedHyperchartConversations,
 	durableSessionKey,
-	HyperchartInvocationDoc,
 	HyperchartSessionsDoc,
 	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
@@ -40,7 +39,6 @@ export {
 	writeHyperchartInvocationInTx,
 } from "./sessions.js";
 export type {
-	HyperchartInvocationState,
 	HyperchartSessionsState,
 	StandaloneDurableHarness,
 	StandaloneDurableHarnessOptions,

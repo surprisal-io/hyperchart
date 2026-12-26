@@ -56,7 +56,6 @@ import {
 	abortOrphanedHyperchartConversations,
 	classifyDurableRunFailure,
 	durableSessionKey,
-	findCapturedFinishInEntries,
 	HyperchartExtension,
 	HyperchartInvocationDoc,
 	HyperchartSessionsDoc,
@@ -2223,7 +2222,7 @@ describe("PiDurableAgentExecutor", () => {
 
 			// Immediately after turn 1, finish is after the latest UserEntry -> recoverable.
 			const entriesAfterFirst = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
-			expect(await findCapturedFinishInEntries(entriesAfterFirst, effect)).toEqual({ type: "FIRST" });
+			expect((await readFinishOutcome(entriesAfterFirst, effect)).captured).toEqual({ type: "FIRST" });
 
 			// Append a new UserEntry (simulating a reused conversation crashing before assistant replies).
 			await conv.commit(async (tx) => {
@@ -2233,7 +2232,7 @@ describe("PiDurableAgentExecutor", () => {
 			}, BACKGROUND_CONTEXT);
 
 			const entriesAfterNewUser = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
-			expect(await findCapturedFinishInEntries(entriesAfterNewUser, effect)).toBeUndefined();
+			expect((await readFinishOutcome(entriesAfterNewUser, effect)).captured).toBeUndefined();
 
 			// Re-running the executor on the same durable key for a new turn must NOT recover stale FIRST; it must call the model.
 			const secondOutcome = await new Promise((resolve) =>
@@ -2245,7 +2244,7 @@ describe("PiDurableAgentExecutor", () => {
 			// After reset (ResetEntry), earlier finish must also not be recovered.
 			await conv.reset(undefined, BACKGROUND_CONTEXT);
 			const entriesAfterReset = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
-			expect(await findCapturedFinishInEntries(entriesAfterReset, effect)).toBeUndefined();
+			expect((await readFinishOutcome(entriesAfterReset, effect)).captured).toBeUndefined();
 		} finally {
 			await executor.dispose();
 		}
@@ -2990,7 +2989,7 @@ describe("PiDurableAgentExecutor", () => {
 			// Wait until finish's ToolResultEntry is actually committed in storage while slow_sibling keeps running.
 			while (true) {
 				const entries = await readAllConversationEntries(preConv, BACKGROUND_CONTEXT);
-				if ((await findCapturedFinishInEntries(entries, effect)) !== undefined) {
+				if ((await readFinishOutcome(entries, effect)).captured !== undefined) {
 					break;
 				}
 				await new Promise((resolve) => setTimeout(resolve, 5));

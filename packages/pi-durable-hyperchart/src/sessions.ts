@@ -3,6 +3,7 @@ import { copyJson } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	createRegistry,
+	defineDoc,
 	Harness,
 	MemoryStorage,
 	type Conversation,
@@ -19,16 +20,24 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { HyperchartExtension } from "./finish.js";
-import {
-	HyperchartInvocationDoc,
-	HyperchartSessionsDoc,
-	type HyperchartInvocationState,
-	type HyperchartSessionsState,
-} from "./sessions_doc.js";
+import { HyperchartExtension, HyperchartInvocationDoc, type HyperchartInvocationState } from "./finish.js";
 
-export { HyperchartInvocationDoc, HyperchartSessionsDoc };
-export type { HyperchartInvocationState, HyperchartSessionsState };
+export type HyperchartSessionsState = {
+	/** Maps Hyperchart durable session key (`durableSessionKey(branchId, sessionId)`) to Pi Durable ConversationId. */
+	conversations: Record<string, ConversationId>;
+};
+
+/**
+ * Session-scoped Pi Durable document that durably links Hyperchart invocation session keys to
+ * their Pi Durable `ConversationId` so process restarts resume the exact conversation.
+ */
+export const HyperchartSessionsDoc = defineDoc<HyperchartSessionsState>({
+	kind: "hyperchart.sessions",
+	version: 1,
+	scope: "session",
+	initial: () => ({ conversations: {} }),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
+});
 
 /**
  * Branch-scoped durable session key used in `HyperchartSessionsDoc` so forked branches never

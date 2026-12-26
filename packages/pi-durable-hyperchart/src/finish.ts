@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
 	AssistantEntry,
+	defineDoc,
 	defineExtension,
 	defineTask,
 	defineTool,
@@ -22,6 +23,7 @@ import {
 	type EntryId,
 	type EntryRecord,
 	type Extension,
+	type JsonObject,
 	type SettledSubmissionRecord,
 	type ToolDiagnostic,
 	type ToolRegistration,
@@ -37,9 +39,41 @@ import {
 	validateFinishParams,
 	type FinishParams,
 } from "@surprisal/hyperchart/runtime";
-import { HyperchartInvocationDoc } from "./sessions_doc.js";
 
 export { finishableEvents, validateFinishParams };
+
+export type HyperchartInvocationState = {
+	/** Exact JSON Schema injected into the static `finish` tool for this invocation via `beforeRequest`. */
+	finishSchema?: JsonObject;
+	/** Marks the `finish` function `strict: true` in `beforeProviderRequest`. */
+	strictFinish?: boolean;
+	/** Provider sampling parameters merged onto the request body in `beforeProviderRequest`. */
+	samplingParams?: Record<string, JsonValue>;
+	/** Active Hyperchart invocation session ID (`effect.sessionId`), readable by static stage tools. */
+	invocationId?: string;
+	/** Active Hyperchart action UID, readable by static stage tools. */
+	actionUid?: {
+		chart: string;
+		state: string;
+		action: string;
+	};
+};
+
+/**
+ * Conversation-scoped Pi Durable document carrying the active Hyperchart invocation's JSON config.
+ *
+ * Uses `fork: "initial"` so forked or child conversations start empty (`finishSchema === undefined`)
+ * and never inherit `finish` or Hyperchart provider hooks.
+ */
+export const HyperchartInvocationDoc = defineDoc<HyperchartInvocationState>({
+	kind: "hyperchart.invocation",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({}),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+});
 
 export const FINISH_TOOL_NAME = "finish";
 
@@ -469,19 +503,6 @@ export async function readFinishOutcome(
 		return { infrastructureError: firstInfraError };
 	}
 	return {};
-}
-
-/**
- * Convenience helper that recovers a valid `finish` event recorded after the latest user input /
- * reset in a restored Pi Durable conversation.
- */
-export async function findCapturedFinishInEntries(
-	entries: readonly EntryRecord[],
-	effect: AgentEffect,
-	registry?: SchemaRegistry,
-): Promise<ChartEvent | undefined> {
-	const outcome = await readFinishOutcome(entries, effect, registry === undefined ? {} : { schemaRegistry: registry });
-	return outcome.captured;
 }
 
 function selectFinishScanWindow(
