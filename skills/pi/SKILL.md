@@ -91,7 +91,7 @@ These files ship inside the Pi package. Prefer them over network documentation s
 
 ### Best practice: typed artifacts first
 
-Put every substantial or reusable result in a declared artifact by default. Give JSON artifacts a Zod shape, mirror them in the `Files` registry passed to `refs()`, and pass them downstream with `artifactOf()` or `joinArtifactOf()`. Reserve `reply` for small routing data that belongs in a completion event.
+Put every substantial or reusable result in a declared artifact by default. Give JSON artifacts a Zod shape, mirror them in the `Files` registry passed to `refs()`, and pass them downstream with `artifactOf()` or `joinArtifactOf()`. To fan out over a collection in a JSON artifact, use `map({ over: artifactOf(state, { artifact, select }) })` instead of copying it into a `reply`. Reserve `reply` for small routing data that belongs in a completion event.
 
 This catches different failures at the right boundary:
 

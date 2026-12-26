@@ -294,6 +294,16 @@ A `gate()` payload may contain `artifactOf()` leaves. Synchronous machine code s
 
 Gates without artifact leaves keep the previous single-step append and record shape. The leaf values are durable facts of `gate/opened`: projection, `explainReplay()`, the inspector, and host adapters take them from the record and never read the artifact store. `explainReplay()` re-renders every non-artifact part of the payload exactly as before and compares `payloadArtifacts` against the leaf positions of the current chart and the pins accepted in the replayed ancestry; a different producer, artifact, selector, or pin reports `gate_contract_changed`. Projection checkpoints accept the optional field without a projector version change because existing records are unaffected.
 
+### Artifact content in map fan-out
+
+A map with `over: artifactOf(...)` uses the same read before it spawns:
+
+1. While the map is active and has no `spawned` fact for this visit, the machine binds the ref to the producer's accepted occurrence pin and emits a `map_over` effect. The effect id contains the pin hash. A producer without an accepted pinned completion fails closed.
+2. The runtime reads, verifies, validates, and selects exactly as for a gate payload, then answers with a `map_over` event. A failure appends `failure_intent` for the map path.
+3. The machine accepts the answer only when its effect id still names the current pin. If the pin moved, that id is no longer due: the late answer is ignored and the new pin is read. Otherwise the machine appends `spawned`.
+
+The `spawned` record has the same shape as for any other `over`, so existing journals, checkpoints, and rewind targets are unaffected. Replay, projection, and the inspector take the instances from the fact and never read the artifact store. As with `over: result(...)`, a later change of the source or of the chart's `over` does not make an existing `spawned` fact stale. A restart before the fact is written reads the snapshot again. The items are copied into the journal; keep large per-item bodies in files.
+
 A fork at a pending or rejected guarded completion must produce a fresh branch-local completion before it can accept the result. Foreign provisional validation is rejected before invoking the guard; inherited rejection feedback requests local artifacts. The declared `onReject` resume/restart policy and retry budget apply normally, including fail-closed exhaustion at `retries: 0`. Projection rejects a foreign positive verdict rather than pairing its result with older accepted bytes. No retry budget or invocation identity is reset implicitly.
 
 ## Saved artifact references

@@ -668,14 +668,14 @@ function stateFromAst(
 		};
 	}
 	if (state.kind === "map") {
-		const refs = [inputRefInfo(state.over)];
+		const { over } = state;
+		const refs = [isArtifactOfAst(over) ? artifactReadRefInfo(over) : inputRefInfo(over)];
 		const inputs = inputDefinitions(state.input);
-		const overSchema =
-			state.over.kind === "arg" ? ast.args?.[state.over.name]?.schema?.schema : inputRefSchema(state.over, ast, path);
+		const overSchema = mapOverSchema(over, ast, path);
 		return {
 			id: path,
 			kind: "map",
-			over: inputRefPreview(state.over),
+			over: isArtifactOfAst(over) ? artifactRefPreview(over) : inputRefPreview(over),
 			...(overSchema === undefined ? {} : { overSchema }),
 			refs,
 			...(inputs === undefined ? {} : { inputs }),
@@ -951,6 +951,14 @@ function actorForInspectState(
 		}
 	}
 	return undefined;
+}
+
+function mapOverSchema(over: InputRef | ArtifactOfAst, ast: ChartAst, statePath: string): JsonSchema | undefined {
+	if (isArtifactOfAst(over)) {
+		const shape = referencedArtifacts([over], ast)[0]?.shape;
+		return shape === undefined ? undefined : jsonSchemaAtPath(shape, over.select);
+	}
+	return over.kind === "arg" ? ast.args?.[over.name]?.schema?.schema : inputRefSchema(over, ast, statePath);
 }
 
 function inputRefSchema(ref: InputRef, ast: ChartAst, statePath: string): JsonSchema | undefined {
