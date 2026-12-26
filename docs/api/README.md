@@ -12,6 +12,7 @@ This is the canonical reference for the three published packages. Task guides ex
 | `@surprisal/hyperchart/runner` | Runner, branch, rewind, and user-interaction controls in [Runtime API](runtime.md) |
 | `@surprisal/hyperchart/host` | [Host API](host.md) |
 | `@surprisal/hyperchart/inspect` and `/sessions` | [Hosting API](hosting.md) |
+| `@surprisal/hyperchart/projection` and its commands | [Projection API](projection.md) |
 | `@surprisal/pi-hyperchart`, `/command`, `/pi-host`, and Pi tools | [Pi API](pi.md) |
 | `@surprisal/claude-hyperchart` and the Claude Code plugin surfaces | [Claude Code plugin](../claude-code.md) |
 | `@surprisal/hyperchart/react`, `/react/styles.css`, `@surprisal/pi-hyperchart/react`, and `/react/styles.css` | [React API](react.md) |
@@ -28,6 +29,7 @@ The supported package entry points are:
 @surprisal/hyperchart/runner
 @surprisal/hyperchart/inspect
 @surprisal/hyperchart/sessions
+@surprisal/hyperchart/projection
 @surprisal/hyperchart/package.json
 @surprisal/pi-hyperchart
 @surprisal/pi-hyperchart/command

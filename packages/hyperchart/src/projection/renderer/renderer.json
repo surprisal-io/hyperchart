@@ -1,0 +1,20 @@
+{
+	"format": "projections.renderer",
+	"version": 0,
+	"name": "hyperchart-inspector",
+	"title": "Hyperchart Inspector",
+	"handles": [],
+	"comparisonModes": ["diff", "side-by-side"],
+	"nouns": {
+		"chart": { "singular": "chart", "plural": "charts" },
+		"state": { "singular": "state", "plural": "states" },
+		"actor": { "singular": "actor", "plural": "actors" },
+		"agent": {
+			"singular": "agent definition",
+			"plural": "agent definitions"
+		},
+		"script": { "singular": "script", "plural": "scripts" },
+		"transition": { "singular": "transition", "plural": "transitions" },
+		"contains": false
+	}
+}

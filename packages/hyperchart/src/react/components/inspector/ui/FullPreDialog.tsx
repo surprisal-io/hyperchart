@@ -7,12 +7,17 @@ import { HighlightedBlock } from "./HighlightedBlock.js";
 
 export function FullPreDialog({
 	children,
+	title = "Full content",
+	toolbar,
 	language,
 	onClose,
 	wrapLongLines = false,
 	renderContent,
 }: {
 	children: string;
+	title?: string;
+	/** Controls of the content, kept in the header while it scrolls. */
+	toolbar?: React.ReactNode;
 	language?: string | undefined;
 	onClose: () => void;
 	wrapLongLines?: boolean;
@@ -46,9 +51,10 @@ export function FullPreDialog({
 					aria-labelledby={titleId}
 				>
 					<div className="flex items-center justify-between gap-3 border-b border-[var(--border-primary)] px-4 py-3">
-						<div id={titleId} className="text-sm font-semibold text-[var(--text-primary)]">
-							Full content
+						<div id={titleId} className="min-w-0 flex-1 break-words text-sm font-semibold text-[var(--text-primary)]">
+							{title}
 						</div>
+						{toolbar}
 						<button
 							ref={closeButtonRef}
 							type="button"
