@@ -298,8 +298,8 @@ Gates without artifact leaves keep the previous single-step append and record sh
 
 A map with `over: artifactOf(...)` uses the same read before it spawns:
 
-1. While the map is active and has no `spawned` fact for this visit, the machine binds the ref to the producer's accepted occurrence pin and emits a `map_over` effect. The effect id contains the pin hash. A producer without an accepted pinned completion fails closed.
-2. The runtime reads, verifies, validates, and selects exactly as for a gate payload, then answers with a `map_over` event. A failure appends `failure_intent` for the map path.
+1. While the map is active and has no `spawned` fact for this visit, the machine binds the ref to the producer's accepted occurrence pin and emits a `map_over_artifact` effect. The effect id contains the pin hash. A producer without an accepted pinned completion fails closed.
+2. The runtime reads, verifies, validates, and selects exactly as for a gate payload, then answers with a `map_over_artifact` event. A failure appends `failure_intent` for the map path.
 3. The machine accepts the answer only when its effect id still names the current pin. If the pin moved, that id is no longer due: the late answer is ignored and the new pin is read. Otherwise the machine appends `spawned`.
 
 The `spawned` record has the same shape as for any other `over`, so existing journals, checkpoints, and rewind targets are unaffected. Replay, projection, and the inspector take the instances from the fact and never read the artifact store. As with `over: result(...)`, a later change of the source or of the chart's `over` does not make an existing `spawned` fact stale. A restart before the fact is written reads the snapshot again. The items are copied into the journal; keep large per-item bodies in files.

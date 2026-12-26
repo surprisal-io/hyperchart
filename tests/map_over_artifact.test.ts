@@ -25,7 +25,7 @@ import {
 	type DurableRecordDraft,
 	type MachineEvent,
 	type MachineOutput,
-	type MapOverEffect,
+	type MapOverArtifactEffect,
 	type StateCst,
 } from "../packages/hyperchart/src/index.js";
 import { createMachine, createMachineOutput, stepMachine } from "../packages/hyperchart/src/core/machine.js";
@@ -172,7 +172,7 @@ async function historyBeforeSpawn(ast: ChartAst) {
 
 const effectsOf = (output: MachineOutput) => (output.kind === "effect" ? output.effects : []);
 const readsOf = (output: MachineOutput) =>
-	effectsOf(output).filter((effect): effect is MapOverEffect => effect.kind === "map_over");
+	effectsOf(output).filter((effect): effect is MapOverArtifactEffect => effect.kind === "map_over_artifact");
 const spawnDraftsOf = (output: MachineOutput) =>
 	effectsOf(output).flatMap((effect) =>
 		effect.kind === "durable_records"
@@ -180,11 +180,11 @@ const spawnDraftsOf = (output: MachineOutput) =>
 			: [],
 	);
 
-function onlyRead(output: MachineOutput): MapOverEffect {
+function onlyRead(output: MachineOutput): MapOverArtifactEffect {
 	const reads = readsOf(output);
 	const read = reads[0];
 	if (read === undefined || reads.length !== 1) {
-		throw new Error(`expected one map_over read, got ${reads.length}`);
+		throw new Error(`expected one map_over_artifact read, got ${reads.length}`);
 	}
 	return read;
 }
@@ -521,8 +521,8 @@ describe("map over artifactOf(): execution", () => {
 			map: "screen",
 			artifact: { name: "batch", sourceState: "generate", select: "candidates", snapshot: pin },
 		});
-		const answer = (effect: MapOverEffect, ids: readonly string[]): MachineEvent => ({
-			kind: "map_over",
+		const answer = (effect: MapOverArtifactEffect, ids: readonly string[]): MachineEvent => ({
+			kind: "map_over_artifact",
 			effectId: effect.id,
 			outcome: { kind: "resolved", value: ids.map((id) => ({ id })) },
 		});
@@ -543,7 +543,11 @@ describe("map over artifactOf(): execution", () => {
 		expect(effectsOf(stepMachine(machine, answer(reread, ["current"])))).toEqual([]);
 		expect(
 			effectsOf(
-				stepMachine(machine, { kind: "map_over", effectId: read.id, outcome: { kind: "failed", error: "gone" } }),
+				stepMachine(machine, {
+					kind: "map_over_artifact",
+					effectId: read.id,
+					outcome: { kind: "failed", error: "gone" },
+				}),
 			),
 		).toEqual([]);
 
@@ -565,7 +569,7 @@ describe("map over artifactOf(): execution", () => {
 		const machine = createMachine(ast, projectBranch(createBranchProjection(ast), ast, beforeSpawn));
 		const read = onlyRead(createMachineOutput(machine, []));
 		const failed = stepMachine(machine, {
-			kind: "map_over",
+			kind: "map_over_artifact",
 			effectId: read.id,
 			outcome: { kind: "failed", error: "boom", failureKind: "validation" },
 		});

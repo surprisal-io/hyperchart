@@ -253,12 +253,13 @@ export class ChartRuntime implements Runtime {
 							),
 						);
 						break;
-					case "map_over":
+					case "map_over_artifact":
 						this.track(
 							this.readArtifactContent(effect.artifact, `Map ${effect.map} over`).then(
-								(value) => this.send({ kind: "map_over", effectId: effect.id, outcome: { kind: "resolved", value } }),
+								(value) =>
+									this.send({ kind: "map_over_artifact", effectId: effect.id, outcome: { kind: "resolved", value } }),
 								(error: unknown) =>
-									this.send({ kind: "map_over", effectId: effect.id, outcome: artifactContentFailure(error) }),
+									this.send({ kind: "map_over_artifact", effectId: effect.id, outcome: artifactContentFailure(error) }),
 							),
 						);
 						break;

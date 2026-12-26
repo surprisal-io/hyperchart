@@ -105,7 +105,7 @@ export type MachineState = {
 	// same invoke/run/validation/feedback twice; starts empty on restart, so unfinished work
 	// re-runs.
 	dispatched: Set<EffectId>;
-	// Artifact content answered for a map_over effect, held until its spawned fact is projected.
+	// Artifact content answered for a map_over_artifact effect, held until its spawned fact is projected.
 	// A machine-lifetime view: a restart before that fact reads the snapshot again.
 	mapOverValues: Map<EffectId, JsonValue>;
 	// Invoke seqIds committed during this machine lifetime (never populated for actions restored
@@ -247,11 +247,11 @@ export type GatePayloadEffect = Readonly<{
 }>;
 
 // Before a map over artifactOf() can spawn, the runtime reads the pinned snapshot, validates it
-// against the declared shape, applies `select`, and answers with a `map_over` event. The machine
+// against the declared shape, applies `select`, and answers with a `map_over_artifact` event. The machine
 // then appends the spawned fact with the content. The id names the pin, so a moved pin is a new
 // effect and an answer for the old one is ignored.
-export type MapOverEffect = Readonly<{
-	kind: "map_over";
+export type MapOverArtifactEffect = Readonly<{
+	kind: "map_over_artifact";
 	id: EffectId;
 	/** Concrete path of the map waiting to spawn. */
 	map: StatePath;
@@ -472,7 +472,7 @@ export type RestoreEffect = Readonly<{
 export type Effect =
 	| ActionEffect
 	| GatePayloadEffect
-	| MapOverEffect
+	| MapOverArtifactEffect
 	| DurableRecordsEffect
 	| ActorEffect
 	| ValidateEffect
@@ -579,9 +579,9 @@ export type GatePayloadMachineEvent = Readonly<{
 		| ArtifactContentFailure;
 }>;
 
-// The runtime's answer to a map_over effect: the (selected) content of the pin the effect names.
-export type MapOverMachineEvent = Readonly<{
-	kind: "map_over";
+// The runtime's answer to a map_over_artifact effect: the (selected) content of the pin the effect names.
+export type MapOverArtifactMachineEvent = Readonly<{
+	kind: "map_over_artifact";
 	effectId: EffectId;
 	outcome: Readonly<{ kind: "resolved"; value: JsonValue }> | ArtifactContentFailure;
 }>;
@@ -608,7 +608,7 @@ export type MachineEvent =
 	| ActorEffectMachineEvent
 	| CompletionEffectMachineEvent
 	| GatePayloadMachineEvent
-	| MapOverMachineEvent
+	| MapOverArtifactMachineEvent
 	| UserGateMachineEvent;
 
 export type MachineOutput = MachineOutputEffect | MachineOutputFinal | MachineOutputError;
@@ -1767,9 +1767,10 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			assert(draft !== undefined, `Gate payload read for non-gate state ${pending.actionUid.state}`);
 			return createMachineOutput(state, [{ kind: "append", id: gateOpenEffectId(pending), records: [draft] }]);
 		}
-		case "map_over": {
+		case "map_over_artifact": {
 			const waiting = mapsAwaitingSpawn(state).find(
-				({ leaf, node }) => isArtifactOfAst(node.over) && mapOverEffect(state, leaf, node.over).id === event.effectId,
+				({ leaf, node }) =>
+					isArtifactOfAst(node.over) && mapOverArtifactEffect(state, leaf, node.over).id === event.effectId,
 			);
 			// The map was left, already spawned, or its accepted pin moved: a stale read is ignored.
 			if (waiting === undefined) {
@@ -2366,14 +2367,14 @@ function dueInvokes(state: MachineState): ActionUID[] {
 // A bare map leaf is a placeholder awaiting its fan-out: resolve `over` from the same facts
 // templates render from and pin the keys and items as a spawned fact. Replay reads the fact and
 // never re-resolves — the instances are frozen at birth. An artifactOf() source is read by the
-// runtime first (map_over); the spawn becomes due once that content is known.
-function dueSpawns(state: MachineState): (RecordAppend | MapOverEffect)[] {
-	const due: (RecordAppend | MapOverEffect)[] = [];
+// runtime first (map_over_artifact); the spawn becomes due once that content is known.
+function dueSpawns(state: MachineState): (RecordAppend | MapOverArtifactEffect)[] {
+	const due: (RecordAppend | MapOverArtifactEffect)[] = [];
 	const usedValues = new Set<EffectId>();
 	for (const { leaf, node } of mapsAwaitingSpawn(state)) {
 		let over: unknown;
 		if (isArtifactOfAst(node.over)) {
-			const read = mapOverEffect(state, leaf, node.over);
+			const read = mapOverArtifactEffect(state, leaf, node.over);
 			if (!state.mapOverValues.has(read.id)) {
 				due.push(read);
 				continue;
@@ -2413,9 +2414,9 @@ function mapsAwaitingSpawn(state: MachineState): Array<{ leaf: StatePath; node: 
 	});
 }
 
-function mapOverEffect(state: MachineState, leaf: StatePath, over: ArtifactOfAst): MapOverEffect {
+function mapOverArtifactEffect(state: MachineState, leaf: StatePath, over: ArtifactOfAst): MapOverArtifactEffect {
 	const artifact = artifactContentRead(state, over, leaf, `Map ${leaf}`);
-	return { kind: "map_over", id: `map:over:${leaf}:${artifact.snapshot.hash}`, map: leaf, artifact };
+	return { kind: "map_over_artifact", id: `map:over:${leaf}:${artifact.snapshot.hash}`, map: leaf, artifact };
 }
 
 function ownerOccurrencesForActor(
