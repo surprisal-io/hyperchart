@@ -215,7 +215,7 @@ const charts = diffCharts(beforeExtraction, afterExtraction, true);
 
 function ProjectionDiffHarness({
 	initialMode = "diff",
-	initialSelected = `state:${CHART_KEY}:draft`,
+	initialSelected = `state:${CHART_KEY}/draft`,
 	colorMode = "dark",
 }: {
 	initialMode?: ComparisonMode;
@@ -264,21 +264,23 @@ export const SideBySideLight: Story = {
 	},
 };
 
-/** State whose action script changed, showing the syntax-highlighted code diff. */
+/** State whose action script changed, with the syntax-highlighted code diff dialog open. */
 export const ScriptCodeDiff: Story = {
 	args: {
-		initialSelected: `state:${CHART_KEY}:publish`,
+		initialSelected: `state:${CHART_KEY}/publish`,
 	},
 	play: async ({ canvasElement }) => {
-		const page = within(canvasElement);
-		await expect(await page.findByText(/publish\.mjs/)).toBeVisible();
+		const page = within(canvasElement.ownerDocument.body);
+		const btn = await page.findByRole("button", { name: /publish\.mjs\s*·\s*publishBatch/ });
+		await userEvent.click(btn);
+		await expect(await page.findByRole("dialog", { name: /publishBatch/ })).toBeVisible();
 	},
 };
 
 /** Double-clicking an added map container drills into its nested states. */
 export const MapDrillDown: Story = {
 	args: {
-		initialSelected: `state:${CHART_KEY}:reviews`,
+		initialSelected: `state:${CHART_KEY}/reviews`,
 	},
 	play: async ({ canvasElement }) => {
 		const page = within(canvasElement);
