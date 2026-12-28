@@ -19,6 +19,7 @@ import type {
 	BranchMetadata,
 	DurableLogRecord,
 	DurableRecordDraft,
+	SeedEmit,
 } from "../core/durable_events.js";
 import type { SchemaRegistry } from "../core/schema_registry.js";
 import { ChartRuntime } from "../runtime/generic/chart_runtime.js";
@@ -81,6 +82,8 @@ export type RunnerCommonConfig = {
 	workDir: string;
 	attemptId?: string;
 	args?: Record<string, unknown>;
+	/** Run-level domain events seeded once into a fresh journal alongside `args`. */
+	initialEmits?: readonly SeedEmit[];
 	defaultModel?: string;
 	modelRoles?: Record<string, string>;
 	toolsets?: Record<string, string[]>;
@@ -1428,7 +1431,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			if (!this.isRunnable(entry) || entry.runtime === undefined || entry.semantic === undefined) {
 				return;
 			}
-			const state = await start(entry.runtime, entry.semantic, this.config.args);
+			const state = await start(entry.runtime, entry.semantic, this.config.args, this.config.initialEmits);
 			if (!this.isRunnable(entry)) {
 				return;
 			}

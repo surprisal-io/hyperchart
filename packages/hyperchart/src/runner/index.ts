@@ -72,6 +72,7 @@ export {
 	runnerBranchIds,
 	runHyperchartRunner,
 } from "./runner_main.js";
+export type { SeedEmit } from "../core/durable_events.js";
 export type {
 	BranchFailure,
 	BranchFailureKind,

@@ -423,12 +423,16 @@ function brokenRecordFor(
 	};
 	if (record.type !== "state_action") {
 		if (record.type === "user_interaction" || record.type === "gate" || record.type === "emit") {
-			const pending = projection.pendingActions.find((entry) => sameActionUid(entry.actionUid, record.actionUid));
-			return {
-				...base,
-				state: record.actionUid.state,
-				...(pending === undefined ? {} : { invokeSeqId: pending.invokeSeqId }),
-			};
+			const actionUid = record.actionUid;
+			if (actionUid !== undefined) {
+				const pending = projection.pendingActions.find((entry) => sameActionUid(entry.actionUid, actionUid));
+				return {
+					...base,
+					state: actionUid.state,
+					...(pending === undefined ? {} : { invokeSeqId: pending.invokeSeqId }),
+				};
+			}
+			return base;
 		}
 		if (record.type === "spawned") {
 			return { ...base, state: record.path };

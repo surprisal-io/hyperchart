@@ -2001,7 +2001,11 @@ function runtimeVisitHistories(
 		projectBranch(replay, ast, [record]);
 		closeExitedVisits(histories, pendingBefore, replay.pendingActions, record);
 		if (record.type === "emit") {
-			if (!skippedRecords.has(record) && acceptedEmitTarget?.actionKey === actionUidKey(record.actionUid)) {
+			if (
+				!skippedRecords.has(record) &&
+				record.actionUid !== undefined &&
+				acceptedEmitTarget?.actionKey === actionUidKey(record.actionUid)
+			) {
 				acceptedEmitTarget.visit.emits = [
 					...(acceptedEmitTarget.visit.emits ?? []),
 					{ seqId: record.seqId, event: record.event, payload: record.payload },

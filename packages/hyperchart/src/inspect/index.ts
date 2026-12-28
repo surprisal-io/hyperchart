@@ -1,6 +1,6 @@
 export { hyperchartRunFromRunId, hyperchartRunOverviewFromRunId, readBranchExecutionOverview } from "./run_inspect.js";
 export { createRunInspectorDataSource } from "./run_history.js";
-export type { BranchExecutionOverview } from "../execution/branch_execution.js";
+export type { BranchExecutionOverview, MapProgressSummary } from "../execution/branch_execution.js";
 export type {
 	HyperchartRunFromRunIdBaseOptions,
 	HyperchartRunFromRunIdOptions,

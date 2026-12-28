@@ -260,10 +260,17 @@ export type GateLog = GateOpenedLog | GateResolvedLog;
 export type OpenedGateLog = UserInteractionOpenedLog | GateOpenedLog;
 export type ResolvedGateLog = UserInteractionResolvedLog | GateResolvedLog;
 
-/** Stable typed domain event published by an accepted chart action. */
+/** Run-level domain event seeded into a fresh journal before the first machine step. */
+export type SeedEmit = Readonly<{
+	event: string;
+	payload: JsonValue;
+}>;
+
+/** Stable typed domain event published by an accepted chart action, or seeded at run launch. */
 export type EmitLog = {
 	type: "emit";
-	actionUid: ActionUID;
+	/** Absent on run-level seed emits recorded at launch before any state action runs. */
+	actionUid?: ActionUID;
 	event: string;
 	payload: JsonValue;
 } & SessionParams;

@@ -1,6 +1,7 @@
 import type { Runtime } from "../runtime/runtime.js";
 import { concatAsyncIterables } from "../utils/index.js";
 import { stepMachine, type MachineState, type MachineEvent } from "../core/machine.js";
+import type { DurableRecordDraft, SeedEmit } from "../core/durable_events.js";
 import type { ChartAst } from "../core/types.js";
 
 export interface ExecutionSession {
@@ -14,10 +15,22 @@ export async function start(
 	runtime: Runtime,
 	execution: ExecutionSession,
 	args?: Readonly<Record<string, unknown>>,
+	initialEmits?: readonly SeedEmit[],
 ): Promise<MachineState> {
-	const launchArgs = execution.isFresh() ? withDeclaredArgDefaults(execution.ast, args) : undefined;
-	if (launchArgs !== undefined) {
-		await runtime.runEffects([{ kind: "durable_records", id: "args", records: [{ type: "args", args: launchArgs }] }]);
+	if (execution.isFresh()) {
+		const seedRecords: DurableRecordDraft[] = [];
+		const launchArgs = withDeclaredArgDefaults(execution.ast, args);
+		if (launchArgs !== undefined) {
+			seedRecords.push({ type: "args", args: launchArgs });
+		}
+		if (initialEmits !== undefined) {
+			for (const seed of initialEmits) {
+				seedRecords.push({ type: "emit", event: seed.event, payload: seed.payload });
+			}
+		}
+		if (seedRecords.length > 0) {
+			await runtime.runEffects([{ kind: "durable_records", id: "args", records: seedRecords }]);
+		}
 	}
 	return loop(runtime, execution);
 }

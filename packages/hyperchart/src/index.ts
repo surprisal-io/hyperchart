@@ -292,6 +292,7 @@ export type {
 	AgentRecoveryScope,
 	FailureIntentLog,
 	EmitLog,
+	SeedEmit,
 	GateLog,
 	GateOpenedLog,
 	GatePayloadArtifactProvenance,

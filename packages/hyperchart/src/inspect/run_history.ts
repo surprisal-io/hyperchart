@@ -347,7 +347,9 @@ function incompatibleStateVisitToHost(item: StateVisitHistoryItem, broken: Repla
 			? recordedCompletion.event
 			: undefined;
 	const recordedEmits = item.records.flatMap((record) =>
-		record.type === "emit" && actionUidKey(record.actionUid) === actionUidKey(item.invoke.actionUid)
+		record.type === "emit" &&
+		record.actionUid !== undefined &&
+		actionUidKey(record.actionUid) === actionUidKey(item.invoke.actionUid)
 			? [{ seqId: record.seqId, event: record.event, payload: record.payload }]
 			: [],
 	);

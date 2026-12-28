@@ -8,6 +8,7 @@ import type {
 } from "../core/durable_events.js";
 import type { SchemaRegistryLike } from "../core/schema_registry.js";
 import { createMachine, type MachineState } from "../core/machine.js";
+import { canonicalMapKeys, instancePathFor, nodeAt, underScope } from "../core/paths.js";
 import {
 	createBranchProjection,
 	isFinalState,
@@ -42,15 +43,54 @@ import {
 } from "./run_outcome.js";
 import { renderTerminalNotificationPayload, type TerminalNotificationPayload } from "./terminal_notification.js";
 
+export type MapProgressSummary = Readonly<{
+	total: number;
+	queued: number;
+	active: number;
+	completed: number;
+}>;
+
 export type BranchExecutionOverview = Readonly<{
 	activeLeaves: readonly string[];
 	spawns: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+	mapProgress: Readonly<Record<string, MapProgressSummary>>;
 	pendingActions: BranchProjection["pendingActions"];
 	results: Readonly<Record<string, unknown>>;
 	args?: Readonly<Record<string, unknown>>;
 	final: boolean;
 	failedTerminal: boolean;
 }>;
+
+function computeMapProgress(
+	ast: ChartAst,
+	projection: BranchProjection,
+): Readonly<Record<string, MapProgressSummary>> {
+	const progress: Record<string, MapProgressSummary> = {};
+	for (const [mapPath, instances] of Object.entries(projection.spawns)) {
+		const keys = canonicalMapKeys(instances);
+		const queuedKeys = new Set(projection.queuedMapInstances[mapPath] ?? []);
+		let active = 0;
+		for (const key of keys) {
+			if (queuedKeys.has(key)) {
+				continue;
+			}
+			const prefix = instancePathFor(mapPath, key);
+			const leaves = projection.activeLeaves.filter((leaf) => underScope(leaf, prefix));
+			if (leaves.length > 0 && !leaves.every((leaf) => nodeAt(ast, leaf)?.kind === "final")) {
+				active += 1;
+			}
+		}
+		const total = keys.length;
+		const queued = queuedKeys.size;
+		progress[mapPath] = {
+			total,
+			queued,
+			active,
+			completed: Math.max(0, total - queued - active),
+		};
+	}
+	return progress;
+}
 
 /** Execution-owned state for one immutable branch lineage. Runtime sees only its generic commit callback. */
 export class BranchExecution {
@@ -174,6 +214,7 @@ export class BranchExecution {
 		return {
 			activeLeaves: [...this.projection.activeLeaves],
 			spawns: structuredClone(this.projection.spawns),
+			mapProgress: computeMapProgress(this.ast, this.projection),
 			pendingActions: structuredClone(this.projection.pendingActions),
 			results: structuredClone(this.projection.results),
 			...(this.projection.args === undefined ? {} : { args: structuredClone(this.projection.args) }),

@@ -104,7 +104,7 @@ function completionEmits(
 	records: readonly DurableLogRecord[],
 	completion: DurableLogRecord | undefined,
 ): NonNullable<HyperchartVisitInfo["emits"]> {
-	if (completion === undefined || !("actionUid" in completion)) {
+	if (completion === undefined || !("actionUid" in completion) || completion.actionUid === undefined) {
 		return [];
 	}
 	const completionIndex = records.indexOf(completion);
@@ -117,6 +117,7 @@ function completionEmits(
 		if (
 			record.seqId !== expectedSeqId ||
 			record.type !== "emit" ||
+			record.actionUid === undefined ||
 			actionUidKey(record.actionUid) !== actionUidKey(completion.actionUid)
 		) {
 			break;
