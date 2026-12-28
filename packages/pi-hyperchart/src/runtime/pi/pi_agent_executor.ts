@@ -58,6 +58,8 @@ export type PiSessionOverridesContext = Readonly<{
 	agentName: string;
 	declaredRole?: string;
 	declaredToolset?: string;
+	/** Resolved workspace-relative paths of the action's declared deliverable artifacts, keyed by artifact name. */
+	declaredArtifacts?: Readonly<Record<string, string>>;
 }>;
 
 export type PiSessionOverrides = Readonly<{
@@ -499,6 +501,11 @@ export class PiAgentExecutor implements AgentExecutor {
 			...(this.options.modelRoles === undefined ? {} : { modelRoles: this.options.modelRoles }),
 			...(this.options.toolsets === undefined ? {} : { toolsets: this.options.toolsets }),
 		});
+		const declaredArtifactsEntries = (effect.artifacts ?? []).flatMap((artifact) =>
+			artifact.name === undefined ? [] : [[artifact.name, artifact.path] as const],
+		);
+		const declaredArtifacts =
+			declaredArtifactsEntries.length > 0 ? Object.fromEntries(declaredArtifactsEntries) : undefined;
 		const overrides = await this.options.resolveSessionOverrides?.({
 			invocationId: effect.sessionId,
 			branchId: this.options.branchId,
@@ -506,6 +513,7 @@ export class PiAgentExecutor implements AgentExecutor {
 			agentName: definition.name,
 			...(definition.role === undefined ? {} : { declaredRole: definition.role }),
 			...(definition.toolset === undefined ? {} : { declaredToolset: definition.toolset }),
+			...(declaredArtifacts === undefined ? {} : { declaredArtifacts }),
 		});
 		if (isStopped()) {
 			return undefined;
