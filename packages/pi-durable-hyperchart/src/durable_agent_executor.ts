@@ -116,6 +116,7 @@ type Run = {
 	readonly stop: ReturnType<typeof withCancel>;
 	promise: Promise<void>;
 	conversation?: Conversation;
+	abortPromise?: Promise<void>;
 	started: boolean;
 	promptSubmitted: boolean;
 };
@@ -322,6 +323,17 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		}
 	}
 
+	private ensureAbort(run: Run): Promise<void> | undefined {
+		if (run.conversation === undefined) {
+			return undefined;
+		}
+		if (run.abortPromise === undefined) {
+			run.abortPromise = this.abortConversation(run.conversation);
+			void run.abortPromise.catch(() => undefined);
+		}
+		return run.abortPromise;
+	}
+
 	private async run(run: Run, emit: EmitAgentOutcome, previous: Promise<void> | undefined): Promise<void> {
 		const { effect } = run;
 		let outcome: AgentOutcome | undefined;
@@ -343,8 +355,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		}
 		if (isStopped(run)) {
 			// Start abort and write cancelled progress in parallel so neither blocks the other.
-			const abortPromise = run.conversation === undefined ? undefined : this.abortConversation(run.conversation);
-			void abortPromise?.catch(() => undefined);
+			const abortPromise = this.ensureAbort(run);
 			if (run.started) {
 				await this.patchTerminalProgress(effect, "cancelled");
 			}
@@ -496,6 +507,9 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			return await this.finishTurn(run, conversation, spec, settled);
 		} finally {
 			run.promptSubmitted = false;
+			if (isStopped(run)) {
+				this.ensureAbort(run);
+			}
 			await detachProgress();
 		}
 	}
@@ -682,7 +696,29 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		const watch = await conversation.watch(run.stop.context);
 
 		let detached = false;
-		let pendingPatch: Promise<void> = Promise.resolve();
+		let latestPatch: SessionProgressPatch | undefined;
+		let inFlight: Promise<void> = Promise.resolve();
+		let scheduled = false;
+		const scheduleFlush = () => {
+			if (scheduled) {
+				return;
+			}
+			scheduled = true;
+			inFlight = inFlight.then(async () => {
+				try {
+					while (!detached && !isStopped(run) && latestPatch !== undefined) {
+						const next = latestPatch;
+						latestPatch = undefined;
+						await this.patchProgress(run.effect, next);
+					}
+				} finally {
+					scheduled = false;
+					if (!detached && !isStopped(run) && latestPatch !== undefined) {
+						scheduleFlush();
+					}
+				}
+			});
+		};
 		const publishView = (view: ConversationView) => {
 			if (detached || isStopped(run)) {
 				return;
@@ -693,7 +729,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			const partialText = joinContentBlocks(partial, "text", "\n");
 			const partialReasoning = joinContentBlocks(partial, "thinking", "\n");
 			const lastText = lastAssistantTextFromEntries(view.entries);
-			const patch: SessionProgressPatch = {
+			latestPatch = {
 				actionName: definition.name,
 				status: "running",
 				...activityStats(activity, view.docs["pi.usage"] as UsageState | undefined),
@@ -702,7 +738,7 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				currentReasoning: partialReasoning === undefined ? undefined : previewText(partialReasoning),
 				...(lastText === undefined ? {} : { lastMessage: previewText(lastText) }),
 			};
-			pendingPatch = pendingPatch.then(() => this.patchProgress(run.effect, patch));
+			scheduleFlush();
 		};
 
 		publishView(watch.value);
@@ -713,8 +749,9 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		});
 		return async () => {
 			detached = true;
+			latestPatch = undefined;
 			await watch.stop().catch(() => undefined);
-			await pendingPatch;
+			await inFlight;
 		};
 	}
 
@@ -759,9 +796,14 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		if (this.options.sessionProgress === undefined) {
 			return;
 		}
-		await this.options.sessionProgress
-			.patchSessionProgress(effect.actionUid, effect.id, patch, this.options.branchId)
-			.catch(() => {});
+		try {
+			await this.options.sessionProgress.patchSessionProgress(
+				effect.actionUid,
+				effect.id,
+				patch,
+				this.options.branchId,
+			);
+		} catch {}
 	}
 }
 

@@ -85,7 +85,7 @@ Note that `abortOrphanedHyperchartConversations` wakes the `Harness` scheduler i
 
 ## Live steering (`steer()`)
 
-`steer()` checks `LiveDoc` (both `tools` and the in-flight `generation.message`) atomically with `conversation.admit(tx, ...)` and rejects once a `finish` call is visible or the conversation is idle. If a steer is admitted before the model begins emitting `finish` in the current turn, Pi Durable may run a follow-up turn after the round ends; `readFinishOutcome()` scans from the original submission's `settled.answer` forward and takes the first valid `finish` turn (so a valid single `finish` in the initial turn wins over any follow-up turn, while a valid `finish` from the follow-up turn is still accepted if the initial turn produced plain text or an invalid `finish`).
+`steer()` checks `LiveDoc` (both `tools` and the in-flight `generation.message`) atomically with `conversation.admit(tx, ...)` and rejects once a `finish` call is visible or the conversation is idle. If a steer is admitted before the model begins emitting `finish` in the current turn, Pi Durable may run a follow-up turn after the round ends; `readFinishOutcome()` scans from the original submission's `settled.entry` forward and takes the first valid `finish` turn (so a valid single `finish` in the initial turn wins over any follow-up turn, while a valid `finish` from the follow-up turn is still accepted if the initial turn produced plain text or an invalid `finish`).
 
 ## Reentry and `resume.session`
 

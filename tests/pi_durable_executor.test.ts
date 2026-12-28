@@ -5639,7 +5639,7 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("anchors readFinishOutcome to settled.answer even when later UserEntry and AssistantEntry follow", async () => {
+	it("anchors readFinishOutcome to settled.entry even when later UserEntry and AssistantEntry follow", async () => {
 		const dir = await makeTempDir();
 		let calls = 0;
 		const mock = createMockModels(() => {
@@ -6263,7 +6263,7 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("anchors crash recovery to existingSubmission.answer even if a later steer turn produced another finish or text (P1 #3)", async () => {
+	it("anchors crash recovery to existingSubmission.entry even if a later steer turn produced another finish or text (P1 #3)", async () => {
 		const dir = await makeTempDir();
 
 		for (const secondTurnKind of ["other-finish", "plain-text"] as const) {
@@ -6962,6 +6962,203 @@ describe("PiDurableAgentExecutor", () => {
 				},
 			});
 			expect((outcome as { failure: { message: string } }).failure.message).toContain("finish tool failed (blocked)");
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("coalesces progress patches and aborts immediately on cancel() even with a slow progress sink", async () => {
+		const dir = await makeTempDir();
+		let toolCalls = 0;
+		let cancelledAtToolCalls: number | undefined;
+		let reachedThresholdResolve: (() => void) | undefined;
+		const reachedThreshold = new Promise<void>((resolve) => {
+			reachedThresholdResolve = resolve;
+		});
+
+		const fastTool = defineTool({
+			name: "fast_step",
+			description: "Fast step",
+			parameters: obj({}),
+			async execute() {
+				toolCalls += 1;
+				if (toolCalls >= 6) {
+					reachedThresholdResolve?.();
+				}
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				return { output: [{ type: "text", text: `step-${toolCalls}` }] };
+			},
+		});
+		const ext = defineExtension({ name: "fast-step-ext", tools: [fastTool] });
+		const mock = createMockModels(() =>
+			makeAssistantMessage(
+				[{ type: "toolCall", id: `step_${toolCalls + 1}`, name: "fast_step", arguments: {} }],
+				"toolUse",
+			),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [ext],
+		});
+
+		const base = createMemoryProgressSink();
+		let patchCount = 0;
+		const slowSink: SessionProgressSink = {
+			readSessionProgress: () => base.sink.readSessionProgress(),
+			async patchSessionProgress(uid, id, patch, branchId) {
+				patchCount += 1;
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return base.sink.patchSessionProgress(uid, id, patch, branchId);
+			},
+		};
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			sessionProgress: slowSink,
+		});
+		const actionUid = { chart: "slow-sink-cancel", state: "work", action: "worker" };
+		try {
+			executor.start(
+				{
+					kind: "agent",
+					id: "slow-sink-cancel:work:worker:1:1",
+					actionUid,
+					sessionId: "sess-slow-sink-cancel",
+					action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+					task: "Loop fast tool",
+					events: ["DONE"],
+				},
+				() => {},
+			);
+			await reachedThreshold;
+			cancelledAtToolCalls = toolCalls;
+			const startedCancel = Date.now();
+			await executor.cancel(actionUid);
+			const cancelElapsedMs = Date.now() - startedCancel;
+
+			// Coalescing + immediate abort keeps cancel bounded to ~1 in-flight patch + cancelled patch,
+			// and prevents unbounded extra tool executions after cancel().
+			expect(cancelElapsedMs).toBeLessThan(800);
+			expect(toolCalls - cancelledAtToolCalls).toBeLessThanOrEqual(1);
+			expect(patchCount).toBeLessThan(12);
+			expect([...base.sessions.values()][0]?.status).toBe("cancelled");
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("keeps the first turn's finish when a follow-up turn reuses the same toolCallId", async () => {
+		const dir = await makeTempDir();
+		let turn = 0;
+		const mock = createMockModels(() => {
+			turn += 1;
+			return makeAssistantMessage(
+				[{ type: "toolCall", id: "call_0", name: "finish", arguments: { event: turn === 1 ? "FIRST" : "SECOND" } }],
+				"toolUse",
+			);
+		});
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const actionUid = { chart: "reuse-call-id", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "reuse-call-id:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-reuse-call-id",
+			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
+			task: "Reuse tool call id",
+			events: ["FIRST", "SECOND"],
+		};
+		try {
+			const conv = await standalone.harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					init: async (tx, id) => {
+						await tx.doc(HyperchartInvocationDoc, id).then((doc) => {
+							doc.finishSchema = {
+								type: "object",
+								properties: { event: { type: "string", enum: ["FIRST", "SECOND"] } },
+								required: ["event"],
+								additionalProperties: false,
+							};
+						});
+					},
+					agent: {
+						model: { provider: "mock", modelId: "mock-model" },
+						instructions: "test",
+						cwd: dir,
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const sub1 = await conv.submit({ type: "input", content: "turn 1" }, BACKGROUND_CONTEXT);
+			const settled1 = await sub1.wait(BACKGROUND_CONTEXT);
+			const sub2 = await conv.submit({ type: "input", content: "turn 2" }, BACKGROUND_CONTEXT);
+			await sub2.wait(BACKGROUND_CONTEXT);
+
+			const entries = await readAllConversationEntries(conv, BACKGROUND_CONTEXT);
+			expect(await readFinishOutcome(entries, effect, { fromEntryId: settled1.entry })).toEqual({
+				captured: { type: "FIRST" },
+			});
+		} finally {
+			await standalone.close();
+		}
+	});
+
+	it("still completes and emits when sessionProgress.patchSessionProgress throws synchronously", async () => {
+		const dir = await makeTempDir();
+		const mock = createMockModels(() =>
+			makeAssistantMessage(
+				[{ type: "toolCall", id: "f_sync_throw", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const throwingSink: SessionProgressSink = {
+			readSessionProgress: () => Promise.resolve(undefined),
+			patchSessionProgress() {
+				throw new Error("Synchronous sink boom");
+			},
+		};
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			sessionProgress: throwingSink,
+		});
+		const actionUid = { chart: "sync-sink-throw", state: "work", action: "worker" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "sync-sink-throw:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-sync-sink-throw",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Complete despite throwing sink",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
 		} finally {
 			await executor.dispose();
 		}

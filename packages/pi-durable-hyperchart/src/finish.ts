@@ -232,19 +232,6 @@ export async function readFinishOutcome(
 	const from = options.fromEntryId ?? entries.filter((entry) => UserEntry.is(entry) || ResetEntry.is(entry)).at(-1)?.id;
 	const window = entries.slice(entries.findIndex((entry) => entry.id === from) + 1);
 
-	const resultsByCallId = new Map<string, StoredToolResult>();
-	for (const entry of window) {
-		if (!ToolResultEntry.is(entry)) {
-			continue;
-		}
-		const message = entry.model?.[0];
-		if (message?.role !== "toolResult" || message.toolName !== FINISH_TOOL_NAME) {
-			continue;
-		}
-		const diagnostics = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : [];
-		resultsByCallId.set(message.toolCallId, { message, diagnostics });
-	}
-
 	const exactFinishTool: Tool = {
 		name: FINISH_TOOL_NAME,
 		description: FINISH_TOOL_DESCRIPTION,
@@ -254,9 +241,39 @@ export async function readFinishOutcome(
 	let firstRejection: string | undefined;
 	let firstInfraError: Readonly<{ code: string; message: string }> | undefined;
 
-	for (const entry of window) {
-		const finishCalls = AssistantEntry.is(entry) ? finishCallsOf(entry) : [];
-		const infra = finishCalls.map((call) => infrastructureErrorOf(resultsByCallId.get(call.id))).find(Boolean);
+	for (let index = 0; index < window.length; index += 1) {
+		const entry = window[index];
+		if (entry === undefined || !AssistantEntry.is(entry)) {
+			continue;
+		}
+		const finishCalls = finishCallsOf(entry);
+		if (finishCalls.length === 0) {
+			continue;
+		}
+
+		// Match ToolResultEntry records strictly within this assistant turn so reused toolCallIds
+		// in a later steer follow-up turn cannot overwrite an earlier turn's result.
+		const roundResults = new Map<string, StoredToolResult>();
+		for (let next = index + 1; next < window.length; next += 1) {
+			const candidate = window[next];
+			if (candidate === undefined) {
+				continue;
+			}
+			if (AssistantEntry.is(candidate)) {
+				break;
+			}
+			if (!ToolResultEntry.is(candidate)) {
+				continue;
+			}
+			const message = candidate.model?.[0];
+			if (message?.role !== "toolResult" || message.toolName !== FINISH_TOOL_NAME) {
+				continue;
+			}
+			const diagnostics = Array.isArray(candidate.data?.diagnostics) ? candidate.data.diagnostics : [];
+			roundResults.set(message.toolCallId, { message, diagnostics });
+		}
+
+		const infra = finishCalls.map((call) => infrastructureErrorOf(roundResults.get(call.id))).find(Boolean);
 		if (infra !== undefined) {
 			firstInfraError ??= infra;
 			continue;
@@ -266,7 +283,7 @@ export async function readFinishOutcome(
 			continue;
 		}
 		const block = finishCalls[0];
-		const result = block === undefined ? undefined : resultsByCallId.get(block.id);
+		const result = block === undefined ? undefined : roundResults.get(block.id);
 		if (block === undefined || result === undefined) {
 			continue;
 		}
