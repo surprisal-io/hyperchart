@@ -27,7 +27,7 @@ const executor = new PiDurableAgentExecutor({
 	branchId: "main",
 	defaultModel: "openai/gpt-5",
 	modelRoles: { fast: "openai/gpt-5-mini" },
-	toolsets: { research: ["read", "grep"] },
+	toolsets: { research: ["read", "bash"] },
 	baseExtensions: ["coding-tools"],
 	resolveSessionOverrides: ({ agentName }) => ({
 		strictFinish: true,

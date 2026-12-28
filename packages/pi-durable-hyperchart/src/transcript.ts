@@ -12,6 +12,7 @@ import {
 	type Harness,
 	type UsageState,
 } from "@earendil-works/pi-durable";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { HyperchartSessionMessageInfo } from "@surprisal/hyperchart/host";
 import {
 	combineToolLifecycle,
@@ -19,15 +20,6 @@ import {
 	truncateTranscriptText,
 	type SessionTranscriptReadOptions,
 } from "@surprisal/hyperchart/inspect";
-
-export type DurableUsageSummary = Readonly<{
-	totalTokens: number;
-	inputTokens: number;
-	outputTokens: number;
-	cacheReadTokens: number;
-	cacheWriteTokens: number;
-	costUsd: number;
-}>;
 
 export async function readDurableSessionTranscript(
 	harness: Harness,
@@ -71,27 +63,11 @@ export function transcriptMessagesFromDurableEntries(
 	return limitTranscriptMessages(combineToolLifecycle(messages), options);
 }
 
-export function usageFromDurableState(usage: UsageState | undefined): DurableUsageSummary {
-	let inputTokens = 0;
-	let outputTokens = 0;
-	let cacheReadTokens = 0;
-	let cacheWriteTokens = 0;
-	let totalTokens = 0;
-	let costUsd = 0;
-	if (usage === undefined) {
-		return { totalTokens, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd };
-	}
-	for (const bucket of [usage.models, usage.tools]) {
-		for (const item of Object.values(bucket)) {
-			inputTokens += item.input ?? 0;
-			outputTokens += item.output ?? 0;
-			cacheReadTokens += item.cacheRead ?? 0;
-			cacheWriteTokens += item.cacheWrite ?? 0;
-			totalTokens += item.totalTokens ?? 0;
-			costUsd += item.cost?.total ?? 0;
-		}
-	}
-	return { totalTokens, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd };
+export function totalTokensFromUsage(usage: UsageState | undefined): number {
+	return [...Object.values(usage?.models ?? {}), ...Object.values(usage?.tools ?? {})].reduce(
+		(total, item) => total + (item.totalTokens ?? 0),
+		0,
+	);
 }
 
 export class ConversationActivityCounter {
@@ -122,78 +98,37 @@ export class ConversationActivityCounter {
 	}
 }
 
+function assistantMessages(entries: readonly EntryRecord[]): AssistantMessage[] {
+	return entries.flatMap((entry) => {
+		const message = AssistantEntry.is(entry) ? entry.model?.[0] : undefined;
+		return message?.role === "assistant" ? [message] : [];
+	});
+}
+
 export function lastAssistantTextFromEntries(entries: readonly EntryRecord[]): string | undefined {
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index];
-		if (entry === undefined || !AssistantEntry.is(entry)) {
-			continue;
-		}
-		const message = entry.model?.[0];
-		if (message?.role !== "assistant") {
-			continue;
-		}
-		const text = extractModelText(message.content, "\n")?.trim();
-		if (text !== undefined && text.length > 0) {
-			return text;
-		}
-	}
-	return undefined;
+	return assistantMessages(entries)
+		.map((message) => joinContentBlocks(message.content, "text", "\n")?.trim())
+		.filter((text) => text !== undefined)
+		.at(-1);
 }
 
 export function lastAssistantErrorFromEntries(entries: readonly EntryRecord[]): string | undefined {
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index];
-		if (entry === undefined || !AssistantEntry.is(entry)) {
-			continue;
-		}
-		const message = entry.model?.[0];
-		if (message?.role !== "assistant") {
-			continue;
-		}
-		if (message.stopReason === "error") {
-			return message.errorMessage ?? "Model returned an error";
-		}
-		return undefined;
-	}
-	return undefined;
+	const last = assistantMessages(entries).at(-1);
+	return last?.stopReason === "error" ? (last.errorMessage ?? "Model returned an error") : undefined;
 }
 
-export function extractModelText(content: unknown, separator = "\n\n"): string | undefined {
-	if (typeof content === "string") {
-		return content.length === 0 ? undefined : content;
-	}
-	if (!Array.isArray(content)) {
-		return undefined;
-	}
-	const parts = content.flatMap((block) => {
-		if (block !== null && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
-			const text = (block as { text: unknown }).text;
-			return typeof text === "string" ? [text] : [];
-		}
-		return [];
-	});
-	return parts.length === 0 ? undefined : parts.join(separator);
-}
-
-export function extractAssistantThinking(content: unknown, separator = "\n"): string | undefined {
-	if (!Array.isArray(content)) {
-		return undefined;
-	}
-	const parts = content.flatMap((block) => {
-		if (
-			block !== null &&
-			typeof block === "object" &&
-			"type" in block &&
-			block.type === "thinking" &&
-			"thinking" in block
-		) {
-			const thinking = (block as { thinking: unknown }).thinking;
-			return typeof thinking === "string" ? [thinking] : [];
-		}
-		return [];
-	});
-	const joined = parts.join(separator);
-	return joined.trim().length > 0 ? joined : undefined;
+/** The text of one block type (a string content is text), or `undefined` when it is blank. */
+export function joinContentBlocks(content: unknown, type: "text" | "thinking", separator = "\n\n"): string | undefined {
+	const blocks: unknown[] =
+		typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+	const text = blocks
+		.flatMap((block) => {
+			const value =
+				(block as Record<string, unknown> | null)?.type === type ? (block as Record<string, unknown>)[type] : undefined;
+			return typeof value === "string" ? [value] : [];
+		})
+		.join(separator);
+	return text.trim().length > 0 ? text : undefined;
 }
 
 function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageInfo[] {
@@ -201,7 +136,7 @@ function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageI
 	const modelMessage = entry.model?.[0];
 	const timestamp = typeof modelMessage?.timestamp === "number" ? modelMessage.timestamp : undefined;
 	if (CompactionEntry.is(entry)) {
-		const summary = extractModelText(modelMessage?.content);
+		const summary = joinContentBlocks(modelMessage?.content, "text");
 		return [
 			messageInfo(
 				id,
@@ -212,13 +147,13 @@ function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageI
 		];
 	}
 	if (ResetEntry.is(entry)) {
-		const handoff = extractModelText(modelMessage?.content);
+		const handoff = joinContentBlocks(modelMessage?.content, "text");
 		return [
 			messageInfo(id, "system", handoff === undefined ? "Context reset" : `Context reset\n${handoff}`, timestamp),
 		];
 	}
 	if (UserEntry.is(entry)) {
-		const text = extractModelText(modelMessage?.content);
+		const text = joinContentBlocks(modelMessage?.content, "text");
 		return text === undefined ? [] : [messageInfo(id, "user", text, timestamp)];
 	}
 	if (AssistantEntry.is(entry)) {
@@ -227,11 +162,11 @@ function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageI
 			return [];
 		}
 		const out: HyperchartSessionMessageInfo[] = [];
-		const thinking = extractAssistantThinking(message.content, "\n\n");
+		const thinking = joinContentBlocks(message.content, "thinking");
 		if (thinking !== undefined) {
 			out.push(messageInfo(`${id}:reasoning`, "reasoning", thinking, timestamp));
 		}
-		const text = extractModelText(message.content);
+		const text = joinContentBlocks(message.content, "text");
 		if (text !== undefined) {
 			out.push(messageInfo(id, "assistant", text, timestamp));
 		}
@@ -256,7 +191,7 @@ function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageI
 		if (message?.role !== "toolResult") {
 			return [];
 		}
-		const output = extractModelText(message.content);
+		const output = joinContentBlocks(message.content, "text");
 		return [
 			{
 				id,

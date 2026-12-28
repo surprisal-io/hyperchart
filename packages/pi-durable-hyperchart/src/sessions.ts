@@ -1,5 +1,4 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { copyJson } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	createRegistry,
@@ -10,7 +9,6 @@ import {
 	type ConversationId,
 	type Extension,
 	type HarnessSettings,
-	type JsonObject,
 	type Registry,
 	type Storage,
 	type Tx,
@@ -47,24 +45,12 @@ export async function abortOrphanedHyperchartConversations(
 		return [];
 	}
 	const knownIds = new Set<ConversationId>(Object.values(doc.conversations));
-	if (knownIds.size === 0) {
-		return [];
-	}
-	const inspection = await harness.inspect(context);
-	const activeIds = new Set<ConversationId>();
-	for (const task of inspection.tasks) {
-		if (task.record.conversationId !== undefined && knownIds.has(task.record.conversationId)) {
-			activeIds.add(task.record.conversationId);
-		}
-	}
-	for (const submission of inspection.submissions) {
-		if (knownIds.has(submission.conversationId)) {
-			activeIds.add(submission.conversationId);
-		}
-	}
-	if (activeIds.size === 0) {
-		return [];
-	}
+	const { tasks, submissions } = await harness.inspect(context);
+	const activeIds = new Set(
+		[...tasks.map((task) => task.record.conversationId), ...submissions.map((item) => item.conversationId)].filter(
+			(id): id is ConversationId => id !== undefined && knownIds.has(id),
+		),
+	);
 	const conversations = (await Promise.all([...activeIds].map((id) => harness.conversation(id, context)))).filter(
 		(conversation): conversation is Conversation => conversation !== undefined,
 	);
@@ -79,18 +65,6 @@ export async function lookupDurableConversationId(
 ): Promise<ConversationId | undefined> {
 	const doc = await harness.snapshot(HyperchartSessionsDoc, context);
 	return doc?.conversations[sessionKey];
-}
-
-export async function isRegisteredDurableConversationId(
-	harness: Harness,
-	conversationId: ConversationId,
-	context: Context = BACKGROUND_CONTEXT,
-): Promise<boolean> {
-	const doc = await harness.snapshot(HyperchartSessionsDoc, context);
-	if (doc === undefined) {
-		return false;
-	}
-	return Object.values(doc.conversations).includes(conversationId);
 }
 
 export async function recordDurableConversationIdInTx(
@@ -108,36 +82,11 @@ export async function writeHyperchartInvocationInTx(
 	state: HyperchartInvocationState,
 ): Promise<void> {
 	const doc = await tx.doc(HyperchartInvocationDoc, conversationId);
-	if (state.finishSchema === undefined) {
-		delete doc.finishSchema;
-	} else {
-		// JSON round-trip strips null prototypes / non-enumerable ~standard metadata that copyJson rejects.
-		doc.finishSchema = JSON.parse(JSON.stringify(state.finishSchema)) as JsonObject;
+	for (const key of Object.keys(doc) as (keyof HyperchartInvocationState)[]) {
+		delete doc[key];
 	}
-	if (state.strictFinish === undefined) {
-		delete doc.strictFinish;
-	} else {
-		doc.strictFinish = state.strictFinish;
-	}
-	if (state.samplingParams === undefined) {
-		delete doc.samplingParams;
-	} else {
-		doc.samplingParams = copyJson(state.samplingParams, { omitUndefinedProperties: true }) as JsonObject;
-	}
-	if (state.invocationId === undefined) {
-		delete doc.invocationId;
-	} else {
-		doc.invocationId = state.invocationId;
-	}
-	if (state.actionUid === undefined) {
-		delete doc.actionUid;
-	} else {
-		doc.actionUid = {
-			chart: state.actionUid.chart,
-			state: state.actionUid.state,
-			action: state.actionUid.action,
-		};
-	}
+	// JSON round-trip strips null prototypes / non-enumerable ~standard metadata that documents reject.
+	Object.assign(doc, JSON.parse(JSON.stringify(state)));
 }
 
 export type StandaloneDurableStorageSpec =

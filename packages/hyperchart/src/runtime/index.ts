@@ -86,7 +86,13 @@ export { ScriptRunner } from "./generic/script_runner.js";
 export { FunctionRunner } from "./generic/function_runner.js";
 export type { ImportedActionContext, ImportedActionFunction, ValidationAttempt } from "./generic/function_runner.js";
 export { validateActionCompletion } from "./generic/completion_validation.js";
-export { buildFinishSchema, finishableEvents, validateFinishParams } from "./generic/finish_protocol.js";
+export {
+	buildFinishSchema,
+	finishableEvents,
+	markFinishStrict,
+	validateFinishParams,
+	withSamplingParams,
+} from "./generic/finish_protocol.js";
 export type { CompletionSink, FinishParams } from "./generic/finish_protocol.js";
 export {
 	buildArtifactFeedbackPrompt,

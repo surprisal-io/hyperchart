@@ -1,4 +1,7 @@
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
+import { markFinishStrict } from "@surprisal/hyperchart/runtime";
+
+export { markFinishStrict };
 
 /**
  * Marks the `finish` function strict in the provider request so a provider with strict tool
@@ -15,32 +18,4 @@ export function strictFinishExtension(): InlineExtension {
 			pi.on("before_provider_request", (event) => markFinishStrict(event.payload));
 		},
 	};
-}
-
-/** Returns the payload with `finish` marked strict, or undefined when it has no such tool. */
-export function markFinishStrict(payload: unknown): unknown {
-	if (!isRecord(payload) || !Array.isArray(payload.tools)) {
-		return undefined;
-	}
-	let marked = false;
-	const tools = payload.tools.map((tool: unknown) => {
-		if (!isRecord(tool) || tool.type !== "function") {
-			return tool;
-		}
-		// Chat Completions nests the function; the Responses API keeps it flat.
-		if (isRecord(tool.function) && tool.function.name === "finish") {
-			marked = true;
-			return { ...tool, function: { ...tool.function, strict: true } };
-		}
-		if (tool.name === "finish") {
-			marked = true;
-			return { ...tool, strict: true };
-		}
-		return tool;
-	});
-	return marked ? { ...payload, tools } : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }

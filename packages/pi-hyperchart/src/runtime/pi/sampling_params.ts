@@ -1,4 +1,7 @@
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
+import { withSamplingParams } from "@surprisal/hyperchart/runtime";
+
+export { withSamplingParams };
 
 /**
  * Sets sampling parameters (temperature, top_p, ...) on every provider request of one invocation.
@@ -15,12 +18,4 @@ export function samplingParamsExtension(params: Readonly<Record<string, unknown>
 			pi.on("before_provider_request", (event) => withSamplingParams(event.payload, params));
 		},
 	};
-}
-
-/** Returns the payload with the parameters set, or undefined when it is not a request object. */
-export function withSamplingParams(payload: unknown, params: Readonly<Record<string, unknown>>): unknown {
-	if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
-		return undefined;
-	}
-	return { ...payload, ...params };
 }
