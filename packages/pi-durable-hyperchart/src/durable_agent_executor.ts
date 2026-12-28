@@ -679,7 +679,11 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		const activity = new ConversationActivityCounter();
 		activity.record(entries);
 		const usage = await this.options.harness.snapshot(UsageDoc, conversation.id, BACKGROUND_CONTEXT);
-		return activityStats(activity, usage);
+		const lastText = lastAssistantTextFromEntries(entries);
+		return {
+			...activityStats(activity, usage),
+			...(lastText === undefined ? {} : { lastMessage: previewText(lastText) }),
+		};
 	}
 
 	private async attachProgress(

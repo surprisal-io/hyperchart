@@ -7129,7 +7129,7 @@ describe("PiDurableAgentExecutor", () => {
 			extensions: [],
 		});
 		const throwingSink: SessionProgressSink = {
-			readSessionProgress: () => Promise.resolve(undefined),
+			readSessionProgress: () => Promise.resolve({ version: 1, updatedAt: 0, sessions: {} }),
 			patchSessionProgress() {
 				throw new Error("Synchronous sink boom");
 			},
