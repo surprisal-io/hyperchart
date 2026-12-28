@@ -472,23 +472,15 @@ receive it.
 
 ### The host's process
 
-The controller never touches its process: it installs no signal handlers and sets no exit code. The host decides which
-signals stop a run and what happens to the process then:
+The controller never touches its process: no signal handlers, no exit, no exit code. It has `stop()`, which stops every
+live branch, records the run as `stopped` and closes the journal. When to call it and what the process does then is
+the host's. A host that ends without calling it leaves the run as after a crash.
 
-```ts
-process.once("SIGTERM", () => void controller.stop("SIGTERM"));
-const outcome = await controller.start(); // state "stopped" after stop()
-```
+`runHyperchartRunner()` runs a chart in a process of its own, as the Pi and Claude hosts do: SIGTERM or SIGINT stops the
+run and then the process exits; a failed run sets exit code 1.
 
-`stop(signal?)` stops every live branch, records the run as `stopped` and closes the journal; `signal` (`SIGTERM` by
-default) is only what the stopped status names. A host that ends without calling it leaves the run as after a crash.
-
-`runHyperchartRunner()` is the host for a run with a process of its own, as the Pi and Claude runners are: SIGTERM and
-SIGINT stop the run and exit with 143 and 130, a second signal ends the process at once, and a failed run sets
-`process.exitCode` to 1.
-
-`status.json` records the `pid` of whatever process hosts the controller. A run hosted in a shared process is stopped
-through that host, never by signalling the pid.
+`status.json` records the `pid` of the process hosting the controller. A run in a shared process is stopped through its
+host, never by signalling the pid.
 
 ## Guards
 

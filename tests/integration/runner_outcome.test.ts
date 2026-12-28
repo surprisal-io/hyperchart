@@ -173,10 +173,7 @@ describe("runner controller outcome", () => {
 });
 
 describe("runner in a process of its own", () => {
-	it.each([
-		["SIGTERM", 143],
-		["SIGINT", 130],
-	] as const)("stops the run on %s and exits with %i", async (signal, code) => {
+	it.each(["SIGTERM", "SIGINT"] as const)("stops the run on %s, then exits", async (signal) => {
 		const f = fixture();
 		await withRunStorage(f.storage, () => initializeRun(f.runId));
 		const agent = hangingAgent();
@@ -188,15 +185,14 @@ describe("runner in a process of its own", () => {
 			const added = process.listeners(signal).filter((listener) => !before[signal].includes(listener));
 			expect(added).toHaveLength(1);
 			added[0]?.(signal);
-			// A second signal is no longer caught: it ends the process.
-			expect(signalListeners()).toEqual(before);
 			await running;
 			expect(agent.disposed()).toBe(true);
-			expect(exit.mock.calls).toEqual([[code]]);
-			expect(await withRunStorage(f.storage, () => readRunStatus(f.runId))).toMatchObject({
-				state: "stopped",
-				exitCode: code,
-			});
+			expect(exit).toHaveBeenCalledOnce();
+			expect(signalListeners()).toEqual(before);
+			const status = await withRunStorage(f.storage, () => readRunStatus(f.runId));
+			expect(status?.state).toBe("stopped");
+			expect(status?.exitCode).toBeUndefined();
+			expect(status?.error).toBeUndefined();
 		} finally {
 			exit.mockRestore();
 		}

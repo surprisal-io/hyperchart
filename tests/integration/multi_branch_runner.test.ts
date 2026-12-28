@@ -219,7 +219,6 @@ describe("multi-branch process runner", () => {
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 143,
 		});
 	});
 
@@ -277,7 +276,7 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = controller.stop("SIGINT").then(() => {
+		const closing = controller.stop().then(() => {
 			closeResolved = true;
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
@@ -293,11 +292,10 @@ describe("multi-branch process runner", () => {
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 130,
 		});
 	});
 
-	it("records signal-shutdown disposal failures while preserving the signal exit code", async () => {
+	it("records disposal failures of a stopped run", async () => {
 		const root = mkdtempSync(join(tmpdir(), "hyperchart-close-cleanup-failure-"));
 		roots.push(root);
 		const workDir = join(root, "work");
@@ -328,14 +326,13 @@ describe("multi-branch process runner", () => {
 		const completion = controller.start();
 		await waitFor(() => executor.emit !== undefined);
 
-		await controller.stop("SIGINT");
+		await controller.stop();
 		await completion;
 
 		expect(executor.disposed).toBe(true);
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 130,
 			error: expect.stringMatching(/cleanup failed.*dispose exploded/),
 		});
 	});
@@ -469,7 +466,7 @@ describe("multi-branch process runner", () => {
 		expect(await experimentOutcome).toMatchObject({
 			branchId: "experiment",
 			outcome: "failed",
-			error: "Runner stopped by SIGTERM",
+			error: "Runner stopped",
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(closeResolved).toBe(false);
@@ -1263,14 +1260,13 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 		const completion = controller.start();
 		await waitFor(() => executor.emit !== undefined);
 
-		await controller.stop("SIGINT");
+		await controller.stop();
 		await completion;
 
 		expect(executor.disposed).toBe(true);
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 130,
 		});
 	});
 

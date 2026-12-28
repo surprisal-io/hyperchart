@@ -161,11 +161,6 @@ export type RunnerForkAndCommitUserInteractionOptions = RunnerForkOptions &
 		event: ChartEvent;
 	}>;
 
-export type RunnerStopSignal = "SIGTERM" | "SIGINT";
-
-/** The exit code a process stopped by each signal reports. */
-const STOP_EXIT_CODES: Readonly<Record<RunnerStopSignal, number>> = { SIGTERM: 143, SIGINT: 130 };
-
 export interface RunnerHold {
 	/** Idempotently release this hold. If no branches remain, aggregate termination begins. */
 	release(): void;
@@ -221,12 +216,8 @@ export interface HyperchartRunnerController {
 	activeBranchIds(): Promise<readonly BranchId[]>;
 	/** Launch the reserved initial branches and resolve with the outcome at aggregate termination. */
 	start(): Promise<RunnerOutcome>;
-	/**
-	 * Stop every live branch and close the controller; `start()` then resolves as `stopped`. The controller never touches
-	 * its process: which signals call this, and whether the process exits afterwards, is the host's. `signal` is what the
-	 * stopped status names, `SIGTERM` by default.
-	 */
-	stop(signal?: RunnerStopSignal): Promise<void>;
+	/** Stop every live branch and close the controller. When to call it, and what the process does then, is the host's. */
+	stop(): Promise<void>;
 	/** Keep an accepting controller alive across idle gaps with no live branches. */
 	acquireHold(): RunnerHold;
 	/** Create only a durable branch head. No executor or runtime is started. */
@@ -408,7 +399,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	/** Open user gates awaiting a host's confirmation; see user_gate_delivery.ts. */
 	private readonly gateDelivery: UserGateDeliveryState = createUserGateDeliveryState();
 	private readonly gateTransport: UserGateTransport;
-	private shutdownSignal: RunnerStopSignal | undefined;
+	private stopping = false;
 
 	constructor(
 		private readonly config: HyperchartRunnerConfig & { runDir: string },
@@ -1651,7 +1642,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private async finishAggregate(finalOutcome: RunnerBranchOutcome): Promise<void> {
-		if (this.shutdownSignal !== undefined) {
+		if (this.stopping) {
 			return;
 		}
 		const failed = this.outcomes.filter((entry) => entry.outcome === "failed");
@@ -1859,11 +1850,11 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		}
 	}
 
-	async stop(signal: RunnerStopSignal = "SIGTERM"): Promise<void> {
+	async stop(): Promise<void> {
 		if (this.phase !== "accepting") {
 			return;
 		}
-		this.shutdownSignal = signal;
+		this.stopping = true;
 		this.phase = "closing";
 		this.holdCount = 0;
 		this.stopLifetimeResources();
@@ -1872,7 +1863,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.initialReplayBarrier.resolve();
 		const entries = [...this.live.values()];
 		const stoppedOutcome = (entry: BranchEntry): RunnerBranchOutcome => {
-			const message = `Runner stopped by ${signal}`;
+			const message = "Runner stopped";
 			return {
 				branchId: entry.branchId,
 				outcome: "failed",
@@ -1893,7 +1884,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		const setupResults = await Promise.allSettled(entries.map((entry) => entry.setup ?? Promise.resolve()));
 		const operationResults = await Promise.all(entries.map((entry) => this.awaitAdmittedOperations(entry)));
 		const disposalResults = await Promise.allSettled(entries.map((entry) => this.disposeEntry(entry)));
-		if (this.phase !== "closing" || this.shutdownSignal !== signal) {
+		if (this.phase !== "closing") {
 			return;
 		}
 		this.live.clear();
@@ -1911,15 +1902,13 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			),
 		];
 		const error =
-			cleanupErrors.length === 0
-				? undefined
-				: `Runner stopped by ${signal}; cleanup failed: ${cleanupErrors.join("; ")}`;
+			cleanupErrors.length === 0 ? undefined : `Runner stopped; cleanup failed: ${cleanupErrors.join("; ")}`;
 		await this.rootStore.patchRunStatus({
 			state: "stopped",
 			branchIds: [],
 			pid: process.pid,
 			heartbeatAt: Date.now(),
-			exitCode: STOP_EXIT_CODES[signal],
+			exitCode: undefined,
 			error,
 		});
 		await this.rootStore
@@ -2072,51 +2061,30 @@ async function prepareRunnerController(
 	}
 }
 
-/**
- * The host of a run with a process of its own: creates a controller, launches its initial seeds and awaits closure.
- * SIGTERM and SIGINT stop the run and exit with the signal's code, a second one ends the process at once; a failed run
- * sets the exit code. A host sharing its process uses the controller itself.
- */
+/** Runs a chart in a process of its own, as the Pi and Claude hosts do: a signal stops the run, then the process exits. */
 export async function runHyperchartRunner(
 	config: HyperchartRunnerConfig,
 	buildExecutor: ExecutorFactory,
 ): Promise<void> {
-	let controller: HyperchartRunnerController;
+	let stop = (): void => {};
 	try {
-		controller = await createHyperchartRunnerController(config, buildExecutor);
+		const controller = await createHyperchartRunnerController(config, buildExecutor);
+		stop = () => void controller.stop();
+		process.once("SIGTERM", stop);
+		process.once("SIGINT", stop);
+		const { state } = await controller.start();
+		if (state === "stopped") {
+			process.exit();
+		}
+		if (state === "failed") {
+			process.exitCode = 1;
+		}
 	} catch {
 		// Factory failures are already reported through operational run status.
 		process.exitCode = 1;
-		return;
-	}
-	let stoppedBy: RunnerStopSignal = "SIGTERM";
-	const onSignal = (signal: RunnerStopSignal) => {
-		releaseSignals();
-		stoppedBy = signal;
-		void controller.stop(signal).catch((error: unknown) => {
-			console.error(`Hyperchart runner did not stop cleanly: ${errorMessage(error)}`);
-			process.exit(STOP_EXIT_CODES[signal]);
-		});
-	};
-	const releaseSignals = () => {
-		process.off("SIGTERM", onSignal);
-		process.off("SIGINT", onSignal);
-	};
-	process.on("SIGTERM", onSignal);
-	process.on("SIGINT", onSignal);
-	try {
-		const { state } = await controller.start();
-		switch (state) {
-			case "complete":
-				return;
-			case "failed":
-				process.exitCode = 1;
-				return;
-			case "stopped":
-				process.exit(STOP_EXIT_CODES[stoppedBy]);
-		}
 	} finally {
-		releaseSignals();
+		process.off("SIGTERM", stop);
+		process.off("SIGINT", stop);
 	}
 }
 

@@ -437,10 +437,10 @@ export default {
 			{
 				branchId: "main",
 				outcome: "failed",
-				error: "Runner stopped by SIGTERM",
+				error: "Runner stopped",
 				failure: {
 					kind: "shutdown",
-					message: "Runner stopped by SIGTERM",
+					message: "Runner stopped",
 				},
 			},
 		]);
