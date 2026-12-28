@@ -6,7 +6,7 @@ import type { CodeSource } from "../../react/components/inspector/code/state-cod
 import { FullPreDialog } from "../../react/components/inspector/ui/FullPreDialog.js";
 import { FoldedLines } from "./FoldedLines.js";
 import { SegmentedControl } from "./SegmentedControl.js";
-import { type DiffLine, diffText, foldUnchanged, type LineKind } from "./text-diff.js";
+import { diffText, foldUnchanged, type LineKind, type PlacedLine, placed } from "./text-diff.js";
 
 type Extent = "changes" | "file";
 
@@ -14,28 +14,6 @@ const EXTENTS = [
 	["changes", "Changes only"],
 	["file", "Full file"],
 ] as const;
-
-/** A line of a diff with the index it has in each file. */
-interface PlacedLine extends DiffLine {
-	before?: number;
-	after?: number;
-}
-
-function placed(lines: readonly DiffLine[]): PlacedLine[] {
-	let before = 0;
-	let after = 0;
-	const result: PlacedLine[] = [];
-	for (const line of lines) {
-		result.push({
-			...line,
-			...(line.kind !== "added" && { before }),
-			...(line.kind !== "removed" && { after }),
-		});
-		before += line.kind === "added" ? 0 : 1;
-		after += line.kind === "removed" ? 0 : 1;
-	}
-	return result;
-}
 
 const SIGNS: Record<LineKind, string> = { context: " ", added: "+", removed: "−" };
 

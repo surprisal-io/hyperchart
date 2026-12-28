@@ -51,20 +51,30 @@ export function DiffSection({
 	);
 }
 
+/** Sections whose text is formatted as TypeScript types or structured values. */
+const CODE_FIELDS = new Set(["artifacts", "reply", "inputSchema", "inputs", "args", "emits", "protocol", "constants"]);
+
 export function SectionList({ sections }: { sections: Section[] }) {
 	const isChanged = ({ status }: Section) => status !== "unchanged";
 	const unchanged = sections.filter((section) => !isChanged(section));
-	const row = (section: Section) => (
-		<DiffSection
-			key={section.key}
-			title={section.title}
-			icon={FIELD_ICONS[section.key.split(".", 1)[0] ?? ""]}
-			status={section.status}
-			open={isChanged(section)}
-		>
-			<TextDiff before={section.before} after={section.after} />
-		</DiffSection>
-	);
+	const row = (section: Section) => {
+		const field = section.key.split(".", 1)[0] ?? "";
+		return (
+			<DiffSection
+				key={section.key}
+				title={section.title}
+				icon={FIELD_ICONS[field]}
+				status={section.status}
+				open={isChanged(section)}
+			>
+				<TextDiff
+					before={section.before}
+					after={section.after}
+					language={CODE_FIELDS.has(field) ? "typescript" : undefined}
+				/>
+			</DiffSection>
+		);
+	};
 	return (
 		<>
 			{sections.filter(isChanged).map(row)}

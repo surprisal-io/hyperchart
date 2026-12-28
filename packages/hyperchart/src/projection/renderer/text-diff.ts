@@ -7,6 +7,28 @@ export interface DiffLine {
 	spans: LineSpan[];
 }
 
+/** A line of a diff with the 0-based index it has in each version. */
+export interface PlacedLine extends DiffLine {
+	before?: number;
+	after?: number;
+}
+
+export function placed(lines: readonly DiffLine[]): PlacedLine[] {
+	let before = 0;
+	let after = 0;
+	const result: PlacedLine[] = [];
+	for (const line of lines) {
+		result.push({
+			...line,
+			...(line.kind !== "added" && { before }),
+			...(line.kind !== "removed" && { after }),
+		});
+		before += line.kind === "added" ? 0 : 1;
+		after += line.kind === "removed" ? 0 : 1;
+	}
+	return result;
+}
+
 export interface DiffBlock<Line extends DiffLine = DiffLine> {
 	type: "lines" | "fold";
 	key: string;

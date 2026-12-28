@@ -77,10 +77,12 @@ function drawTokens({ rows, stylesheet, useInlineStyles }: Rows): DrawLine {
 export function HighlightedLines({
 	text,
 	language,
+	fontSize = "0.75rem",
 	children,
 }: {
 	text: string;
 	language: string;
+	fontSize?: string;
 	children: (draw: DrawLine) => ReactNode;
 }) {
 	const { resolved, themeName } = useHyperchartTheme();
@@ -91,7 +93,7 @@ export function HighlightedLines({
 			language={language}
 			PreTag="div"
 			CodeTag="div"
-			customStyle={{ margin: 0, padding: 0, background: "transparent", fontSize: "0.75rem", lineHeight: 1.55 }}
+			customStyle={{ margin: 0, padding: 0, background: "transparent", fontSize, lineHeight: 1.55 }}
 			codeTagProps={{ style: { background: "transparent", whiteSpace: "pre-wrap" } }}
 			renderer={(rows) => children(drawTokens(rows))}
 		>
