@@ -52,7 +52,7 @@ const executor = new PiDurableAgentExecutor({
 
 ## Architecture
 
-`@surprisal/pi-durable-hyperchart` uses a **single static extension** (`HyperchartExtension`) installed once per `Harness` registry plus a conversation-scoped document (`HyperchartInvocationDoc`). `PiDurableAgentExecutor` never mutates `Registry` at runtime and does not require a `Registry` handle, so it fits Pi Roam plugins, which receive only `Harness` and contribute extensions declaratively. Such a host also has to [register each conversation](#registering-conversations-with-the-host) and to keep the runner from [handling its process](#sharing-the-hosts-process).
+`@surprisal/pi-durable-hyperchart` uses a **single static extension** (`HyperchartExtension`) installed once per `Harness` registry plus a conversation-scoped document (`HyperchartInvocationDoc`). `PiDurableAgentExecutor` never mutates `Registry` at runtime and does not require a `Registry` handle, so it fits Pi Roam plugins, which receive only `Harness` and contribute extensions declaratively. Such a host also has to [register each conversation](#registering-conversations-with-the-host).
 
 - **`HyperchartExtension`** registers the static `finish` tool (`callers: ["model"]`, `replay: "safe"`, `direct: true`), `TerminateRoundTask`, and three `GenerationTask` hooks:
   - `beforeRequest`: injects the active invocation's exact `finishSchema` from `HyperchartInvocationDoc` on Hyperchart conversations, or strips any `finish` tool declaration (and any resulting empty system message) when no invocation doc is active.
@@ -107,9 +107,9 @@ const executor = new PiDurableAgentExecutor({
 
 A `finish` recovered from before a crash needs no model request, so the callback is not called for it.
 
-## Sharing the host's process
+## Embedding the runner
 
-A chart run embedded next to other work passes `ownsProcess: false` to `createHyperchartRunnerController()`, so that the controller leaves signals and the exit code to the host. See the [runtime API](../../docs/api/runtime.md#sharing-the-hosts-process).
+`createHyperchartRunnerController()` leaves signals and the exit code to its host: stop its runs with `controller.stop()` from the host's own shutdown, before the `Harness` closes. See the [runtime API](../../docs/api/runtime.md#the-hosts-process).
 
 ## Live steering (`steer()`)
 

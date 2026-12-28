@@ -149,7 +149,7 @@ type ChartRuntimeOptions = {
 
 ## In-process runner controller
 
-`createHyperchartRunnerController()` prepares one parsed chart and shared journal, reserves the configured `branchId` or `branchIds` as initial seeds, and returns before launching them. `start()` launches those seeds only after their all-initial replay barrier and resolves with a `RunnerOutcome` when the aggregate runner terminates: `state` (`complete`, `failed`, or `stopped`), the aggregate `error`, and each settled branch outcome, whose `results` are the accepted state results of a branch that reached a terminal state. A finished run replays to its terminal state and resolves without starting agents. `runHyperchartRunner()` is the compatibility wrapper that creates the controller and awaits `start()`. Signal shutdown waits for every branch disposal; cleanup failures are recorded in stopped status while the process still uses the signal-derived exit code.
+`createHyperchartRunnerController()` prepares one parsed chart and shared journal, reserves the configured `branchId` or `branchIds` as initial seeds, and returns before launching them. `start()` launches those seeds only after their all-initial replay barrier and resolves with a `RunnerOutcome` when the aggregate runner terminates: `state` (`complete`, `failed`, or `stopped`), the aggregate `error`, and each settled branch outcome, whose `results` are the accepted state results of a branch that reached a terminal state. A finished run replays to its terminal state and resolves without starting agents. `stop()` waits for every branch disposal and records cleanup failures in the stopped status. Signals and exit codes are the host's (see [The host's process](#the-hosts-process)); `runHyperchartRunner()` is the host for a run with a process of its own.
 
 ```ts
 const controller = await createHyperchartRunnerController(config, buildExecutor);
@@ -470,26 +470,25 @@ function never has to work out which run it belongs to. Use it instead of proces
 every run and every branch of the process. Script actions and script guards run in a subprocess and cannot
 receive it.
 
-### Sharing the host's process
+### The host's process
 
-By default the controller owns its process: it stops the run on `SIGTERM` and `SIGINT` and exits with the
-signal-derived code, and a failed run sets `process.exitCode`. A host that embeds the controller in a process it shares
-with other work (a chat session, a server) passes `ownsProcess: false`:
+The controller never touches its process: it installs no signal handlers and sets no exit code. The host decides which
+signals stop a run and what happens to the process then:
 
 ```ts
-const controller = await createHyperchartRunnerController(
-  { runId, chartId, chartPath, workDir, branchId: "main", ownsProcess: false },
-  buildExecutor,
-);
-// from the host's own shutdown, before it closes what the executors use:
-await controller.stop();
+process.once("SIGTERM", () => void controller.stop("SIGTERM"));
+const outcome = await controller.start(); // state "stopped" after stop()
 ```
 
-The controller then installs no signal handlers and touches neither `process.exit()` nor `process.exitCode`; the outcome
-is only in `start()`'s `RunnerOutcome` and the run status. The host has to call `stop()`, or the run is left as after a
-crash. `status.json` still records the shared process's `pid`, so such a run is stopped through its host, never by
-signalling that pid. Like `hostServices`, the option is in-process only: a runner started from a config file owns its
-process.
+`stop(signal?)` stops every live branch, records the run as `stopped` and closes the journal; `signal` (`SIGTERM` by
+default) is only what the stopped status names. A host that ends without calling it leaves the run as after a crash.
+
+`runHyperchartRunner()` is the host for a run with a process of its own, as the Pi and Claude runners are: SIGTERM and
+SIGINT stop the run and exit with 143 and 130, a second signal ends the process at once, and a failed run sets
+`process.exitCode` to 1.
+
+`status.json` records the `pid` of whatever process hosts the controller. A run hosted in a shared process is stopped
+through that host, never by signalling the pid.
 
 ## Guards
 

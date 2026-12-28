@@ -95,12 +95,6 @@ export type RunnerCommonConfig = {
 	 * runners started from a config file.
 	 */
 	hostServices?: unknown;
-	/**
-	 * Whether the runner owns its process (default `true`): it stops the run on SIGTERM/SIGINT and exits, and a failed run
-	 * sets `process.exitCode`. A host embedding the controller in a process it shares passes `false` and calls `stop()`
-	 * itself. In-process only: a runner started from a config file always owns its process.
-	 */
-	ownsProcess?: boolean;
 };
 
 /** Legacy singleton input remains accepted; branchIds are initial runner seeds. */
@@ -167,6 +161,11 @@ export type RunnerForkAndCommitUserInteractionOptions = RunnerForkOptions &
 		event: ChartEvent;
 	}>;
 
+export type RunnerStopSignal = "SIGTERM" | "SIGINT";
+
+/** The exit code a process stopped by each signal reports. */
+const STOP_EXIT_CODES: Readonly<Record<RunnerStopSignal, number>> = { SIGTERM: 143, SIGINT: 130 };
+
 export interface RunnerHold {
 	/** Idempotently release this hold. If no branches remain, aggregate termination begins. */
 	release(): void;
@@ -222,8 +221,12 @@ export interface HyperchartRunnerController {
 	activeBranchIds(): Promise<readonly BranchId[]>;
 	/** Launch the reserved initial branches and resolve with the outcome at aggregate termination. */
 	start(): Promise<RunnerOutcome>;
-	/** Stop every live branch and close the controller without terminating the host process. */
-	stop(): Promise<void>;
+	/**
+	 * Stop every live branch and close the controller; `start()` then resolves as `stopped`. The controller never touches
+	 * its process: which signals call this, and whether the process exits afterwards, is the host's. `signal` is what the
+	 * stopped status names, `SIGTERM` by default.
+	 */
+	stop(signal?: RunnerStopSignal): Promise<void>;
 	/** Keep an accepting controller alive across idle gaps with no live branches. */
 	acquireHold(): RunnerHold;
 	/** Create only a durable branch head. No executor or runtime is started. */
@@ -405,9 +408,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	/** Open user gates awaiting a host's confirmation; see user_gate_delivery.ts. */
 	private readonly gateDelivery: UserGateDeliveryState = createUserGateDeliveryState();
 	private readonly gateTransport: UserGateTransport;
-	private shutdownSignal: NodeJS.Signals | undefined;
-	private readonly onSigterm = AsyncLocalStorage.bind(() => void this.close("SIGTERM"));
-	private readonly onSigint = AsyncLocalStorage.bind(() => void this.close("SIGINT"));
+	private shutdownSignal: RunnerStopSignal | undefined;
 
 	constructor(
 		private readonly config: HyperchartRunnerConfig & { runDir: string },
@@ -458,10 +459,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		};
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
-		if (this.config.ownsProcess !== false) {
-			process.on("SIGTERM", this.onSigterm);
-			process.on("SIGINT", this.onSigint);
-		}
 	}
 
 	onBranchChange(listener: () => void): () => void {
@@ -1688,9 +1685,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				terminalNotification,
 			});
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
-			if (terminalState === "failed") {
-				markProcessFailed(this.config);
-			}
 		} catch (terminalError) {
 			const message = terminalError instanceof Error ? terminalError.message : String(terminalError);
 			const fallbackNotification = defaultFailedTerminalNotificationPayload({
@@ -1709,7 +1703,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				})
 				.catch((statusError: unknown) => console.warn(`Hyperchart status write failed: ${errorMessage(statusError)}`));
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
-			markProcessFailed(this.config);
 			state = "failed";
 			error = message;
 		}
@@ -1866,12 +1859,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		}
 	}
 
-	async stop(): Promise<void> {
-		await this.close("SIGTERM", false);
-	}
-
-	/** Signal handlers exit the standalone runner; embedded hosts use stop(). */
-	private async close(signal: NodeJS.Signals, exitProcess = true): Promise<void> {
+	async stop(signal: RunnerStopSignal = "SIGTERM"): Promise<void> {
 		if (this.phase !== "accepting") {
 			return;
 		}
@@ -1922,7 +1910,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				result.status === "rejected" ? [`${entries[index]!.branchId} disposal: ${errorMessage(result.reason)}`] : [],
 			),
 		];
-		const exitCode = signal === "SIGTERM" ? 143 : 130;
 		const error =
 			cleanupErrors.length === 0
 				? undefined
@@ -1932,7 +1919,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			branchIds: [],
 			pid: process.pid,
 			heartbeatAt: Date.now(),
-			exitCode,
+			exitCode: STOP_EXIT_CODES[signal],
 			error,
 		});
 		await this.rootStore
@@ -1944,9 +1931,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			...(error === undefined ? {} : { error }),
 			branches: entries.map(stoppedOutcome),
 		});
-		if (exitProcess) {
-			process.exit(exitCode);
-		}
 	}
 
 	private async steerSession(
@@ -1972,8 +1956,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.heartbeat = undefined;
 		this.stopControl?.();
 		this.stopControl = undefined;
-		process.off("SIGTERM", this.onSigterm);
-		process.off("SIGINT", this.onSigint);
 	}
 
 	private async closeEventDelivery(): Promise<void> {
@@ -2086,28 +2068,55 @@ async function prepareRunnerController(
 			error: message,
 			terminalNotification,
 		});
-		markProcessFailed(config);
 		throw error;
 	}
 }
 
-/** Compatibility wrapper: create a controller, launch its initial seeds, and await closure. */
+/**
+ * The host of a run with a process of its own: creates a controller, launches its initial seeds and awaits closure.
+ * SIGTERM and SIGINT stop the run and exit with the signal's code, a second one ends the process at once; a failed run
+ * sets the exit code. A host sharing its process uses the controller itself.
+ */
 export async function runHyperchartRunner(
 	config: HyperchartRunnerConfig,
 	buildExecutor: ExecutorFactory,
 ): Promise<void> {
+	let controller: HyperchartRunnerController;
 	try {
-		const controller = await createHyperchartRunnerController(config, buildExecutor);
-		await controller.start();
+		controller = await createHyperchartRunnerController(config, buildExecutor);
 	} catch {
 		// Factory failures are already reported through operational run status.
-	}
-}
-
-/** A failed run is the exit code of a process of its own, never of one shared with an embedding host. */
-function markProcessFailed({ ownsProcess }: RunnerCommonConfig): void {
-	if (ownsProcess !== false) {
 		process.exitCode = 1;
+		return;
+	}
+	let stoppedBy: RunnerStopSignal = "SIGTERM";
+	const onSignal = (signal: RunnerStopSignal) => {
+		releaseSignals();
+		stoppedBy = signal;
+		void controller.stop(signal).catch((error: unknown) => {
+			console.error(`Hyperchart runner did not stop cleanly: ${errorMessage(error)}`);
+			process.exit(STOP_EXIT_CODES[signal]);
+		});
+	};
+	const releaseSignals = () => {
+		process.off("SIGTERM", onSignal);
+		process.off("SIGINT", onSignal);
+	};
+	process.on("SIGTERM", onSignal);
+	process.on("SIGINT", onSignal);
+	try {
+		const { state } = await controller.start();
+		switch (state) {
+			case "complete":
+				return;
+			case "failed":
+				process.exitCode = 1;
+				return;
+			case "stopped":
+				process.exit(STOP_EXIT_CODES[stoppedBy]);
+		}
+	} finally {
+		releaseSignals();
 	}
 }
 

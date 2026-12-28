@@ -85,5 +85,6 @@ export type {
 	RunnerForkOptions,
 	RunnerHold,
 	RunnerOutcome,
+	RunnerStopSignal,
 	SteerableAgentExecutor,
 } from "./runner_main.js";

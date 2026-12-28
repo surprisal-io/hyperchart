@@ -40,10 +40,6 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 2_00
 	}
 }
 
-async function closeWithoutExiting(controller: unknown, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
-	await (controller as { close(signal: NodeJS.Signals, exitProcess: boolean): Promise<void> }).close(signal, false);
-}
-
 function storedRecordSeqIds(runDir: string): number[] {
 	return readFileSync(join(runDir, "log.jsonl"), "utf8")
 		.trim()
@@ -215,7 +211,7 @@ describe("multi-branch process runner", () => {
 		);
 
 		await expect(controller.startBranch("main")).rejects.toThrow(/must be started.*controller\.start/);
-		await closeWithoutExiting(controller);
+		await controller.stop();
 		await controller.start();
 
 		expect(built).toBe(0);
@@ -281,7 +277,7 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = closeWithoutExiting(controller, "SIGINT").then(() => {
+		const closing = controller.stop("SIGINT").then(() => {
 			closeResolved = true;
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
@@ -332,7 +328,7 @@ describe("multi-branch process runner", () => {
 		const completion = controller.start();
 		await waitFor(() => executor.emit !== undefined);
 
-		await closeWithoutExiting(controller, "SIGINT");
+		await controller.stop("SIGINT");
 		await completion;
 
 		expect(executor.disposed).toBe(true);
@@ -388,7 +384,7 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = closeWithoutExiting(controller).then(() => {
+		const closing = controller.stop().then(() => {
 			closeResolved = true;
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
@@ -467,7 +463,7 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = closeWithoutExiting(controller).then(() => {
+		const closing = controller.stop().then(() => {
 			closeResolved = true;
 		});
 		expect(await experimentOutcome).toMatchObject({
@@ -1267,7 +1263,7 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 		const completion = controller.start();
 		await waitFor(() => executor.emit !== undefined);
 
-		await closeWithoutExiting(controller, "SIGINT");
+		await controller.stop("SIGINT");
 		await completion;
 
 		expect(executor.disposed).toBe(true);
