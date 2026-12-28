@@ -69,6 +69,7 @@ import {
 	readFinishOutcome,
 	recordDurableConversationIdInTx,
 	withSamplingParams,
+	type DurableConversationReadyContext,
 } from "@surprisal/pi-durable-hyperchart";
 import { start } from "./helpers/execution.js";
 
@@ -281,6 +282,14 @@ function createMemoryProgressSink(): {
 		},
 	};
 	return { sink, patches, sessions };
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
 }
 
 describe("PiDurableAgentExecutor", () => {
@@ -4862,6 +4871,190 @@ describe("PiDurableAgentExecutor", () => {
 					err instanceof SessionFailed || (err instanceof Error && err.message.includes("Simulated disk I/O failure")),
 			),
 		).toBe(true);
+	});
+
+	describe("onConversationReady", () => {
+		const actionUid = { chart: "ready", state: "work", action: "worker" };
+		const effect = {
+			kind: "agent" as const,
+			id: "ready:work:worker:1:1",
+			actionUid,
+			sessionId: "sess-ready",
+			action: {
+				uid: actionUid,
+				kind: "agent" as const,
+				name: "worker",
+				model: "mock/mock-model",
+				thinking: "low",
+				tools: ["read"],
+				onFail: { nudge: 0, restart: 0 },
+			},
+			task: "Do the work",
+			events: ["DONE"],
+		};
+		const finishing = () =>
+			makeAssistantMessage(
+				[{ type: "toolCall", id: "f_ready", name: "finish", arguments: { event: "DONE" } }],
+				"toolUse",
+			);
+
+		it("gives the host the configured conversation and waits for it before the first model request", async () => {
+			const dir = await makeTempDir();
+			const mock = createMockModels(finishing);
+			const { harness } = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions: [],
+			});
+			const entered = deferred();
+			const release = deferred();
+			const seen: DurableConversationReadyContext[] = [];
+			const executor = new PiDurableAgentExecutor({
+				harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				async onConversationReady(ready) {
+					seen.push(ready);
+					expect((await harness.snapshot(AgentDoc, ready.conversationId, BACKGROUND_CONTEXT))?.cwd).toBe(dir);
+					entered.resolve();
+					await release.promise;
+				},
+			});
+			try {
+				const outcome = new Promise((resolve) => executor.start(effect, resolve));
+				await entered.promise;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(mock.getCallCount()).toBe(0);
+				release.resolve();
+				expect(await outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+				expect(seen).toEqual([
+					{
+						invocationId: "sess-ready",
+						branchId: "main",
+						actionUid,
+						agentName: "worker",
+						conversationId: await lookupDurableConversationId(harness, durableSessionKey("main", "sess-ready")),
+						restored: false,
+						cwd: dir,
+						model: { provider: "mock", modelId: "mock-model" },
+						thinkingLevel: "low",
+						tools: ["read", "finish"],
+					},
+				]);
+
+				// The same invocation again (a nudge, a retry) runs in the same conversation.
+				expect(
+					await new Promise((resolve) => executor.start({ ...effect, id: "ready:work:worker:1:2" }, resolve)),
+				).toEqual({
+					kind: "completed",
+					event: { type: "DONE" },
+				});
+				expect(seen.map(({ conversationId, restored }) => ({ conversationId, restored }))).toEqual([
+					{ conversationId: seen[0]?.conversationId, restored: false },
+					{ conversationId: seen[0]?.conversationId, restored: true },
+				]);
+			} finally {
+				await executor.dispose();
+			}
+		});
+
+		it("lets the host make the model available that the action names", async () => {
+			const dir = await makeTempDir();
+			const mock = createMockModels(finishing);
+			const provider = mock.models.getProvider("mock");
+			if (provider === undefined) {
+				throw new Error("mock provider missing");
+			}
+			// As in a host that loads only the models registered with it.
+			const models = createModels();
+			const { harness } = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models,
+				cwd: dir,
+				extensions: [],
+			});
+			const executor = new PiDurableAgentExecutor({
+				harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				onConversationReady: () => models.setProvider(provider),
+			});
+			try {
+				expect(await new Promise((resolve) => executor.start(effect, resolve))).toEqual({
+					kind: "completed",
+					event: { type: "DONE" },
+				});
+			} finally {
+				await executor.dispose();
+			}
+		});
+
+		it("fails the action without a model request when the host refuses the conversation", async () => {
+			const dir = await makeTempDir();
+			const mock = createMockModels(finishing);
+			const { harness } = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions: [],
+			});
+			const executor = new PiDurableAgentExecutor({
+				harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				onConversationReady: async () => {
+					throw new Error("no such machine");
+				},
+			});
+			try {
+				expect(await new Promise((resolve) => executor.start(effect, resolve))).toEqual({
+					kind: "failed",
+					failure: { kind: "runtime", retryable: false, message: "no such machine" },
+				});
+				expect(mock.getCallCount()).toBe(0);
+			} finally {
+				await executor.dispose();
+			}
+		});
+
+		it("cancels the host's context with the action and submits nothing", async () => {
+			const dir = await makeTempDir();
+			const mock = createMockModels(finishing);
+			const { harness } = await openStandaloneDurableHarness({
+				storage: { kind: "memory" },
+				models: mock.models,
+				cwd: dir,
+				extensions: [],
+			});
+			const entered = deferred();
+			const outcomes: unknown[] = [];
+			const executor = new PiDurableAgentExecutor({
+				harness,
+				ownsHarness: true,
+				workDir: dir,
+				branchId: "main",
+				onConversationReady: (_ready, context) =>
+					new Promise((_resolve, reject) => {
+						context.abortSignal?.addEventListener("abort", () => reject(new Error("host stopped waiting")), {
+							once: true,
+						});
+						entered.resolve();
+					}),
+			});
+			try {
+				executor.start(effect, (outcome) => outcomes.push(outcome));
+				await entered.promise;
+				await executor.cancel(actionUid);
+				expect(outcomes).toEqual([]);
+				expect(mock.getCallCount()).toBe(0);
+			} finally {
+				await executor.dispose();
+			}
+		});
 	});
 
 	it("marks progress cancelled when stopped before opening a conversation", async () => {

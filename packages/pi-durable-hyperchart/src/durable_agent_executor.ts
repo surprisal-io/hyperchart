@@ -92,6 +92,19 @@ export type DurableSessionOverrides = Readonly<{
 	samplingParams?: Readonly<Record<string, JsonValue>>;
 }>;
 
+/** The conversation an invocation is about to run in, with the configuration resolved for it. */
+export type DurableConversationReadyContext = DurableSessionOverridesContext &
+	Readonly<{
+		conversationId: ConversationId;
+		/** Whether the conversation existed before: a nudge, a retry, a resumed session, or recovery after a host restart. */
+		restored: boolean;
+		cwd: string;
+		model?: ModelRef;
+		thinkingLevel?: ModelThinkingLevel;
+		/** The tools filter including `finish`; absent when the conversation gets every tool of its extensions. */
+		tools?: readonly string[];
+	}>;
+
 export type DurableExecutorOptions = Readonly<{
 	harness: Harness;
 	ownsHarness?: boolean;
@@ -107,6 +120,12 @@ export type DurableExecutorOptions = Readonly<{
 	resolveSessionOverrides?: (
 		context: DurableSessionOverridesContext,
 	) => Promise<DurableSessionOverrides | undefined> | DurableSessionOverrides | undefined;
+	/**
+	 * Awaited before each prompt is submitted, once the conversation is created and configured, so a host can register it
+	 * (its model, its folder) before the first model request. Called again for the same conversation on nudges and
+	 * restarts: keep it idempotent. A rejection fails the action; `context` is cancelled with the action.
+	 */
+	onConversationReady?: (ready: DurableConversationReadyContext, context: Context) => Promise<void> | void;
 	sessionProgress?: SessionProgressSink;
 	schemaRegistry?: SchemaRegistry;
 }>;
@@ -125,6 +144,7 @@ type RunResult = Readonly<{ outcome: AgentOutcome; stats: SessionProgressPatch }
 
 type InvocationSpec = Readonly<{
 	definition: AgentDefinition;
+	identity: DurableSessionOverridesContext;
 	reads: Awaited<ReturnType<typeof resolveReads>>;
 	model: ModelRef | undefined;
 	thinkingLevel: ModelThinkingLevel | undefined;
@@ -384,20 +404,22 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			modelRoles,
 			toolsets,
 		});
-		const overrides = await this.options.resolveSessionOverrides?.({
+		const identity: DurableSessionOverridesContext = {
 			invocationId: effect.sessionId,
 			branchId,
 			actionUid: effect.actionUid,
 			agentName: definition.name,
 			...(definition.role === undefined ? {} : { declaredRole: definition.role }),
 			...(definition.toolset === undefined ? {} : { declaredToolset: definition.toolset }),
-		});
+		};
+		const overrides = await this.options.resolveSessionOverrides?.(identity);
 		const model = overrides?.model ?? plan.modelRef;
 		const tools = overrides?.tools ?? plan.tools;
 		const cwd = overrides?.cwd ?? workDir;
 		const strictFinish = overrides?.strictFinish === true;
 		return {
 			definition,
+			identity,
 			reads,
 			model: typeof model === "string" ? parseModelRef(model) : model,
 			thinkingLevel: (overrides?.thinkingLevel ?? plan.thinkingLevel) as ModelThinkingLevel | undefined,
@@ -488,6 +510,19 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				.slice(entries.map((entry) => ResetEntry.is(entry)).lastIndexOf(true) + 1)
 				.some((entry) => UserEntry.is(entry));
 		}
+		await this.options.onConversationReady?.(
+			{
+				...spec.identity,
+				conversationId: conversation.id,
+				restored,
+				cwd: spec.cwd,
+				...(spec.model === undefined ? {} : { model: spec.model }),
+				...(spec.thinkingLevel === undefined ? {} : { thinkingLevel: spec.thinkingLevel }),
+				...(spec.toolNames === undefined ? {} : { tools: spec.toolNames }),
+			},
+			context,
+		);
+		throwIfStopped(run);
 		await this.validateResolvedAgent(conversation, context);
 
 		const detachProgress = await this.attachProgress(run, conversation, spec.definition);

@@ -13,7 +13,6 @@ import { readRunStatus } from "../../packages/hyperchart/src/runtime/generic/run
 import {
 	createHyperchartRunnerController,
 	runnerBranchIds,
-	runHyperchartRunner,
 	type SteerableAgentExecutor,
 } from "../../packages/hyperchart/src/runner/runner_main.js";
 
@@ -40,8 +39,10 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 2_00
 	}
 }
 
-async function closeWithoutExiting(controller: unknown, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
-	await (controller as { close(signal: NodeJS.Signals, exitProcess: boolean): Promise<void> }).close(signal, false);
+/** Runs a fixture chart to its end. */
+async function runToEnd(...args: Parameters<typeof createHyperchartRunnerController>): Promise<void> {
+	const controller = await createHyperchartRunnerController(...args);
+	await controller.start();
 }
 
 function storedRecordSeqIds(runDir: string): number[] {
@@ -215,7 +216,7 @@ describe("multi-branch process runner", () => {
 		);
 
 		await expect(controller.startBranch("main")).rejects.toThrow(/must be started.*controller\.start/);
-		await closeWithoutExiting(controller);
+		await controller.stop();
 		await controller.start();
 
 		expect(built).toBe(0);
@@ -223,7 +224,6 @@ describe("multi-branch process runner", () => {
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 143,
 		});
 	});
 
@@ -281,7 +281,7 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = closeWithoutExiting(controller, "SIGINT").then(() => {
+		const closing = controller.stop().then(() => {
 			closeResolved = true;
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
@@ -297,11 +297,10 @@ describe("multi-branch process runner", () => {
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 130,
 		});
 	});
 
-	it("records signal-shutdown disposal failures while preserving the signal exit code", async () => {
+	it("records disposal failures of a stopped run", async () => {
 		const root = mkdtempSync(join(tmpdir(), "hyperchart-close-cleanup-failure-"));
 		roots.push(root);
 		const workDir = join(root, "work");
@@ -332,14 +331,13 @@ describe("multi-branch process runner", () => {
 		const completion = controller.start();
 		await waitFor(() => executor.emit !== undefined);
 
-		await closeWithoutExiting(controller, "SIGINT");
+		await controller.stop();
 		await completion;
 
 		expect(executor.disposed).toBe(true);
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 130,
 			error: expect.stringMatching(/cleanup failed.*dispose exploded/),
 		});
 	});
@@ -388,7 +386,7 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = closeWithoutExiting(controller).then(() => {
+		const closing = controller.stop().then(() => {
 			closeResolved = true;
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
@@ -467,13 +465,13 @@ describe("multi-branch process runner", () => {
 		await entered;
 
 		let closeResolved = false;
-		const closing = closeWithoutExiting(controller).then(() => {
+		const closing = controller.stop().then(() => {
 			closeResolved = true;
 		});
 		expect(await experimentOutcome).toMatchObject({
 			branchId: "experiment",
 			outcome: "failed",
-			error: "Runner stopped by SIGTERM",
+			error: "Runner stopped",
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(closeResolved).toBe(false);
@@ -581,7 +579,7 @@ describe("multi-branch process runner", () => {
 			`${JSON.stringify({ kind: "branch", op: "create", seqId: 1, branchId: "main", headSeqId: null, committedAt: 1 })}\n`,
 		);
 		let built = 0;
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -633,7 +631,7 @@ describe("multi-branch process runner", () => {
 
 		const built: Array<{ branchId: string; executor: CompletingExecutor }> = [];
 		const activity = { active: 0, max: 0 };
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -1027,7 +1025,7 @@ describe("multi-branch process runner", () => {
 		const started = new Promise<void>((resolve) => {
 			disposalStarted = resolve;
 		});
-		const running = runHyperchartRunner(
+		const running = runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -1080,7 +1078,7 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 		const observedReads = new Map<string, string>();
 		const workspaceByBranch = new Map<string, string>();
 
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -1267,14 +1265,13 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 		const completion = controller.start();
 		await waitFor(() => executor.emit !== undefined);
 
-		await closeWithoutExiting(controller, "SIGINT");
+		await controller.stop();
 		await completion;
 
 		expect(executor.disposed).toBe(true);
 		expect(await withRunStorage(fixtureStorage(runDir), () => readRunStatus(fixtureRunId(runDir)))).toMatchObject({
 			state: "stopped",
 			branchIds: [],
-			exitCode: 130,
 		});
 	});
 
@@ -1306,7 +1303,7 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 				.join("\n")}\n`,
 		);
 		const activity = { active: 0, max: 0 };
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),

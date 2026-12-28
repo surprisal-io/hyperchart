@@ -216,7 +216,7 @@ export interface HyperchartRunnerController {
 	activeBranchIds(): Promise<readonly BranchId[]>;
 	/** Launch the reserved initial branches and resolve with the outcome at aggregate termination. */
 	start(): Promise<RunnerOutcome>;
-	/** Stop every live branch and close the controller without terminating the host process. */
+	/** Stop every live branch and close the controller. When to call it, and what the process does then, is the host's. */
 	stop(): Promise<void>;
 	/** Keep an accepting controller alive across idle gaps with no live branches. */
 	acquireHold(): RunnerHold;
@@ -399,9 +399,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	/** Open user gates awaiting a host's confirmation; see user_gate_delivery.ts. */
 	private readonly gateDelivery: UserGateDeliveryState = createUserGateDeliveryState();
 	private readonly gateTransport: UserGateTransport;
-	private shutdownSignal: NodeJS.Signals | undefined;
-	private readonly onSigterm = AsyncLocalStorage.bind(() => void this.close("SIGTERM"));
-	private readonly onSigint = AsyncLocalStorage.bind(() => void this.close("SIGINT"));
+	private stopping = false;
 
 	constructor(
 		private readonly config: HyperchartRunnerConfig & { runDir: string },
@@ -452,8 +450,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		};
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
-		process.on("SIGTERM", this.onSigterm);
-		process.on("SIGINT", this.onSigint);
 	}
 
 	onBranchChange(listener: () => void): () => void {
@@ -1646,7 +1642,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private async finishAggregate(finalOutcome: RunnerBranchOutcome): Promise<void> {
-		if (this.shutdownSignal !== undefined) {
+		if (this.stopping) {
 			return;
 		}
 		const failed = this.outcomes.filter((entry) => entry.outcome === "failed");
@@ -1680,9 +1676,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				terminalNotification,
 			});
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
-			if (terminalState === "failed") {
-				process.exitCode = 1;
-			}
 		} catch (terminalError) {
 			const message = terminalError instanceof Error ? terminalError.message : String(terminalError);
 			const fallbackNotification = defaultFailedTerminalNotificationPayload({
@@ -1701,7 +1694,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				})
 				.catch((statusError: unknown) => console.warn(`Hyperchart status write failed: ${errorMessage(statusError)}`));
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
-			process.exitCode = 1;
 			state = "failed";
 			error = message;
 		}
@@ -1859,15 +1851,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	async stop(): Promise<void> {
-		await this.close("SIGTERM", false);
-	}
-
-	/** Signal handlers exit the standalone runner; embedded hosts use stop(). */
-	private async close(signal: NodeJS.Signals, exitProcess = true): Promise<void> {
 		if (this.phase !== "accepting") {
 			return;
 		}
-		this.shutdownSignal = signal;
+		this.stopping = true;
 		this.phase = "closing";
 		this.holdCount = 0;
 		this.stopLifetimeResources();
@@ -1876,7 +1863,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.initialReplayBarrier.resolve();
 		const entries = [...this.live.values()];
 		const stoppedOutcome = (entry: BranchEntry): RunnerBranchOutcome => {
-			const message = `Runner stopped by ${signal}`;
+			const message = "Runner stopped";
 			return {
 				branchId: entry.branchId,
 				outcome: "failed",
@@ -1897,7 +1884,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		const setupResults = await Promise.allSettled(entries.map((entry) => entry.setup ?? Promise.resolve()));
 		const operationResults = await Promise.all(entries.map((entry) => this.awaitAdmittedOperations(entry)));
 		const disposalResults = await Promise.allSettled(entries.map((entry) => this.disposeEntry(entry)));
-		if (this.phase !== "closing" || this.shutdownSignal !== signal) {
+		if (this.phase !== "closing") {
 			return;
 		}
 		this.live.clear();
@@ -1914,17 +1901,14 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				result.status === "rejected" ? [`${entries[index]!.branchId} disposal: ${errorMessage(result.reason)}`] : [],
 			),
 		];
-		const exitCode = signal === "SIGTERM" ? 143 : 130;
 		const error =
-			cleanupErrors.length === 0
-				? undefined
-				: `Runner stopped by ${signal}; cleanup failed: ${cleanupErrors.join("; ")}`;
+			cleanupErrors.length === 0 ? undefined : `Runner stopped; cleanup failed: ${cleanupErrors.join("; ")}`;
 		await this.rootStore.patchRunStatus({
 			state: "stopped",
 			branchIds: [],
 			pid: process.pid,
 			heartbeatAt: Date.now(),
-			exitCode,
+			exitCode: undefined,
 			error,
 		});
 		await this.rootStore
@@ -1936,9 +1920,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			...(error === undefined ? {} : { error }),
 			branches: entries.map(stoppedOutcome),
 		});
-		if (exitProcess) {
-			process.exit(exitCode);
-		}
 	}
 
 	private async steerSession(
@@ -1964,8 +1945,6 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		this.heartbeat = undefined;
 		this.stopControl?.();
 		this.stopControl = undefined;
-		process.off("SIGTERM", this.onSigterm);
-		process.off("SIGINT", this.onSigint);
 	}
 
 	private async closeEventDelivery(): Promise<void> {
@@ -2078,21 +2057,7 @@ async function prepareRunnerController(
 			error: message,
 			terminalNotification,
 		});
-		process.exitCode = 1;
 		throw error;
-	}
-}
-
-/** Compatibility wrapper: create a controller, launch its initial seeds, and await closure. */
-export async function runHyperchartRunner(
-	config: HyperchartRunnerConfig,
-	buildExecutor: ExecutorFactory,
-): Promise<void> {
-	try {
-		const controller = await createHyperchartRunnerController(config, buildExecutor);
-		await controller.start();
-	} catch {
-		// Factory failures are already reported through operational run status.
 	}
 }
 

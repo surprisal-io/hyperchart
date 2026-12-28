@@ -149,7 +149,7 @@ type ChartRuntimeOptions = {
 
 ## In-process runner controller
 
-`createHyperchartRunnerController()` prepares one parsed chart and shared journal, reserves the configured `branchId` or `branchIds` as initial seeds, and returns before launching them. `start()` launches those seeds only after their all-initial replay barrier and resolves with a `RunnerOutcome` when the aggregate runner terminates: `state` (`complete`, `failed`, or `stopped`), the aggregate `error`, and each settled branch outcome, whose `results` are the accepted state results of a branch that reached a terminal state. A finished run replays to its terminal state and resolves without starting agents. `runHyperchartRunner()` is the compatibility wrapper that creates the controller and awaits `start()`. Signal shutdown waits for every branch disposal; cleanup failures are recorded in stopped status while the process still uses the signal-derived exit code.
+`createHyperchartRunnerController()` prepares one parsed chart and shared journal, reserves the configured `branchId` or `branchIds` as initial seeds, and returns before launching them. `start()` launches those seeds only after their all-initial replay barrier and resolves with a `RunnerOutcome` when the aggregate runner terminates: `state` (`complete`, `failed`, or `stopped`), the aggregate `error`, and each settled branch outcome, whose `results` are the accepted state results of a branch that reached a terminal state. A finished run replays to its terminal state and resolves without starting agents. `stop()` waits for every branch disposal and records cleanup failures in the stopped status. Signals and the process are the host's (see [Where a run lives](#where-a-run-lives)).
 
 ```ts
 const controller = await createHyperchartRunnerController(config, buildExecutor);
@@ -470,6 +470,16 @@ function never has to work out which run it belongs to. Use it instead of proces
 every run and every branch of the process. Script actions and script guards run in a subprocess and cannot
 receive it.
 
+### Where a run lives
+
+Where a run lives is its host's choice: a process of its own, as the Pi and Claude hosts do, or a process the host
+already has, as in Pi Roam. The core has only the controller: `start()` runs the chart, `stop()` stops every live branch,
+records the run as `stopped` and closes the journal. It installs no signal handlers and neither exits nor sets an exit
+code. A host that ends without calling `stop()` leaves the run as after a crash.
+
+`status.json` records the `pid` of the process hosting the controller. Only a host that gives each run its own process
+may stop a run by signalling that pid.
+
 ## Guards
 
 ### `runGuard()`
@@ -760,7 +770,7 @@ artifact, schema, executor, run-directory, settings, status, and notification I/
 `@surprisal/hyperchart/runner`:
 
 ```text
-createHyperchartRunnerController, runHyperchartRunner, parseRunnerConfig, readRunnerConfig, readRunnerConfigFromStdin
+createHyperchartRunnerController, parseRunnerConfig, readRunnerConfig, readRunnerConfigFromStdin
 listHyperchartBranchPage, getHyperchartBranch, forkHyperchartRun, rewindHyperchartRun
 user-interaction scanning, presentation confirmation, response, and arbitration controls
 user gate delivery functions over UserGateDeliveryState, DEFAULT_USER_GATE_DELIVERY

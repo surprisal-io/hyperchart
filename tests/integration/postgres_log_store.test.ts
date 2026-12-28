@@ -1384,7 +1384,7 @@ describePg("PostgresLogStore", () => {
 		const { tmpdir } = await import("node:os");
 		const { join } = await import("node:path");
 		const { resolveRunPaths } = await import("../../packages/hyperchart/src/runtime/generic/run_paths.js");
-		const { runHyperchartRunner } = await import("../../packages/hyperchart/src/runner/runner_main.js");
+		const { createHyperchartRunnerController } = await import("../../packages/hyperchart/src/runner/runner_main.js");
 		const root = mkdtempSync(join(tmpdir(), "hyperchart-pg-nodir-"));
 		try {
 			const chartPath = join(root, "simple.chart.ts");
@@ -1402,7 +1402,7 @@ export default chart({ kind: "chart", id: "pg-simple", initial: "done", states: 
 				layout: "sha256" as const,
 			};
 			const runDir = resolveRunPaths(pgRunId, storage).runDir;
-			await runHyperchartRunner(
+			const controller = await createHyperchartRunnerController(
 				{
 					runId: pgRunId,
 					branchId: "main",
@@ -1423,6 +1423,7 @@ export default chart({ kind: "chart", id: "pg-simple", initial: "done", states: 
 					steer: async () => undefined,
 				}),
 			);
+			await controller.start();
 			const pgReader = await openReader(pgRunId);
 			const pgStatus = await pgReader.readRunStatus();
 			expect(pgStatus?.state).toBe("complete");
