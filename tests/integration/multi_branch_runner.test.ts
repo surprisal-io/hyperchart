@@ -13,7 +13,6 @@ import { readRunStatus } from "../../packages/hyperchart/src/runtime/generic/run
 import {
 	createHyperchartRunnerController,
 	runnerBranchIds,
-	runHyperchartRunner,
 	type SteerableAgentExecutor,
 } from "../../packages/hyperchart/src/runner/runner_main.js";
 
@@ -38,6 +37,12 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 2_00
 		}
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
+}
+
+/** Runs a fixture chart to its end. */
+async function runToEnd(...args: Parameters<typeof createHyperchartRunnerController>): Promise<void> {
+	const controller = await createHyperchartRunnerController(...args);
+	await controller.start();
 }
 
 function storedRecordSeqIds(runDir: string): number[] {
@@ -574,7 +579,7 @@ describe("multi-branch process runner", () => {
 			`${JSON.stringify({ kind: "branch", op: "create", seqId: 1, branchId: "main", headSeqId: null, committedAt: 1 })}\n`,
 		);
 		let built = 0;
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -626,7 +631,7 @@ describe("multi-branch process runner", () => {
 
 		const built: Array<{ branchId: string; executor: CompletingExecutor }> = [];
 		const activity = { active: 0, max: 0 };
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -1020,7 +1025,7 @@ describe("multi-branch process runner", () => {
 		const started = new Promise<void>((resolve) => {
 			disposalStarted = resolve;
 		});
-		const running = runHyperchartRunner(
+		const running = runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -1073,7 +1078,7 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 		const observedReads = new Map<string, string>();
 		const workspaceByBranch = new Map<string, string>();
 
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),
@@ -1298,7 +1303,7 @@ export default chart({ kind: "chart", id: "workspace-isolation", initial: "write
 				.join("\n")}\n`,
 		);
 		const activity = { active: 0, max: 0 };
-		await runHyperchartRunner(
+		await runToEnd(
 			{
 				runId: "run",
 				storage: fixtureStorage(runDir),

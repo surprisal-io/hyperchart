@@ -2061,33 +2061,6 @@ async function prepareRunnerController(
 	}
 }
 
-/** Runs a chart in a process of its own, as the Pi and Claude hosts do: a signal stops the run, then the process exits. */
-export async function runHyperchartRunner(
-	config: HyperchartRunnerConfig,
-	buildExecutor: ExecutorFactory,
-): Promise<void> {
-	let stop = (): void => {};
-	try {
-		const controller = await createHyperchartRunnerController(config, buildExecutor);
-		stop = () => void controller.stop();
-		process.once("SIGTERM", stop);
-		process.once("SIGINT", stop);
-		const { state } = await controller.start();
-		if (state === "stopped") {
-			process.exit();
-		}
-		if (state === "failed") {
-			process.exitCode = 1;
-		}
-	} catch {
-		// Factory failures are already reported through operational run status.
-		process.exitCode = 1;
-	} finally {
-		process.off("SIGTERM", stop);
-		process.off("SIGINT", stop);
-	}
-}
-
 function commonRunnerConfig(config: HyperchartRunnerConfig & { runDir?: string }): RunnerCommonConfig {
 	const { branchId: _branchId, branchIds: _branchIds, runDir: _runDir, ...common } = config;
 	return common;

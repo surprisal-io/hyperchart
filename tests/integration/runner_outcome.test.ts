@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChartEvent } from "../../packages/hyperchart/src/core/types.js";
 import {
 	createHyperchartRunnerController,
-	runHyperchartRunner,
 	type HyperchartRunnerConfig,
 	type SteerableAgentExecutor,
 } from "../../packages/hyperchart/src/runner/runner_main.js";
@@ -169,51 +168,5 @@ describe("runner controller outcome", () => {
 		} finally {
 			exit.mockRestore();
 		}
-	});
-});
-
-describe("runner in a process of its own", () => {
-	it.each(["SIGTERM", "SIGINT"] as const)("stops the run on %s, then exits", async (signal) => {
-		const f = fixture();
-		await withRunStorage(f.storage, () => initializeRun(f.runId));
-		const agent = hangingAgent();
-		const before = signalListeners();
-		const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
-		try {
-			const running = runHyperchartRunner(configOf(f), () => agent.executor);
-			await agent.started;
-			const added = process.listeners(signal).filter((listener) => !before[signal].includes(listener));
-			expect(added).toHaveLength(1);
-			added[0]?.(signal);
-			await running;
-			expect(agent.disposed()).toBe(true);
-			expect(exit).toHaveBeenCalledOnce();
-			expect(signalListeners()).toEqual(before);
-			const status = await withRunStorage(f.storage, () => readRunStatus(f.runId));
-			expect(status?.state).toBe("stopped");
-			expect(status?.exitCode).toBeUndefined();
-			expect(status?.error).toBeUndefined();
-		} finally {
-			exit.mockRestore();
-		}
-	});
-
-	it("sets the exit code of a failed run and of a chart that never starts", async () => {
-		const f = fixture();
-		await withRunStorage(f.storage, () => initializeRun(f.runId));
-		const before = signalListeners();
-		await runHyperchartRunner(configOf(f), () => ({
-			...hangingAgent().executor,
-			start: (_effect, emit) =>
-				emit({ kind: "failed", failure: { kind: "runtime", retryable: false, message: "provider unavailable" } }),
-		}));
-		expect(process.exitCode).toBe(1);
-		expect(signalListeners()).toEqual(before);
-
-		process.exitCode = 0;
-		writeFileSync(f.chartPath, "export default 1;");
-		await runHyperchartRunner(configOf(f), () => hangingAgent().executor);
-		expect(process.exitCode).toBe(1);
-		expect(signalListeners()).toEqual(before);
 	});
 });

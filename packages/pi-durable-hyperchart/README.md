@@ -107,9 +107,9 @@ const executor = new PiDurableAgentExecutor({
 
 A `finish` recovered from before a crash needs no model request, so the callback is not called for it.
 
-## Embedding the runner
+## Running in the host's process
 
-`createHyperchartRunnerController()` leaves signals and the exit code to its host: stop its runs with `controller.stop()` from the host's own shutdown, before the `Harness` closes. See the [runtime API](../../docs/api/runtime.md#the-hosts-process).
+A run on a shared `Harness` lives in the host's process. Stop it with `controller.stop()` from the host's own shutdown, before the `Harness` closes. See [Where a run lives](../../docs/api/runtime.md#where-a-run-lives).
 
 ## Live steering (`steer()`)
 

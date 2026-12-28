@@ -70,7 +70,6 @@ export {
 	readRunnerConfig,
 	readRunnerConfigFromStdin,
 	runnerBranchIds,
-	runHyperchartRunner,
 } from "./runner_main.js";
 export type {
 	BranchFailure,
