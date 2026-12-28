@@ -22,6 +22,7 @@ packages/
 ├── hyperchart/
 │   ├── src/core/
 │   ├── src/runtime/
+│   ├── src/projection/     pull request diffs: extractor, embedder, renderer/
 │   └── src/host/
 ├── claude-hyperchart/
 │   ├── src/
@@ -139,6 +140,8 @@ TUI stories live under `Hyperchart/TUI`. They render the real compact `RunWidget
 
 The core package build bundles the standalone inspector client into `packages/hyperchart/dist/inspector-web/`. If browser inspector behavior or React dependencies change, run the full package build and verify both `client.js` and `styles.css` are present.
 
+It also builds the projection renderer from `src/projection/renderer/` into one page, `packages/hyperchart/dist/projection-renderer/index.html`. The renderer imports the Inspector's components from `src/react/`, so a change of the graph, the side panel or the stylesheet changes both. `tests/integration/projection_*.test.ts` and `inspector_browser.test.ts` build what they test and drive it in Chromium; without the browser of the installed `playwright-core` (`npx playwright-core install chromium`) those cases are skipped.
+
 The README inspector image must be captured from a deterministic Storybook fixture, not assembled as a mockup.
 
 ## Package boundaries
@@ -217,6 +220,7 @@ Documentation is part of the change.
 | host models or adapters | `docs/integration.md`, `docs/api/host.md` |
 | React components, CSS, themes, portals | `docs/integration.md`, `docs/api/react.md`, Storybook, package README |
 | examples | `docs/examples.md`, runnable source/test |
+| projection extractor, renderer or commands | `docs/api/projection.md` |
 | package exports/dependencies | root README, affected package README, matching page under `docs/api/` |
 | visible product identity | README assets and their surrounding alt text/copy |
 

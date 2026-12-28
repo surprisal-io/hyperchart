@@ -1,10 +1,13 @@
 import { ArrowPathIcon, CheckBadgeIcon } from "@heroicons/react/24/outline";
 import type { HyperchartStateInfo } from "../../../types.js";
+import { CodeSourceButtons } from "../code/CodeSourceButton.js";
+import { useStateCode } from "../code/state-code.js";
 import { validationRetryLabel } from "../helpers/state.js";
 import { ExpandablePre } from "../ui/ExpandablePre.js";
 import { Section } from "../ui/Section.js";
 
 export function ValidationSection({ state }: { state: HyperchartStateInfo }) {
+	const code = useStateCode(state.id);
 	const validationLabel = validationRetryLabel(state);
 	const guard = state.validationPolicy?.guard;
 	const policy = state.validationPolicy?.onFail;
@@ -52,6 +55,7 @@ export function ValidationSection({ state }: { state: HyperchartStateInfo }) {
 					</dl>
 				</div>
 			)}
+			<CodeSourceButtons sources={code?.guard} />
 			{validationLabel && (
 				<div className="inline-flex max-w-full items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-[var(--hc-amber-text)]">
 					<ArrowPathIcon className="h-3 w-3 shrink-0" aria-hidden="true" />

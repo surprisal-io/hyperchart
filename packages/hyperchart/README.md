@@ -50,6 +50,7 @@ Optional chart-level `args` metadata gives hosts serializable descriptions and J
 | `@surprisal/hyperchart/package.json` | package metadata |
 | `@surprisal/hyperchart/inspect` | run inspection, inspector server, and session transcripts |
 | `@surprisal/hyperchart/sessions` | session progress, steering, and run status |
+| `@surprisal/hyperchart/projection` | chart diffs for pull requests: extractor, renderer page and [commands](https://github.com/surprisal-io/hyperchart/blob/main/docs/api/projection.md) |
 
 The host runtime overlay distinguishes map actions held behind a `concurrency` gate as `waiting`; admitted or invoked actions remain `running`. In the React inspector, agent cards show declared role/toolset metadata, resolved model/tool configuration and the effective `onFail` policy, while a selected run state's `Runtime` section owns its live-session controls and actual launch-plan summary. `HyperchartRunStrip` accepts the lightweight chart/run summaries from `readSessionSnapshot()` directly and hides progress when its three summary progress fields are omitted or incomplete.
 

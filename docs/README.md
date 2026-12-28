@@ -21,6 +21,7 @@ Hyperchart is a TypeScript statechart runtime for work that may span scripts, ag
 ## Embed Hyperchart
 
 - [Runtime and durability](runtime-and-durability.md) — generic runtime, durable facts, projection, status overlays, and replay compatibility.
+- [Chart changes in pull requests](api/projection.md) — the built-in GitHub Projections extractor, renderer and script viewer.
 - [Host and React integration](integration.md) — host adapters, canonical models, React components, CSS, themes, portals, and SSR.
 
 ## Reference

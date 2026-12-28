@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -22,6 +31,12 @@ try {
 				"dist/react/styles.css",
 				"dist/inspector-web/client.js",
 				"dist/inspector-web/styles.css",
+				"dist/projection/index.js",
+				"dist/projection/index.d.ts",
+				"dist/projection/extract.js",
+				"dist/projection/embed.js",
+				"dist/projection-renderer/index.html",
+				"dist/projection-renderer/renderer.json",
 				"LICENSE",
 				"README.md",
 			],
@@ -214,6 +229,7 @@ import * as runner from "@surprisal/hyperchart/runner";
 import * as inspect from "@surprisal/hyperchart/inspect";
 import * as sessions from "@surprisal/hyperchart/sessions";
 import * as coreReact from "@surprisal/hyperchart/react";
+import * as projection from "@surprisal/hyperchart/projection";
 import * as claudeHost from "@surprisal/claude-hyperchart";
 import * as command from "@surprisal/pi-hyperchart/command";
 import * as piHost from "@surprisal/pi-hyperchart/pi-host";
@@ -225,9 +241,10 @@ if (typeof runtime.ChartRuntime !== "function" || typeof runtime.JsonlLogStore !
 if (typeof runner.listHyperchartBranchPage !== "function" || typeof runner.createHyperchartRunnerController !== "function") throw new Error("runner exports missing");
 if ("listHyperchartBranchPage" in runtime || "loadBranchProjection" in runtime || "PROJECTOR_VERSION" in runtime || "listHyperchartBranches" in runtime || "latestPinsByPath" in runtime || "materializeWorkspace" in runtime || "finalMachineFailureMessage" in runtime) throw new Error("runtime compatibility/projection exports remain");
 if (typeof inspect.hyperchartRunFromRunId !== "function" || typeof inspect.openRunInspector !== "function" || "hyperchartRunFromRunDir" in inspect) throw new Error("inspect exports invalid");
-if (typeof sessions.updateSessionProgress !== "function" || typeof sessions.queueSessionSteering !== "function") throw new Error("sessions exports missing");
+if (typeof sessions.updateSessionProgress !== "function" || typeof sessions.readSessionProgress !== "function") throw new Error("sessions exports missing");
 if (typeof command.requestHyperchartCommand !== "function") throw new Error("command exports missing");
 if (typeof piHost.createPiHyperchartHost !== "function" || typeof piHost.piHyperchartHost?.readChartSnapshot !== "function" || typeof piHost.piHyperchartHost?.readRunOverview !== "function" || "readRunSnapshot" in piHost.piHyperchartHost) throw new Error("Pi host exports invalid");
+if (typeof projection.extractHypercharts !== "function" || typeof projection.embedComparison !== "function" || !projection.readRendererPage().includes('id="root"')) throw new Error("projection exports missing");
 if (typeof coreReact.HyperchartInspectorDialog !== "function") throw new Error("core React exports missing");
 if (typeof claudeHost.resolveClaudeSubagentDefinitionDirs !== "function") throw new Error("Claude host exports missing");
 if (typeof react.HyperchartInspectorDialog !== "function") throw new Error("React exports missing");
@@ -241,6 +258,7 @@ if (typeof extension !== "function" && typeof extension.default !== "function") 
 `,
 	);
 	execFileSync(process.execPath, ["smoke.mjs"], { cwd: consumer, stdio: "inherit" });
+	validateProjectionCommands(consumer);
 
 	writeFileSync(
 		resolve(consumer, "smoke.ts"),
@@ -268,6 +286,7 @@ import type {
   BranchFailureKind as RunnerBranchFailureKind,
   RunnerBranchOutcome,
 } from "@surprisal/hyperchart/runner";
+import { extractHypercharts, type HyperchartExtraction } from "@surprisal/hyperchart/projection";
 import type { GuardContext, Runtime, SchemaCheck } from "@surprisal/hyperchart/runtime";
 import type {
   HyperchartHostAdapter,
@@ -276,6 +295,7 @@ import type {
   HyperchartSummaryInfo,
 } from "@surprisal/hyperchart/host";
 import type { HyperchartInspectorDialogProps, HyperchartRunStripProps } from "@surprisal/pi-hyperchart/react";
+export const packedExtraction: Promise<HyperchartExtraction> = extractHypercharts({ root: "." });
 const { chart } = refs<{ topic: string }, Record<never, never>>();
 const capturedRevision = currentVersion("notes.md");
 const revisionRead: ArtifactVersionCst = artifactVersion(capturedRevision);
@@ -375,6 +395,41 @@ export type SmokeTypes =
 		}
 	}
 	console.log("Clean tarball runtime and type imports passed.");
+}
+
+/** Runs the projection the way a downstream `projection.json` and its workflow do, from `node_modules`. */
+function validateProjectionCommands(consumer) {
+	const chartDirectory = resolve(consumer, ".hypercharts/smoke");
+	mkdirSync(chartDirectory, { recursive: true });
+	writeFileSync(
+		resolve(chartDirectory, "chart.ts"),
+		`import { chart, final, tsAction } from "@surprisal/hyperchart";
+export default chart({ kind: "chart", id: "smoke", initial: "run", states: { run: { kind: "state", action: tsAction("./run.mjs", "run"), transitions: { DONE: "done" } }, done: final() } });
+`,
+	);
+	const command = (name, args) =>
+		execFileSync(process.execPath, [`node_modules/@surprisal/hyperchart/dist/projection/${name}.js`, ...args], {
+			cwd: consumer,
+			encoding: "utf8",
+		});
+	const extractions = [1, 2].map((version) => {
+		writeFileSync(
+			resolve(chartDirectory, "run.mjs"),
+			`export const run = () => ({ type: "DONE", version: ${version} });\n`,
+		);
+		return JSON.parse(command("extract", ["--root", "."]));
+	});
+	const [before, after] = extractions.map((extraction) => ({ extraction }));
+	if (after.extraction.metadata?.code.files[".hypercharts/smoke/run.mjs"]?.text.includes("version: 2") !== true) {
+		throw new Error("packed projection extractor did not read the chart's script");
+	}
+	writeFileSync(resolve(consumer, "comparison.json"), JSON.stringify({ before, after }));
+	command("embed", ["comparison.json", "page.html"]);
+	const page = readFileSync(resolve(consumer, "page.html"), "utf8");
+	if (!page.includes('id="hyperchart-projection-document"') || !page.includes("version: 2")) {
+		throw new Error("packed projection page does not hold the comparison");
+	}
+	console.log(`Packed projection commands passed; a page is ${Buffer.byteLength(page)} bytes.`);
 }
 
 function walk(path, output) {
