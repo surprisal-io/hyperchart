@@ -7,6 +7,7 @@ import {
 	UserEntry,
 	type ConversationId,
 	type Cursor,
+	type EntryId,
 	type EntryRecord,
 	type Harness,
 	type UsageState,
@@ -93,6 +94,108 @@ export function usageFromDurableState(usage: UsageState | undefined): DurableUsa
 	return { totalTokens, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd };
 }
 
+export class ConversationActivityCounter {
+	private readonly toolCallsByAssistantEntry = new Map<EntryId, number>();
+	private toolCalls = 0;
+
+	record(entries: readonly EntryRecord[]): void {
+		for (const entry of entries) {
+			if (!AssistantEntry.is(entry) || this.toolCallsByAssistantEntry.has(entry.id)) {
+				continue;
+			}
+			const msg = entry.model?.[0];
+			const count =
+				msg?.role === "assistant" && Array.isArray(msg.content)
+					? msg.content.filter((block) => block.type === "toolCall").length
+					: 0;
+			this.toolCallsByAssistantEntry.set(entry.id, count);
+			this.toolCalls += count;
+		}
+	}
+
+	get turnCount(): number {
+		return this.toolCallsByAssistantEntry.size;
+	}
+
+	get toolCount(): number {
+		return this.toolCalls;
+	}
+}
+
+export function lastAssistantTextFromEntries(entries: readonly EntryRecord[]): string | undefined {
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		const entry = entries[index];
+		if (entry === undefined || !AssistantEntry.is(entry)) {
+			continue;
+		}
+		const message = entry.model?.[0];
+		if (message?.role !== "assistant") {
+			continue;
+		}
+		const text = extractModelText(message.content, "")?.trim();
+		if (text !== undefined && text.length > 0) {
+			return text;
+		}
+	}
+	return undefined;
+}
+
+export function lastAssistantErrorFromEntries(entries: readonly EntryRecord[]): string | undefined {
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		const entry = entries[index];
+		if (entry === undefined || !AssistantEntry.is(entry)) {
+			continue;
+		}
+		const message = entry.model?.[0];
+		if (message?.role !== "assistant") {
+			continue;
+		}
+		if (message.stopReason === "error") {
+			return message.errorMessage ?? "Model returned an error";
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+export function extractModelText(content: unknown, separator = "\n\n"): string | undefined {
+	if (typeof content === "string") {
+		return content.length === 0 ? undefined : content;
+	}
+	if (!Array.isArray(content)) {
+		return undefined;
+	}
+	const parts = content.flatMap((block) => {
+		if (block !== null && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
+			const text = (block as { text: unknown }).text;
+			return typeof text === "string" ? [text] : [];
+		}
+		return [];
+	});
+	return parts.length === 0 ? undefined : parts.join(separator);
+}
+
+export function extractAssistantThinking(content: unknown, separator = ""): string | undefined {
+	if (!Array.isArray(content)) {
+		return undefined;
+	}
+	const parts = content.flatMap((block) => {
+		if (
+			block !== null &&
+			typeof block === "object" &&
+			"type" in block &&
+			block.type === "thinking" &&
+			"thinking" in block
+		) {
+			const thinking = (block as { thinking: unknown }).thinking;
+			return typeof thinking === "string" ? [thinking] : [];
+		}
+		return [];
+	});
+	const joined = parts.join(separator);
+	return joined.trim().length > 0 ? joined : undefined;
+}
+
 function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageInfo[] {
 	const id = String(entry.id);
 	const modelMessage = entry.model?.[0];
@@ -124,11 +227,8 @@ function messagesFromDurableEntry(entry: EntryRecord): HyperchartSessionMessageI
 			return [];
 		}
 		const out: HyperchartSessionMessageInfo[] = [];
-		const thinking = message.content
-			.filter((block): block is Extract<typeof block, { type: "thinking" }> => block.type === "thinking")
-			.map((block) => block.thinking)
-			.join("\n\n");
-		if (thinking.length > 0) {
+		const thinking = extractAssistantThinking(message.content, "\n\n");
+		if (thinking !== undefined) {
 			out.push(messageInfo(`${id}:reasoning`, "reasoning", thinking, timestamp));
 		}
 		const text = extractModelText(message.content);
@@ -185,23 +285,6 @@ function messageInfo(
 		text: truncateTranscriptText(text),
 		...(timestamp === undefined ? {} : { timestamp }),
 	};
-}
-
-function extractModelText(content: unknown): string | undefined {
-	if (typeof content === "string") {
-		return content.length === 0 ? undefined : content;
-	}
-	if (!Array.isArray(content)) {
-		return undefined;
-	}
-	const parts = content.flatMap((block) => {
-		if (block !== null && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
-			const text = (block as { text: unknown }).text;
-			return typeof text === "string" ? [text] : [];
-		}
-		return [];
-	});
-	return parts.length === 0 ? undefined : parts.join("\n\n");
 }
 
 function stringifyJson(value: unknown): string {

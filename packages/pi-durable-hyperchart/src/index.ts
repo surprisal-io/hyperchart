@@ -34,7 +34,6 @@ export {
 	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
 	openStandaloneDurableHarness,
-	recordDurableConversationId,
 	recordDurableConversationIdInTx,
 	writeHyperchartInvocationInTx,
 } from "./sessions.js";

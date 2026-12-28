@@ -102,17 +102,6 @@ export async function recordDurableConversationIdInTx(
 	doc.conversations[sessionKey] = conversationId;
 }
 
-export async function recordDurableConversationId(
-	harness: Harness,
-	sessionKey: string,
-	conversationId: ConversationId,
-	context: Context = BACKGROUND_CONTEXT,
-): Promise<void> {
-	await harness.commit(async (tx) => {
-		await recordDurableConversationIdInTx(tx, sessionKey, conversationId);
-	}, context);
-}
-
 export async function writeHyperchartInvocationInTx(
 	tx: Tx,
 	conversationId: ConversationId,

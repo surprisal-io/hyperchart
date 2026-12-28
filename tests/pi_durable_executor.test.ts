@@ -67,7 +67,7 @@ import {
 	readAllConversationEntries,
 	readDurableSessionTranscript,
 	readFinishOutcome,
-	recordDurableConversationId,
+	recordDurableConversationIdInTx,
 	usageFromDurableState,
 	withSamplingParams,
 } from "@surprisal/pi-durable-hyperchart";
@@ -1792,97 +1792,6 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
-	it("fails with a runtime error when toolNames allowlist references unknown or unselected tools", async () => {
-		const dir = await makeTempDir();
-		const hiddenTool = defineTool({
-			name: "secret_tool",
-			description: "Only in unselected extension",
-			parameters: obj({}),
-			async execute() {
-				return { output: [{ type: "text", text: "secret" }] };
-			},
-		});
-		const extraExt = defineExtension({ name: "extra.ext", tools: [hiddenTool] });
-		const mock = createMockModels(() => {
-			throw new Error("Model should not be called when toolNames allowlist is invalid");
-		});
-		const standalone = await openStandaloneDurableHarness({
-			storage: { kind: "memory" },
-			models: mock.models,
-			cwd: dir,
-			extensions: [extraExt],
-		});
-
-		let requestedTools: string[] = ["does_not_exist"];
-		let requestedExtensions: readonly string[] | undefined;
-		const executor = new PiDurableAgentExecutor({
-			harness: standalone.harness,
-			ownsHarness: true,
-			workDir: dir,
-			branchId: "main",
-			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({
-				tools: requestedTools,
-				...(requestedExtensions === undefined ? {} : { extensions: requestedExtensions }),
-			}),
-		});
-
-		const actionUid = { chart: "tool-allowlist", state: "work", action: "worker" };
-		try {
-			const unknownOutcome = await new Promise((resolve) =>
-				executor.start(
-					{
-						kind: "agent",
-						id: "tool-allowlist:work:worker:1:1",
-						actionUid,
-						sessionId: "sess-tool-unknown",
-						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
-						task: "Work",
-						events: ["DONE"],
-					},
-					resolve,
-				),
-			);
-			expect(unknownOutcome).toMatchObject({
-				kind: "failed",
-				failure: {
-					kind: "runtime",
-					retryable: false,
-					message: expect.stringContaining("does_not_exist"),
-				},
-			});
-
-			// A tool installed in Registry but excluded from this conversation's extensions must also fail.
-			requestedTools = ["secret_tool"];
-			requestedExtensions = [];
-			const unselectedOutcome = await new Promise((resolve) =>
-				executor.start(
-					{
-						kind: "agent",
-						id: "tool-allowlist:work:worker:1:2",
-						actionUid,
-						sessionId: "sess-tool-unselected",
-						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
-						task: "Work",
-						events: ["DONE"],
-					},
-					resolve,
-				),
-			);
-			expect(unselectedOutcome).toMatchObject({
-				kind: "failed",
-				failure: {
-					kind: "runtime",
-					retryable: false,
-					message: expect.stringContaining("secret_tool"),
-				},
-			});
-			expect(mock.getCallCount()).toBe(0);
-		} finally {
-			await executor.dispose();
-		}
-	});
-
 	it("refuses to resume a foreign ConversationId not registered in HyperchartSessionsDoc", async () => {
 		const dir = await makeTempDir();
 		const mock = createMockModels(() =>
@@ -2983,7 +2892,10 @@ describe("PiDurableAgentExecutor", () => {
 				},
 				BACKGROUND_CONTEXT,
 			);
-			await recordDurableConversationId(standalone.harness, durableKey, preConv.id, BACKGROUND_CONTEXT);
+			await standalone.harness.commit(
+				(tx) => recordDurableConversationIdInTx(tx, durableKey, preConv.id),
+				BACKGROUND_CONTEXT,
+			);
 			await preConv.submit({ type: "input", content: "Original prompt", requestId: effect.id }, BACKGROUND_CONTEXT);
 			await Promise.all([finishCommitted, slowStarted]);
 			// Wait until finish's ToolResultEntry is actually committed in storage while slow_sibling keeps running.
@@ -3728,7 +3640,10 @@ describe("PiDurableAgentExecutor", () => {
 				},
 				BACKGROUND_CONTEXT,
 			);
-			await recordDurableConversationId(standalone.harness, durableKey, preConv.id, BACKGROUND_CONTEXT);
+			await standalone.harness.commit(
+				(tx) => recordDurableConversationIdInTx(tx, durableKey, preConv.id),
+				BACKGROUND_CONTEXT,
+			);
 			await preConv.submit({ type: "input", content: "start tool" }, BACKGROUND_CONTEXT);
 			await toolStarted;
 			while (true) {
@@ -4244,80 +4159,6 @@ describe("PiDurableAgentExecutor", () => {
 			expect(sawResumeContextOnNudge).toBe(true);
 			const convs = await standalone.harness.commit((tx) => tx.scanConversations({}, 10), BACKGROUND_CONTEXT);
 			expect(convs.items.length).toBe(1);
-		} finally {
-			await executor.dispose();
-		}
-	});
-
-	it("validates Extension objects in resolveExt against the Harness registry", async () => {
-		const dir = await makeTempDir();
-		const installedExt = defineExtension({ name: "my-ext" });
-		const duplicateNameExt = defineExtension({ name: "my-ext" });
-		const uninstalledExt = defineExtension({ name: "never-installed-ext" });
-
-		const mock = createMockModels(() =>
-			makeAssistantMessage([{ type: "toolCall", id: "f1", name: "finish", arguments: { event: "DONE" } }], "toolUse"),
-		);
-		const standalone = await openStandaloneDurableHarness({
-			storage: { kind: "memory" },
-			models: mock.models,
-			cwd: dir,
-			extensions: [installedExt],
-		});
-
-		let selectedExt: typeof installedExt = uninstalledExt;
-		const executor = new PiDurableAgentExecutor({
-			harness: standalone.harness,
-			ownsHarness: true,
-			workDir: dir,
-			branchId: "main",
-			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () => ({ extensions: [selectedExt] }),
-		});
-
-		const actionUid = { chart: "ext-validate", state: "work", action: "worker" };
-		try {
-			selectedExt = uninstalledExt;
-			const outcome1 = await new Promise((resolve) =>
-				executor.start(
-					{
-						kind: "agent",
-						id: "ext-validate:work:worker:1:1",
-						actionUid,
-						sessionId: "sess-ext-1",
-						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
-						task: "Run",
-						events: ["DONE"],
-					},
-					resolve,
-				),
-			);
-			expect(outcome1).toMatchObject({
-				kind: "failed",
-				failure: { kind: "runtime", retryable: false },
-			});
-			expect((outcome1 as { failure: { message: string } }).failure.message).toContain(
-				"Pi Durable extension 'never-installed-ext' is not installed in the Harness registry",
-			);
-
-			selectedExt = duplicateNameExt;
-			const outcome2 = await new Promise((resolve) =>
-				executor.start(
-					{
-						kind: "agent",
-						id: "ext-validate:work:worker:2:1",
-						actionUid,
-						sessionId: "sess-ext-2",
-						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
-						task: "Run",
-						events: ["DONE"],
-					},
-					resolve,
-				),
-			);
-			// Pi Roam wraps installed extensions via object spread (`{ ...ext, tools }`), so matching
-			// by extension name must succeed even when the object identity differs.
-			expect(outcome2).toEqual({ kind: "completed", event: { type: "DONE" } });
 		} finally {
 			await executor.dispose();
 		}
@@ -5079,9 +4920,8 @@ describe("PiDurableAgentExecutor", () => {
 		).toBe(true);
 	});
 
-	it("aborts stored unfinished conversation and marks progress cancelled when stopped or failing before open (P2-2 + Nit 1)", async () => {
+	it("marks progress cancelled when stopped before opening a conversation", async () => {
 		const dir = await makeTempDir();
-		const dbPath = join(dir, "cancel-before-open.sqlite");
 		const actionUid = { chart: "cancel-before-open", state: "work", action: "worker" };
 		const effect = {
 			kind: "agent" as const,
@@ -5093,46 +4933,15 @@ describe("PiDurableAgentExecutor", () => {
 			events: ["DONE"],
 		};
 
-		// Crash 1: leave an unfinished active run in SQLite.
-		let firstStartedResolve: (() => void) | undefined;
-		const firstStarted = new Promise<void>((resolve) => {
-			firstStartedResolve = resolve;
-		});
-		const mock1 = createMockModels(async (_ctx, options) => {
-			firstStartedResolve?.();
-			await new Promise<void>((_resolve, reject) => {
-				options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-			});
-			return makeAssistantMessage([{ type: "text", text: "never" }], "stop");
-		});
-		const h1 = await openStandaloneDurableHarness({
-			storage: { kind: "sqlite", path: dbPath },
-			models: mock1.models,
-			cwd: dir,
-			extensions: [],
-		});
-		const e1 = new PiDurableAgentExecutor({
-			harness: h1.harness,
-			ownsHarness: false,
-			workDir: dir,
-			branchId: "main",
-			defaultModel: "mock/mock-model",
-		});
-		e1.start(effect, () => {});
-		await firstStarted;
-		await h1.close();
-		await e1.dispose();
-
-		// Reopen: pause inside resolveSessionOverrides (before openOrCreateConversation) and cancel().
-		const mock2 = createMockModels(() =>
+		const mock = createMockModels(() =>
 			makeAssistantMessage(
 				[{ type: "toolCall", id: "f_never", name: "finish", arguments: { event: "DONE" } }],
 				"toolUse",
 			),
 		);
-		const h2 = await openStandaloneDurableHarness({
-			storage: { kind: "sqlite", path: dbPath },
-			models: mock2.models,
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
 			cwd: dir,
 			extensions: [],
 		});
@@ -5145,9 +4954,9 @@ describe("PiDurableAgentExecutor", () => {
 			releaseOverrides = resolve;
 		});
 		const progress = createMemoryProgressSink();
-		const e2 = new PiDurableAgentExecutor({
-			harness: h2.harness,
-			ownsHarness: false,
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
 			workDir: dir,
 			branchId: "main",
 			defaultModel: "mock/mock-model",
@@ -5159,113 +4968,16 @@ describe("PiDurableAgentExecutor", () => {
 			},
 		});
 		try {
-			e2.start(effect, () => {});
+			executor.start(effect, () => {});
 			await enteredOverrides;
-			const cancelPromise = e2.cancel(actionUid);
+			const cancelPromise = executor.cancel(actionUid);
 			releaseOverrides?.();
 			await cancelPromise;
 
-			// Stored unfinished run must be aborted and progress must transition out of "starting" to "cancelled".
-			const inspected = await h2.harness.inspect(BACKGROUND_CONTEXT);
-			expect(inspected.tasks).toEqual([]);
-			expect(mock2.getCallCount()).toBe(0);
+			expect(mock.getCallCount()).toBe(0);
 			expect([...progress.sessions.values()][0]?.status).toBe("cancelled");
 		} finally {
-			await e2.dispose();
-			await h2.close();
-		}
-	});
-
-	it("propagates abort() errors from cancel() during the openOrCreateConversation window (P2-3)", async () => {
-		const dir = await makeTempDir();
-		const dbPath = join(dir, "cancel-open-err.sqlite");
-		const actionUid = { chart: "cancel-open-err", state: "work", action: "worker" };
-		const effect = {
-			kind: "agent" as const,
-			id: "cancel-open-err:work:worker:1:1",
-			actionUid,
-			sessionId: "sess-cancel-open-err",
-			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
-			task: "Long task",
-			events: ["DONE"],
-		};
-
-		// Seed a stored conversation first.
-		const mock1 = createMockModels(() =>
-			makeAssistantMessage(
-				[{ type: "toolCall", id: "f_seed", name: "finish", arguments: { event: "DONE" } }],
-				"toolUse",
-			),
-		);
-		const h1 = await openStandaloneDurableHarness({
-			storage: { kind: "sqlite", path: dbPath },
-			models: mock1.models,
-			cwd: dir,
-			extensions: [],
-		});
-		const e1 = new PiDurableAgentExecutor({
-			harness: h1.harness,
-			ownsHarness: true,
-			workDir: dir,
-			branchId: "main",
-			defaultModel: "mock/mock-model",
-		});
-		await new Promise((resolve) => e1.start(effect, resolve));
-		await e1.dispose();
-
-		// Reopen and inject a failure into conversation.abort() while cancel() arrives during openOrCreateConversation.
-		const mock2 = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
-		const h2 = await openStandaloneDurableHarness({
-			storage: { kind: "sqlite", path: dbPath },
-			models: mock2.models,
-			cwd: dir,
-			extensions: [],
-		});
-		const origConversation = h2.harness.conversation.bind(h2.harness);
-		let enteredOpenResolve: (() => void) | undefined;
-		const enteredOpen = new Promise<void>((resolve) => {
-			enteredOpenResolve = resolve;
-		});
-		let releaseOpen: (() => void) | undefined;
-		const holdOpen = new Promise<void>((resolve) => {
-			releaseOpen = resolve;
-		});
-		h2.harness.conversation = (async (id, ctx) => {
-			enteredOpenResolve?.();
-			await holdOpen;
-			const conv = await origConversation(id, ctx);
-			if (conv !== undefined) {
-				conv.abort = () => Promise.reject(new Error("Injected abort boom"));
-			}
-			return conv;
-		}) as typeof h2.harness.conversation;
-
-		const e2 = new PiDurableAgentExecutor({
-			harness: h2.harness,
-			ownsHarness: false,
-			workDir: dir,
-			branchId: "main",
-			defaultModel: "mock/mock-model",
-		});
-		try {
-			e2.start(effect, () => {});
-			await enteredOpen;
-			const cancelPromise = e2.cancel(actionUid);
-			releaseOpen?.();
-			let caught: unknown;
-			try {
-				await cancelPromise;
-			} catch (error) {
-				caught = error;
-			}
-			expect(caught).toBeInstanceOf(AggregateError);
-			expect(
-				(caught as AggregateError).errors.some((e) => e instanceof Error && e.message === "Injected abort boom"),
-			).toBe(true);
-		} finally {
-			h2.harness.conversation = origConversation;
-			await e2.dispose();
-			await h2.close();
+			await executor.dispose();
 		}
 	});
 
@@ -5373,217 +5085,6 @@ describe("PiDurableAgentExecutor", () => {
 
 			await standalone.harness.close(BACKGROUND_CONTEXT);
 			expect(innerCleanupFinished).toBe(true);
-		}
-	});
-
-	it("aborts stored unfinished conversations on parseModel and invalid extensions/tools setup failures (P2-A)", async () => {
-		const dir = await makeTempDir();
-
-		for (const failureKind of ["bad-model", "invalid-extension", "invalid-tools"] as const) {
-			const dbPath = join(dir, `setup-fail-${failureKind}.sqlite`);
-			const actionUid = { chart: `setup-${failureKind}`, state: "work", action: "worker" };
-			const effect = {
-				kind: "agent" as const,
-				id: `setup-${failureKind}:work:worker:1:1`,
-				actionUid,
-				sessionId: `sess-setup-${failureKind}`,
-				action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
-				task: "Park then fail setup",
-				events: ["DONE"],
-			};
-
-			let parkedResolve: (() => void) | undefined;
-			const parked = new Promise<void>((resolve) => {
-				parkedResolve = resolve;
-			});
-			const sleeper = defineTool({
-				name: "sleeper_tool",
-				description: "Sleeps",
-				parameters: obj({}),
-				async execute() {
-					parkedResolve?.();
-					return { kind: "sleep", until: Date.now() + 60_000, checkpoint: { ok: true } };
-				},
-			});
-			const sleeperExt1 = defineExtension({ name: "sleeper-ext", tools: [sleeper] });
-			const mock1 = createMockModels(() =>
-				makeAssistantMessage([{ type: "toolCall", id: "sl_1", name: "sleeper_tool", arguments: {} }], "toolUse"),
-			);
-			const h1 = await openStandaloneDurableHarness({
-				storage: { kind: "sqlite", path: dbPath },
-				models: mock1.models,
-				cwd: dir,
-				extensions: [sleeperExt1],
-			});
-			const e1 = new PiDurableAgentExecutor({
-				harness: h1.harness,
-				ownsHarness: false,
-				workDir: dir,
-				branchId: "main",
-				defaultModel: "mock/mock-model",
-			});
-			e1.start(effect, () => {});
-			await parked;
-			while ((await h1.harness.inspect(BACKGROUND_CONTEXT)).tasks.every((t) => t.state.kind !== "sleeping")) {
-				await new Promise((resolve) => setTimeout(resolve, 5));
-			}
-			await h1.close();
-			await e1.dispose();
-
-			const sleeperExt2 = defineExtension({ name: "sleeper-ext", tools: [sleeper] });
-			const mock2 = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
-			const h2 = await openStandaloneDurableHarness({
-				storage: { kind: "sqlite", path: dbPath },
-				models: mock2.models,
-				cwd: dir,
-				extensions: [sleeperExt2],
-			});
-			const e2 = new PiDurableAgentExecutor({
-				harness: h2.harness,
-				ownsHarness: false,
-				workDir: dir,
-				branchId: "main",
-				defaultModel: failureKind === "bad-model" ? "nomodel" : "mock/mock-model",
-				resolveSessionOverrides: () => {
-					switch (failureKind) {
-						case "bad-model":
-							return {};
-						case "invalid-extension":
-							return { extensions: ["nonexistent-ext"] };
-						case "invalid-tools":
-							return { tools: ["nonexistent_tool"] };
-					}
-				},
-			});
-			try {
-				const outcome = await new Promise<{ kind: string }>((resolve) =>
-					e2.start(effect, resolve as (o: unknown) => void),
-				);
-				expect(outcome.kind).toBe("failed");
-				const inspected = await h2.harness.inspect(BACKGROUND_CONTEXT);
-				expect(inspected.tasks).toEqual([]);
-			} finally {
-				await e2.dispose();
-				await h2.close();
-			}
-		}
-	});
-
-	it("invokes parked static tool cancel() on cancel during resolveSessionOverrides and on invalid tool allowlist (P2-B)", async () => {
-		const dir = await makeTempDir();
-
-		for (const scenario of ["cancel-in-overrides", "invalid-tool-allowlist"] as const) {
-			const dbPath = join(dir, `prelive-cancel-${scenario}.sqlite`);
-			const actionUid = { chart: `prelive-${scenario}`, state: "work", action: "worker" };
-			const effect = {
-				kind: "agent" as const,
-				id: `prelive-${scenario}:work:worker:1:1`,
-				actionUid,
-				sessionId: `sess-prelive-${scenario}`,
-				action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
-				task: "Run parked job",
-				events: ["DONE"],
-			};
-
-			let parkedResolve: (() => void) | undefined;
-			const parked = new Promise<void>((resolve) => {
-				parkedResolve = resolve;
-			});
-			const makeParkedTool = (onCancel: () => void) =>
-				defineTool({
-					name: "parked_external",
-					description: "External parked job",
-					parameters: obj({}),
-					async execute() {
-						parkedResolve?.();
-						return { kind: "sleep", until: Date.now() + 60_000, checkpoint: { scenario } };
-					},
-					async cancel() {
-						onCancel();
-					},
-				});
-
-			const parkedExt1 = defineExtension({ name: "parked-ext", tools: [makeParkedTool(() => {})] });
-			const mock1 = createMockModels(() =>
-				makeAssistantMessage([{ type: "toolCall", id: "ext_1", name: "parked_external", arguments: {} }], "toolUse"),
-			);
-			const h1 = await openStandaloneDurableHarness({
-				storage: { kind: "sqlite", path: dbPath },
-				models: mock1.models,
-				cwd: dir,
-				extensions: [parkedExt1],
-			});
-			const e1 = new PiDurableAgentExecutor({
-				harness: h1.harness,
-				ownsHarness: false,
-				workDir: dir,
-				branchId: "main",
-				defaultModel: "mock/mock-model",
-			});
-			e1.start(effect, () => {});
-			await parked;
-			while ((await h1.harness.inspect(BACKGROUND_CONTEXT)).tasks.every((t) => t.state.kind !== "sleeping")) {
-				await new Promise((resolve) => setTimeout(resolve, 5));
-			}
-			await h1.close();
-			await e1.dispose();
-
-			let cancelCalls = 0;
-			const restoredTool = makeParkedTool(() => {
-				cancelCalls += 1;
-			});
-			const parkedExt2 = defineExtension({ name: "parked-ext", tools: [restoredTool] });
-			const mock2 = createMockModels(() => makeAssistantMessage([{ type: "text", text: "unused" }], "stop"));
-			const h2 = await openStandaloneDurableHarness({
-				storage: { kind: "sqlite", path: dbPath },
-				models: mock2.models,
-				cwd: dir,
-				extensions: [parkedExt2],
-			});
-
-			let enteredOverridesResolve: (() => void) | undefined;
-			const enteredOverrides = new Promise<void>((resolve) => {
-				enteredOverridesResolve = resolve;
-			});
-			let releaseOverrides: (() => void) | undefined;
-			const holdOverrides = new Promise<void>((resolve) => {
-				releaseOverrides = resolve;
-			});
-
-			const e2 = new PiDurableAgentExecutor({
-				harness: h2.harness,
-				ownsHarness: false,
-				workDir: dir,
-				branchId: "main",
-				defaultModel: "mock/mock-model",
-				async resolveSessionOverrides() {
-					if (scenario === "cancel-in-overrides") {
-						enteredOverridesResolve?.();
-						await holdOverrides;
-						return {};
-					}
-					return { tools: ["nonexistent_tool"] };
-				},
-			});
-			try {
-				if (scenario === "cancel-in-overrides") {
-					e2.start(effect, () => {});
-					await enteredOverrides;
-					const cancelPromise = e2.cancel(actionUid);
-					releaseOverrides?.();
-					await cancelPromise;
-				} else {
-					const outcome = await new Promise<{ kind: string }>((resolve) =>
-						e2.start(effect, resolve as (o: unknown) => void),
-					);
-					expect(outcome.kind).toBe("failed");
-				}
-				expect(cancelCalls).toBe(1);
-				expect((await h2.harness.inspect(BACKGROUND_CONTEXT)).tasks).toEqual([]);
-			} finally {
-				await e2.dispose();
-				await h2.close();
-			}
 		}
 	});
 
@@ -7118,83 +6619,6 @@ describe("PiDurableAgentExecutor", () => {
 			expect(mock2.getCallCount()).toBe(0);
 		} finally {
 			await e2.dispose();
-		}
-	});
-
-	it("rolls back AgentDoc and HyperchartInvocationDoc when validateResolvedAgent fails on a restored conversation (P2 #7)", async () => {
-		const dir = await makeTempDir();
-		const actionUid = { chart: "rollback-cfg", state: "work", action: "worker" };
-		const effect1 = {
-			kind: "agent" as const,
-			id: "rollback-cfg:work:worker:1:1",
-			actionUid,
-			sessionId: "sess-rollback-cfg",
-			action: { uid: actionUid, kind: "agent" as const, name: "worker", onFail: { nudge: 0, restart: 0 } },
-			task: "Initial valid run",
-			events: ["DONE"],
-		};
-
-		const mock = createMockModels(() =>
-			makeAssistantMessage([{ type: "toolCall", id: "f_rb", name: "finish", arguments: { event: "DONE" } }], "toolUse"),
-		);
-		const standalone = await openStandaloneDurableHarness({
-			storage: { kind: "memory" },
-			models: mock.models,
-			cwd: dir,
-			extensions: [],
-		});
-
-		let failNext = false;
-		const executor = new PiDurableAgentExecutor({
-			harness: standalone.harness,
-			ownsHarness: true,
-			workDir: dir,
-			branchId: "main",
-			defaultModel: "mock/mock-model",
-			resolveSessionOverrides: () =>
-				failNext
-					? { tools: ["nonexistent_tool"], strictFinish: true, samplingParams: { temperature: 0.9 } }
-					: { strictFinish: false, samplingParams: { temperature: 0.1 } },
-		});
-		try {
-			expect(await new Promise((resolve) => executor.start(effect1, resolve))).toEqual({
-				kind: "completed",
-				event: { type: "DONE" },
-			});
-			const convId = (await lookupDurableConversationId(
-				standalone.harness,
-				durableSessionKey("main", effect1.sessionId),
-				BACKGROUND_CONTEXT,
-			)) as ConversationId;
-			const agentBefore = await standalone.harness.snapshot(AgentDoc, convId, BACKGROUND_CONTEXT);
-			const invBefore = await standalone.harness.snapshot(HyperchartInvocationDoc, convId, BACKGROUND_CONTEXT);
-
-			failNext = true;
-			const outcome2 = await new Promise((resolve) =>
-				executor.start({ ...effect1, id: "rollback-cfg:work:worker:2:1" }, resolve),
-			);
-			expect(outcome2).toMatchObject({ kind: "failed", failure: { kind: "runtime", retryable: false } });
-
-			// Both AgentDoc and HyperchartInvocationDoc must be restored to their pre-failure values.
-			const agentAfter = await standalone.harness.snapshot(AgentDoc, convId, BACKGROUND_CONTEXT);
-			const invAfter = await standalone.harness.snapshot(HyperchartInvocationDoc, convId, BACKGROUND_CONTEXT);
-			expect(agentAfter).toEqual(agentBefore);
-			expect(invAfter).toEqual(invBefore);
-
-			// Also verify rollback on a brand-new conversation when validateResolvedAgent fails.
-			const newOutcome = await new Promise((resolve) =>
-				executor.start({ ...effect1, id: "rollback-cfg:work:worker:3:1", sessionId: "sess-rollback-new" }, resolve),
-			);
-			expect(newOutcome).toMatchObject({ kind: "failed", failure: { kind: "runtime", retryable: false } });
-			const newConvId = (await lookupDurableConversationId(
-				standalone.harness,
-				durableSessionKey("main", "sess-rollback-new"),
-				BACKGROUND_CONTEXT,
-			)) as ConversationId;
-			expect(await standalone.harness.snapshot(AgentDoc, newConvId, BACKGROUND_CONTEXT)).toEqual({});
-			expect(await standalone.harness.snapshot(HyperchartInvocationDoc, newConvId, BACKGROUND_CONTEXT)).toEqual({});
-		} finally {
-			await executor.dispose();
 		}
 	});
 

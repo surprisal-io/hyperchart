@@ -1,9 +1,8 @@
 import { BACKGROUND_CONTEXT, withCancel, type Context } from "@earendil-works/chord/context";
-import { copyJson, type JsonValue } from "@earendil-works/chord/json";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	AgentDoc,
-	AssistantEntry,
 	configure,
 	ConversationIdle,
 	LiveDoc,
@@ -11,11 +10,9 @@ import {
 	SessionFailed,
 	UsageDoc,
 	UserEntry,
-	type AgentState,
 	type Conversation,
 	type ConversationId,
 	type ConversationView,
-	type ConversationWatch,
 	type EntryId,
 	type EntryRecord,
 	type Extension,
@@ -69,11 +66,19 @@ import {
 	durableSessionKey,
 	isRegisteredDurableConversationId,
 	lookupDurableConversationId,
-	recordDurableConversationId,
 	recordDurableConversationIdInTx,
 	writeHyperchartInvocationInTx,
 } from "./sessions.js";
-import { readAllConversationEntries, readDurableSessionTranscript, usageFromDurableState } from "./transcript.js";
+import {
+	ConversationActivityCounter,
+	extractAssistantThinking,
+	extractModelText,
+	lastAssistantErrorFromEntries,
+	lastAssistantTextFromEntries,
+	readAllConversationEntries,
+	readDurableSessionTranscript,
+	usageFromDurableState,
+} from "./transcript.js";
 
 export { buildSessionPlan };
 export type { SessionPlan };
@@ -113,7 +118,6 @@ export type DurableExecutorOptions = Readonly<{
 	modelRoles?: Readonly<Record<string, string>>;
 	toolsets?: Readonly<Record<string, readonly string[]>>;
 	baseExtensions?: readonly (Extension | string)[];
-	parseModelRef?: (ref: string) => ModelRef;
 	resolveSessionOverrides?: (
 		context: DurableSessionOverridesContext,
 	) => Promise<DurableSessionOverrides | undefined> | DurableSessionOverrides | undefined;
@@ -124,7 +128,6 @@ export type DurableExecutorOptions = Readonly<{
 type RunProgressState = {
 	started: boolean;
 	terminalWritten: boolean;
-	cancelledClaimed: boolean;
 };
 
 type LiveInvocation = {
@@ -135,17 +138,9 @@ type LiveInvocation = {
 	generation: number;
 	cancelWait: (reason?: unknown) => void;
 	promptSubmitted: boolean;
-	progressState: RunProgressState;
-	watch?: ConversationWatch;
 	detachProgress?: () => Promise<void>;
 	abortPromise?: Promise<void>;
 };
-
-class AbortCleanupError extends Error {
-	constructor(readonly cause: unknown) {
-		super("Abort cleanup failed");
-	}
-}
 
 type RunOptions = {
 	sessionAttempt: number;
@@ -166,6 +161,18 @@ type ConversationAgentConfig = Readonly<{
 	maxTurns?: number;
 	extensions?: DurableSessionOverrides["extensions"];
 	toolNames?: readonly string[];
+}>;
+
+type InvocationSpec = Readonly<{
+	definition: AgentDefinition;
+	reads: Awaited<ReturnType<typeof resolveReads>>;
+	modelDisplay?: string;
+	thinkingLevel?: ModelThinkingLevel;
+	toolNames?: readonly string[];
+	cwd: string;
+	strictFinish: boolean;
+	agentConfig: ConversationAgentConfig;
+	invocationState: HyperchartInvocationState;
 }>;
 
 export function parseModelRef(ref: string): ModelRef {
@@ -322,9 +329,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				}
 			}
 			const liveEntries = [...this.live.entries()];
-			for (const [, entry] of liveEntries) {
-				entry.progressState.cancelledClaimed = true;
-			}
 			const activeRuns = [...this.runs.values()].flatMap((byGeneration) => [...byGeneration.values()]);
 			const activeCancellations = [...this.cancellations.values()].map((cancellation) => cancellation.promise);
 			this.live.clear();
@@ -338,7 +342,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				} catch (error) {
 					failures.push(error);
 				}
-				await this.patchTerminalProgress(entry.effect, "cancelled");
 				entry.abortPromise ??= this.abortConversation(entry.conversation);
 				await entry.abortPromise;
 			});
@@ -394,25 +397,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		}
 	}
 
-	private async abortStoredConversation(durableKey: string): Promise<void> {
-		try {
-			const mappedId = await lookupDurableConversationId(this.options.harness, durableKey, BACKGROUND_CONTEXT);
-			if (mappedId === undefined) {
-				return;
-			}
-			const existing = await this.options.harness.conversation(mappedId, BACKGROUND_CONTEXT);
-			if (existing === undefined) {
-				return;
-			}
-			await existing.abort(BACKGROUND_CONTEXT);
-		} catch (error) {
-			if (this.isCleanHarnessClose(error)) {
-				return;
-			}
-			throw error;
-		}
-	}
-
 	private cancelAction(actionUid: ActionUID, superseded: boolean): Promise<void> {
 		if (this.disposed) {
 			return this.disposal ?? Promise.resolve();
@@ -432,25 +416,19 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		const live = this.live.get(key);
 		if (live !== undefined) {
 			this.live.delete(key);
-			live.progressState.cancelledClaimed = true;
 			live.cancelWait(new Error(superseded ? "Superseded" : "Cancelled"));
 		}
 		const run = this.runs.get(key)?.get(generation);
 		const cancellation = (async () => {
 			const failures: unknown[] = [];
+			const abortWork: Promise<void>[] = [];
 			if (live !== undefined) {
 				try {
 					await live.detachProgress?.();
 				} catch (error) {
 					failures.push(error);
 				}
-				await this.patchTerminalProgress(live.effect, "cancelled");
-			}
-			const abortWork: Promise<void>[] = [];
-			if (live !== undefined) {
-				if (live.abortPromise === undefined) {
-					live.abortPromise = this.abortConversation(live.conversation);
-				}
+				live.abortPromise ??= this.abortConversation(live.conversation);
 				abortWork.push(live.abortPromise);
 			}
 			const results = await Promise.allSettled([...abortWork, ...(run === undefined ? [] : [run])]);
@@ -500,36 +478,41 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		previous: Promise<void>,
 	): Promise<void> {
 		const key = actionUidKey(effect.actionUid);
-		const progressState: RunProgressState = { started: false, terminalWritten: false, cancelledClaimed: false };
+		const progressState: RunProgressState = { started: false, terminalWritten: false };
 		let outcomeToEmit: AgentOutcome | undefined;
 		try {
+			let previousFailed = false;
 			try {
-				const result = await this.executeRun(key, effect, runOptions, generation, previous, progressState);
-				if (result === undefined || this.isStopped(key, generation)) {
-					return;
-				}
-				await this.publishFinalProgress(effect, result.outcome, result.progressStats);
-				if (this.isStopped(key, generation)) {
-					return;
-				}
-				progressState.terminalWritten = true;
-				outcomeToEmit = result.outcome;
+				await previous;
 			} catch (error: unknown) {
-				if (error instanceof AbortCleanupError) {
-					throw error.cause;
+				if (this.isStopped(key, generation)) {
+					throw error;
 				}
+				previousFailed = true;
 				outcomeToEmit = await this.prepareRunFailure(key, generation, effect, error);
 				if (outcomeToEmit !== undefined || !this.isStopped(key, generation)) {
 					progressState.terminalWritten = true;
 				}
 			}
+			if (!previousFailed && !this.isStopped(key, generation)) {
+				try {
+					const result = await this.executeRun(key, effect, runOptions, generation, progressState);
+					if (result !== undefined && !this.isStopped(key, generation)) {
+						await this.publishFinalProgress(effect, result.outcome, result.progressStats);
+						if (!this.isStopped(key, generation)) {
+							progressState.terminalWritten = true;
+							outcomeToEmit = result.outcome;
+						}
+					}
+				} catch (error: unknown) {
+					outcomeToEmit = await this.prepareRunFailure(key, generation, effect, error);
+					if (outcomeToEmit !== undefined || !this.isStopped(key, generation)) {
+						progressState.terminalWritten = true;
+					}
+				}
+			}
 		} finally {
-			if (
-				progressState.started &&
-				!progressState.terminalWritten &&
-				!progressState.cancelledClaimed &&
-				this.isStopped(key, generation)
-			) {
+			if (progressState.started && !progressState.terminalWritten && this.isStopped(key, generation)) {
 				await this.patchTerminalProgress(effect, "cancelled");
 			}
 		}
@@ -543,51 +526,167 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		}
 	}
 
+	private async buildInvocationSpec(effect: AgentEffect): Promise<InvocationSpec> {
+		const definition = await this.resolveDefinition(effect.action.name);
+		const reads = await resolveReads(effect, this.options.schemaRegistry);
+		const plan = buildSessionPlan(definition, effect, {
+			...(this.options.defaultModel === undefined ? {} : { defaultModel: formatModelRef(this.options.defaultModel) }),
+			...(this.options.modelRoles === undefined ? {} : { modelRoles: { ...this.options.modelRoles } }),
+			...(this.options.toolsets === undefined
+				? {}
+				: {
+						toolsets: Object.fromEntries(
+							Object.entries(this.options.toolsets).map(([name, list]) => [name, [...list]]),
+						),
+					}),
+		});
+		const overrides = await this.options.resolveSessionOverrides?.({
+			invocationId: effect.sessionId,
+			branchId: this.options.branchId,
+			actionUid: effect.actionUid,
+			agentName: definition.name,
+			...(definition.role === undefined ? {} : { declaredRole: definition.role }),
+			...(definition.toolset === undefined ? {} : { declaredToolset: definition.toolset }),
+		});
+
+		const modelInput = overrides?.model ?? plan.modelRef;
+		const model =
+			modelInput === undefined ? undefined : typeof modelInput === "string" ? parseModelRef(modelInput) : modelInput;
+		const modelDisplay = modelInput === undefined ? undefined : formatModelRef(modelInput);
+		const thinkingLevel = (overrides?.thinkingLevel ?? plan.thinkingLevel) as ModelThinkingLevel | undefined;
+		const requestedTools = overrides?.tools ?? plan.tools;
+		const toolNames = requestedTools === undefined ? undefined : [...new Set([...requestedTools, FINISH_TOOL_NAME])];
+		const cwd = overrides?.cwd ?? this.options.workDir;
+		const strictFinish = overrides?.strictFinish === true;
+		const instructions = [
+			definition.systemPrompt,
+			overrides?.appendSystemPrompt,
+			workspaceContextNote(this.options.projectDir ?? this.options.workDir, cwd),
+		]
+			.filter((part): part is string => part !== undefined && part.trim().length > 0)
+			.join("\n\n");
+
+		return {
+			definition,
+			reads,
+			...(modelDisplay === undefined ? {} : { modelDisplay }),
+			...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+			...(toolNames === undefined ? {} : { toolNames }),
+			cwd,
+			strictFinish,
+			agentConfig: {
+				...(model === undefined ? {} : { model }),
+				...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+				instructions,
+				cwd,
+				...(overrides?.maxTurns === undefined ? {} : { maxTurns: overrides.maxTurns }),
+				...(overrides?.extensions === undefined ? {} : { extensions: overrides.extensions }),
+				...(toolNames === undefined ? {} : { toolNames }),
+			},
+			invocationState: {
+				finishSchema: buildFinishSchema(effect, { strict: strictFinish }) as JsonObject,
+				...(strictFinish ? { strictFinish: true } : {}),
+				...(overrides?.samplingParams === undefined ? {} : { samplingParams: { ...overrides.samplingParams } }),
+				invocationId: effect.sessionId,
+				actionUid: {
+					chart: effect.actionUid.chart,
+					state: effect.actionUid.state,
+					action: effect.actionUid.action,
+				},
+			},
+		};
+	}
+
+	private async recoverOrReconfigureConversation(
+		key: string,
+		generation: number,
+		live: LiveInvocation,
+		spec: InvocationSpec,
+		waitContext: Context,
+	): Promise<{
+		earlyResult?: RunExecutionResult;
+		existingSubmission?: SubmissionRecord;
+		hasPriorInput: boolean;
+	}> {
+		await live.conversation.abort(waitContext);
+		if (this.isStopped(key, generation)) {
+			return { hasPriorInput: false };
+		}
+
+		const [existingSubmission, entries, priorInvocation] = await Promise.all([
+			this.options.harness.commit((tx) => tx.submissionByRequest(live.conversation.id, live.effect.id), waitContext),
+			readAllConversationEntries(live.conversation, waitContext),
+			this.options.harness.snapshot(HyperchartInvocationDoc, live.conversation.id, waitContext),
+		]);
+		if (this.isStopped(key, generation)) {
+			return { hasPriorInput: false };
+		}
+
+		let lastReset = -1;
+		for (let index = 0; index < entries.length; index += 1) {
+			const entry = entries[index];
+			if (entry !== undefined && ResetEntry.is(entry)) {
+				lastReset = index;
+			}
+		}
+		const hasPriorInput = entries.slice(lastReset + 1).some((entry) => UserEntry.is(entry));
+
+		const recoveredStrictFinish = priorInvocation?.strictFinish === true;
+		if (
+			existingSubmission !== undefined &&
+			existingSubmission.type === "input" &&
+			existingSubmission.entry !== undefined
+		) {
+			const settled = existingSubmission.status === "done" ? existingSubmission : undefined;
+			const fromEntryId = settled === undefined ? existingSubmission.entry : undefined;
+			const recovered = await readFinishOutcome(entries, live.effect, {
+				...(settled === undefined ? { fromEntryId: existingSubmission.entry } : { settled }),
+				...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
+				strictFinish: recoveredStrictFinish,
+			});
+			if (this.isStopped(key, generation)) {
+				return { hasPriorInput };
+			}
+			if (recovered.captured !== undefined) {
+				const earlyResult = await this.finishTurn(
+					key,
+					generation,
+					live,
+					settled,
+					entries,
+					recoveredStrictFinish,
+					fromEntryId,
+				);
+				return {
+					...(earlyResult === undefined ? {} : { earlyResult }),
+					existingSubmission,
+					hasPriorInput,
+				};
+			}
+		}
+
+		await live.conversation.commit(async (tx) => {
+			await this.applyConversationConfigInTx(tx, live.conversation.id, spec.agentConfig, spec.invocationState);
+		}, waitContext);
+
+		return {
+			...(existingSubmission === undefined ? {} : { existingSubmission }),
+			hasPriorInput,
+		};
+	}
+
 	private async executeRun(
 		key: string,
 		effect: AgentEffect,
 		runOptions: RunOptions,
 		generation: number,
-		previous: Promise<void>,
 		progressState: RunProgressState,
 	): Promise<RunExecutionResult | undefined> {
 		const durableKey = durableSessionKey(this.options.branchId, effect.sessionId);
 		const waitCancel = withCancel(BACKGROUND_CONTEXT);
 		let live: LiveInvocation | undefined;
 
-		const abortBeforeLive = async (openedConversation?: Conversation): Promise<void> => {
-			try {
-				if (openedConversation !== undefined) {
-					await this.abortConversation(openedConversation);
-				} else {
-					await this.abortStoredConversation(durableKey);
-				}
-			} catch (error) {
-				throw new AbortCleanupError(error);
-			}
-		};
-
-		const abortStoredBestEffort = async (): Promise<void> => {
-			try {
-				await this.abortStoredConversation(durableKey);
-			} catch (abortError) {
-				console.error("[PiDurableAgentExecutor] Failed to abort stored conversation during setup failure:", abortError);
-			}
-		};
-
 		try {
-			try {
-				await previous;
-			} catch (error) {
-				if (this.isStopped(key, generation)) {
-					throw new AbortCleanupError(error);
-				}
-				throw error;
-			}
-			if (this.isStopped(key, generation)) {
-				await abortBeforeLive();
-				return undefined;
-			}
 			await this.patchProgress(effect, {
 				actionName: effect.action.name,
 				status: "starting",
@@ -609,134 +708,49 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			});
 			progressState.started = true;
 			if (this.isStopped(key, generation)) {
-				await abortBeforeLive();
 				return undefined;
 			}
 
-			let definition: AgentDefinition;
-			let reads: Awaited<ReturnType<typeof resolveReads>>;
-			let modelDisplay: string | undefined;
-			let thinkingLevel: ModelThinkingLevel | undefined;
-			let toolNames: string[] | undefined;
-			let cwd: string;
-			let strictFinish: boolean;
-			let agentConfig: ConversationAgentConfig;
-			let invocationState: HyperchartInvocationState;
-			let opened: { conversation: Conversation; restored: boolean };
-			try {
-				definition = await this.resolveDefinition(effect.action.name);
-				if (this.isStopped(key, generation)) {
-					await abortBeforeLive();
-					return undefined;
-				}
-				reads = await resolveReads(effect, this.options.schemaRegistry);
-				if (this.isStopped(key, generation)) {
-					await abortBeforeLive();
-					return undefined;
-				}
-
-				const plan = buildSessionPlan(definition, effect, {
-					...(this.options.defaultModel === undefined
-						? {}
-						: { defaultModel: formatModelRef(this.options.defaultModel) }),
-					...(this.options.modelRoles === undefined ? {} : { modelRoles: { ...this.options.modelRoles } }),
-					...(this.options.toolsets === undefined
-						? {}
-						: {
-								toolsets: Object.fromEntries(
-									Object.entries(this.options.toolsets).map(([name, list]) => [name, [...list]]),
-								),
-							}),
-				});
-				const overrides = await this.options.resolveSessionOverrides?.({
-					invocationId: effect.sessionId,
-					branchId: this.options.branchId,
-					actionUid: effect.actionUid,
-					agentName: definition.name,
-					...(definition.role === undefined ? {} : { declaredRole: definition.role }),
-					...(definition.toolset === undefined ? {} : { declaredToolset: definition.toolset }),
-				});
-				if (this.isStopped(key, generation)) {
-					await abortBeforeLive();
-					return undefined;
-				}
-
-				const modelInput = overrides?.model ?? plan.modelRef;
-				const model = modelInput === undefined ? undefined : this.parseModel(modelInput);
-				modelDisplay = modelInput === undefined ? undefined : formatModelRef(modelInput);
-				thinkingLevel = (overrides?.thinkingLevel ?? plan.thinkingLevel) as ModelThinkingLevel | undefined;
-				const requestedTools = overrides?.tools ?? plan.tools;
-				toolNames = requestedTools === undefined ? undefined : [...new Set([...requestedTools, FINISH_TOOL_NAME])];
-				cwd = overrides?.cwd ?? this.options.workDir;
-				strictFinish = overrides?.strictFinish === true;
-				const instructions = [
-					definition.systemPrompt,
-					overrides?.appendSystemPrompt,
-					workspaceContextNote(this.options.projectDir ?? this.options.workDir, cwd),
-				]
-					.filter((part): part is string => part !== undefined && part.trim().length > 0)
-					.join("\n\n");
-
-				agentConfig = {
-					...(model === undefined ? {} : { model }),
-					...(thinkingLevel === undefined ? {} : { thinkingLevel }),
-					instructions,
-					cwd,
-					...(overrides?.maxTurns === undefined ? {} : { maxTurns: overrides.maxTurns }),
-					...(overrides?.extensions === undefined ? {} : { extensions: overrides.extensions }),
-					...(toolNames === undefined ? {} : { toolNames }),
-				};
-				invocationState = {
-					finishSchema: buildFinishSchema(effect, { strict: strictFinish }) as JsonObject,
-					...(strictFinish ? { strictFinish: true } : {}),
-					...(overrides?.samplingParams === undefined ? {} : { samplingParams: { ...overrides.samplingParams } }),
-					invocationId: effect.sessionId,
-					actionUid: {
-						chart: effect.actionUid.chart,
-						state: effect.actionUid.state,
-						action: effect.actionUid.action,
-					},
-				};
-				opened = await this.openOrCreateConversation(runOptions, durableKey, agentConfig, invocationState);
-			} catch (error) {
-				if (error instanceof AbortCleanupError) {
-					throw error;
-				}
-				if (this.isStopped(key, generation)) {
-					await abortBeforeLive();
-					return undefined;
-				}
-				await abortStoredBestEffort();
-				throw error;
-			}
+			const spec = await this.buildInvocationSpec(effect);
 			if (this.isStopped(key, generation)) {
-				await abortBeforeLive(opened.restored ? opened.conversation : undefined);
 				return undefined;
 			}
-			const { conversation, restored } = opened;
 
+			const opened = await this.openOrCreateConversation(
+				runOptions,
+				durableKey,
+				spec.agentConfig,
+				spec.invocationState,
+			);
+			if (this.isStopped(key, generation)) {
+				if (opened.restored) {
+					await this.abortConversation(opened.conversation).catch(() => undefined);
+				}
+				return undefined;
+			}
+
+			const { conversation, restored } = opened;
 			live = {
 				conversation,
 				effect,
-				cwd,
-				strictFinish,
+				cwd: spec.cwd,
+				strictFinish: spec.strictFinish,
 				generation,
 				cancelWait: waitCancel.cancel,
 				promptSubmitted: false,
-				progressState,
 			};
 			this.live.set(key, live);
 
 			await this.patchProgress(effect, {
-				actionName: definition.name,
+				actionName: spec.definition.name,
 				status: "running",
 				sessionId: String(conversation.id),
 				sessionAttempt: runOptions.sessionAttempt,
-				...(definition.role === undefined ? {} : { role: definition.role }),
-				...(modelDisplay === undefined ? {} : { model: modelDisplay }),
-				...(thinkingLevel === undefined ? {} : { thinking: thinkingLevel }),
-				...(definition.toolset === undefined ? {} : { toolset: definition.toolset }),
-				...(toolNames === undefined ? {} : { tools: toolNames }),
+				...(spec.definition.role === undefined ? {} : { role: spec.definition.role }),
+				...(spec.modelDisplay === undefined ? {} : { model: spec.modelDisplay }),
+				...(spec.thinkingLevel === undefined ? {} : { thinking: spec.thinkingLevel }),
+				...(spec.definition.toolset === undefined ? {} : { toolset: spec.definition.toolset }),
+				...(spec.toolNames === undefined ? {} : { tools: [...spec.toolNames] }),
 			});
 			if (this.isStopped(key, generation)) {
 				return undefined;
@@ -744,113 +758,31 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 
 			let existingSubmission: SubmissionRecord | undefined;
 			let hasPriorInput = false;
-			let rollbackState:
-				| {
-						agent: AgentState | undefined;
-						invocation: HyperchartInvocationState | undefined;
-				  }
-				| undefined;
 			if (restored) {
-				await conversation.abort(waitCancel.context);
+				const recovery = await this.recoverOrReconfigureConversation(key, generation, live, spec, waitCancel.context);
+				if (recovery.earlyResult !== undefined) {
+					return recovery.earlyResult;
+				}
 				if (this.isStopped(key, generation)) {
 					return undefined;
 				}
-
-				const [submissionRecord, entries, priorAgent, priorInvocation] = await Promise.all([
-					this.options.harness.commit((tx) => tx.submissionByRequest(conversation.id, effect.id), waitCancel.context),
-					readAllConversationEntries(conversation, waitCancel.context),
-					this.options.harness.snapshot(AgentDoc, conversation.id, waitCancel.context),
-					this.options.harness.snapshot(HyperchartInvocationDoc, conversation.id, waitCancel.context),
-				]);
-				existingSubmission = submissionRecord;
-				if (this.isStopped(key, generation)) {
-					return undefined;
-				}
-				let lastReset = -1;
-				for (let index = 0; index < entries.length; index += 1) {
-					const entry = entries[index];
-					if (entry !== undefined && ResetEntry.is(entry)) {
-						lastReset = index;
-					}
-				}
-				hasPriorInput = entries.slice(lastReset + 1).some((entry) => UserEntry.is(entry));
-
-				const recoveredStrictFinish = priorInvocation?.strictFinish === true;
-				if (
-					existingSubmission !== undefined &&
-					existingSubmission.type === "input" &&
-					existingSubmission.entry !== undefined
-				) {
-					if (existingSubmission.status === "done") {
-						const anchored = await readFinishOutcome(entries, effect, {
-							settled: existingSubmission,
-							...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
-							strictFinish: recoveredStrictFinish,
-						});
-						if (this.isStopped(key, generation)) {
-							return undefined;
-						}
-						if (anchored.captured !== undefined) {
-							return await this.finishTurn(key, generation, live, existingSubmission, entries, recoveredStrictFinish);
-						}
-					} else {
-						const recovered = await readFinishOutcome(entries, effect, {
-							fromEntryId: existingSubmission.entry,
-							...(this.options.schemaRegistry === undefined ? {} : { schemaRegistry: this.options.schemaRegistry }),
-							strictFinish: recoveredStrictFinish,
-						});
-						if (this.isStopped(key, generation)) {
-							return undefined;
-						}
-						if (recovered.captured !== undefined) {
-							return await this.finishTurn(
-								key,
-								generation,
-								live,
-								undefined,
-								entries,
-								recoveredStrictFinish,
-								existingSubmission.entry,
-							);
-						}
-					}
-				}
-
-				rollbackState = {
-					agent: priorAgent === undefined ? undefined : (copyJson(priorAgent) as AgentState),
-					invocation:
-						priorInvocation === undefined ? undefined : (copyJson(priorInvocation) as HyperchartInvocationState),
-				};
-
-				await conversation.commit(async (tx) => {
-					await this.applyConversationConfigInTx(tx, conversation.id, agentConfig, invocationState);
-				}, waitCancel.context);
-				if (this.isStopped(key, generation)) {
-					return undefined;
-				}
+				existingSubmission = recovery.existingSubmission;
+				hasPriorInput = recovery.hasPriorInput;
 			}
 
-			try {
-				await this.validateResolvedAgent(conversation, agentConfig, waitCancel.context);
-			} catch (validationError) {
-				await this.rollbackConversationConfig(
-					conversation,
-					restored ? rollbackState : { agent: undefined, invocation: undefined },
-				);
-				throw validationError;
-			}
+			await this.validateResolvedAgent(conversation, waitCancel.context);
 			if (this.isStopped(key, generation)) {
 				return undefined;
 			}
 
-			live.detachProgress = await this.attachProgress(live, definition);
+			live.detachProgress = await this.attachProgress(live, spec.definition);
 			if (this.isStopped(key, generation)) {
 				return undefined;
 			}
 
 			const prompt = hasPriorInput
 				? (runOptions.resumePrompt ?? buildResumePrompt(effect))
-				: [runOptions.resumePrompt, buildTaskPrompt(effect, reads)]
+				: [runOptions.resumePrompt, buildTaskPrompt(effect, spec.reads)]
 						.filter((part): part is string => part !== undefined)
 						.join("\n\n");
 
@@ -914,7 +846,10 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			}
 			const existing = await this.options.harness.conversation(runOptions.resumeConversationId, BACKGROUND_CONTEXT);
 			if (existing !== undefined) {
-				await recordDurableConversationId(this.options.harness, durableKey, existing.id, BACKGROUND_CONTEXT);
+				await this.options.harness.commit(
+					(tx) => recordDurableConversationIdInTx(tx, durableKey, existing.id),
+					BACKGROUND_CONTEXT,
+				);
 				return { conversation: existing, restored: true };
 			}
 		}
@@ -987,45 +922,13 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		await writeHyperchartInvocationInTx(tx, conversationId, invocationState);
 	}
 
-	private async rollbackConversationConfig(
-		conversation: Conversation,
-		previous: { agent: AgentState | undefined; invocation: HyperchartInvocationState | undefined } | undefined,
-	): Promise<void> {
-		if (previous === undefined) {
-			return;
-		}
-		try {
-			await conversation.commit(async (tx) => {
-				const agentDoc = await tx.doc(AgentDoc, conversation.id);
-				for (const prop of Object.keys(agentDoc) as (keyof AgentState)[]) {
-					delete agentDoc[prop];
-				}
-				if (previous.agent !== undefined) {
-					Object.assign(agentDoc, copyJson(previous.agent));
-				}
-				await writeHyperchartInvocationInTx(tx, conversation.id, previous.invocation ?? {});
-			}, BACKGROUND_CONTEXT);
-		} catch (rollbackError) {
-			if (!this.isCleanHarnessClose(rollbackError)) {
-				console.error("[PiDurableAgentExecutor] Failed to roll back invalid conversation config:", rollbackError);
-			}
-		}
-	}
-
-	private async validateResolvedAgent(
-		conversation: Conversation,
-		config: ConversationAgentConfig,
-		context: Context,
-	): Promise<void> {
+	private async validateResolvedAgent(conversation: Conversation, context: Context): Promise<void> {
 		const resolved = await conversation.agent(context);
-		const byName = new Map(resolved.extensions.map((ext) => [ext.name, ext] as const));
-
-		if (!byName.has(HyperchartExtension.name)) {
+		if (!resolved.extensions.some((ext) => ext.name === HyperchartExtension.name)) {
 			throw new Error(
 				`Pi Durable extension '${HyperchartExtension.name}' (HyperchartExtension) is not installed in the Harness registry`,
 			);
 		}
-
 		const finishTool = resolved.tools.find((tool) => tool.name === FINISH_TOOL_NAME);
 		if (finishTool === undefined) {
 			throw new Error(
@@ -1044,47 +947,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			throw new Error(
 				`Tool '${FINISH_TOOL_NAME}' is shadowed by another extension${ownerSuffix}; Hyperchart requires its own '${FINISH_TOOL_NAME}' tool`,
 			);
-		}
-
-		const checkRequestedExtension = (item: Extension | string): void => {
-			const name = extensionName(item);
-			if (!byName.has(name)) {
-				throw new Error(`Pi Durable extension '${name}' is not installed in the Harness registry`);
-			}
-		};
-
-		if (config.extensions !== undefined) {
-			if (Array.isArray(config.extensions)) {
-				for (const item of config.extensions) {
-					checkRequestedExtension(item);
-				}
-			} else {
-				const spec = config.extensions as Readonly<{
-					add?: readonly (Extension | string)[];
-					remove?: readonly (Extension | string)[];
-				}>;
-				const removeSet = new Set((spec.remove ?? []).map(extensionName));
-				for (const item of spec.add ?? []) {
-					if (!removeSet.has(extensionName(item))) {
-						checkRequestedExtension(item);
-					}
-				}
-			}
-		} else if (this.options.baseExtensions !== undefined) {
-			for (const item of this.options.baseExtensions) {
-				checkRequestedExtension(item);
-			}
-		}
-
-		if (config.toolNames !== undefined) {
-			const availableTools = new Set<string>();
-			for (const tool of [...resolved.tools, ...resolved.callable, ...resolved.deferred]) {
-				availableTools.add(tool.name);
-			}
-			const missing = [...new Set(config.toolNames)].filter((name) => !availableTools.has(name));
-			if (missing.length > 0) {
-				throw new Error(`Unknown Pi Durable tool(s) in allowlist: ${missing.join(", ")}`);
-			}
 		}
 	}
 
@@ -1194,7 +1056,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 		const watchCancel = withCancel(BACKGROUND_CONTEXT);
 		const initialEntries = await readAllConversationEntries(live.conversation, watchCancel.context);
 		const watch = await live.conversation.watch(watchCancel.context);
-		live.watch = watch;
 
 		// Seed counters from full transcript because watch() keeps a sliding window.
 		const activity = new ConversationActivityCounter();
@@ -1212,7 +1073,8 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			activity.record(view.entries);
 			const activeTool = liveState?.tools?.find((slot) => slot.status === "running" || slot.status === "pending");
 			const partial = liveState?.generation?.message;
-			const partialText = partial === undefined ? undefined : extractAssistantText(partial.content);
+			const partialText =
+				partial === undefined ? undefined : extractModelText(partial.content, "")?.trim() || undefined;
 			const partialReasoning = partial === undefined ? undefined : extractAssistantThinking(partial.content);
 			const lastText = lastAssistantTextFromEntries(view.entries);
 			const patch: SessionProgressPatch = {
@@ -1261,13 +1123,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			name,
 			systemPrompt: `You are the '${name}' Hyperchart agent.`,
 		};
-	}
-
-	private parseModel(ref: string | ModelRef): ModelRef {
-		if (typeof ref !== "string") {
-			return ref;
-		}
-		return this.options.parseModelRef !== undefined ? this.options.parseModelRef(ref) : parseModelRef(ref);
 	}
 
 	private async publishFinalProgress(
@@ -1334,24 +1189,6 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			.patchSessionProgress(effect.actionUid, effect.id, patch, this.options.branchId)
 			.catch(() => {});
 	}
-}
-
-function lastAssistantTextFromEntries(entries: readonly EntryRecord[]): string | undefined {
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index];
-		if (entry === undefined || !AssistantEntry.is(entry)) {
-			continue;
-		}
-		const message = entry.model?.[0];
-		if (message?.role !== "assistant") {
-			continue;
-		}
-		const text = extractAssistantText(message.content);
-		if (text !== undefined) {
-			return text;
-		}
-	}
-	return undefined;
 }
 
 export type DurableRunFailureClassification =
@@ -1431,75 +1268,4 @@ function classifyUnansweredSubmission(
 				? `Submission ended unanswered (${settled.reason})`
 				: `Submission ended unanswered (${settled.reason}): ${detail}`,
 	};
-}
-
-function lastAssistantErrorFromEntries(entries: readonly EntryRecord[]): string | undefined {
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index];
-		if (entry === undefined || !AssistantEntry.is(entry)) {
-			continue;
-		}
-		const message = entry.model?.[0];
-		if (message?.role !== "assistant") {
-			continue;
-		}
-		if (message.stopReason === "error") {
-			return message.errorMessage ?? "Model returned an error";
-		}
-		return undefined;
-	}
-	return undefined;
-}
-
-function countEntryToolCalls(entry: EntryRecord): number {
-	const msg = entry.model?.[0];
-	if (msg?.role !== "assistant" || !Array.isArray(msg.content)) {
-		return 0;
-	}
-	return msg.content.filter((block) => block.type === "toolCall").length;
-}
-
-class ConversationActivityCounter {
-	private readonly toolCallsByAssistantEntry = new Map<EntryId, number>();
-	private toolCalls = 0;
-
-	record(entries: readonly EntryRecord[]): void {
-		for (const entry of entries) {
-			if (!AssistantEntry.is(entry) || this.toolCallsByAssistantEntry.has(entry.id)) {
-				continue;
-			}
-			const count = countEntryToolCalls(entry);
-			this.toolCallsByAssistantEntry.set(entry.id, count);
-			this.toolCalls += count;
-		}
-	}
-
-	get turnCount(): number {
-		return this.toolCallsByAssistantEntry.size;
-	}
-
-	get toolCount(): number {
-		return this.toolCalls;
-	}
-}
-
-function extractAssistantText(content: readonly { type: string; text?: string }[]): string | undefined {
-	const text = content
-		.filter((block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string")
-		.map((block) => block.text)
-		.join("\n")
-		.trim();
-	return text.length > 0 ? text : undefined;
-}
-
-function extractAssistantThinking(content: readonly { type: string; thinking?: string }[]): string | undefined {
-	const text = content
-		.filter(
-			(block): block is { type: "thinking"; thinking: string } =>
-				block.type === "thinking" && typeof block.thinking === "string",
-		)
-		.map((block) => block.thinking)
-		.join("\n")
-		.trim();
-	return text.length > 0 ? text : undefined;
 }
