@@ -23,6 +23,8 @@ import {
 	schemaLabel,
 	schemaTypeText,
 } from "../helpers/schema.js";
+import { CodeSourceButtons } from "../code/CodeSourceButton.js";
+import { useStateCode } from "../code/state-code.js";
 import { StatusPill } from "../../ui/StatusPill.js";
 import { MapOverRefBlock } from "../prompt/MapOverRefBlock.js";
 import { PromptSection } from "../prompt/PromptSection.js";
@@ -164,6 +166,7 @@ export function StateDetails({
 	};
 	const isScriptState = state.type === "script";
 	const isImportedActionState = state.type === "tsImport";
+	const actionCode = useStateCode(state.id)?.action;
 	const isMapState = state.type === "map";
 	const mapOver = isMapState ? state.mapConfig?.over : undefined;
 	const mapOverSchema = isMapState ? state.mapConfig?.overSchema : undefined;
@@ -610,7 +613,7 @@ export function StateDetails({
 				<Section
 					title={isImportedActionState ? "Function action" : "Arguments"}
 					icon={CodeBracketSquareIcon}
-					defaultOpen={isImportedActionState}
+					defaultOpen={isImportedActionState || (actionCode?.length ?? 0) > 0}
 				>
 					{isImportedActionState && state.module !== undefined && (
 						<div className="grid gap-1 rounded border border-fuchsia-500/20 bg-fuchsia-500/5 p-2 font-mono text-[11px]">
@@ -624,6 +627,7 @@ export function StateDetails({
 							</div>
 						</div>
 					)}
+					<CodeSourceButtons sources={actionCode} />
 					{state.commandPreview && (
 						<div>
 							<div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">command</div>

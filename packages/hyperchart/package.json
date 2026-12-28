@@ -50,6 +50,10 @@
 			"types": "./dist/sessions/index.d.ts",
 			"import": "./dist/sessions/index.js"
 		},
+		"./projection": {
+			"types": "./dist/projection/index.d.ts",
+			"import": "./dist/projection/index.js"
+		},
 		"./react": {
 			"types": "./dist/react/index.d.ts",
 			"import": "./dist/react/index.js"
@@ -81,7 +85,7 @@
 		"zod": "^4.4.3"
 	},
 	"scripts": {
-		"build": "tsc -p tsconfig.build.json && node ../../scripts/build-react-styles.mjs && node ../../scripts/build-inspector-web.mjs",
+		"build": "tsc -p tsconfig.build.json && node ../../scripts/build-react-styles.mjs && node ../../scripts/build-inspector-web.mjs && node ../../scripts/build-projection-renderer.mjs",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"prepack": "node ../../scripts/prepare-git-package.mjs @surprisal/hyperchart"
 	},

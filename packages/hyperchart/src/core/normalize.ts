@@ -2269,7 +2269,7 @@ function toDataAst(
 		diagnostics.push(
 			diagnostic(
 				"ARTIFACT_REF_IN_DATA",
-				`${input.kind}() cannot be embedded in runtime data; only gate() payloads accept artifactOf() leaves.`,
+				`${input.kind}() cannot be embedded in runtime data; only gate() payload leaves and map({ over }) accept artifactOf().`,
 				pointer,
 				source,
 			),
@@ -2306,6 +2306,40 @@ function toDataAst(
 	}
 	ancestors.delete(input);
 	return value;
+}
+
+function toMapOver(
+	input: unknown,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): InputRef | ArtifactOfAst | undefined {
+	if (!isRecord(input) || (input.kind !== "artifactOf" && input.kind !== "joinArtifactOf")) {
+		return toInputRef(input, pointer, diagnostics, source);
+	}
+	if (input.kind === "joinArtifactOf") {
+		diagnostics.push(
+			diagnostic(
+				"ARTIFACT_REF_IN_DATA",
+				"Map over cannot use joinArtifactOf(); fan out over one artifactOf() value.",
+				pointer,
+				source,
+			),
+		);
+		return undefined;
+	}
+	if (input.ifMissing !== undefined) {
+		diagnostics.push(
+			diagnostic(
+				"INVALID_MAP",
+				"artifactOf() in map over cannot use ifMissing; the map requires an accepted JSON artifact.",
+				pointer,
+				source,
+			),
+		);
+		return undefined;
+	}
+	return toArtifactOf(input, pointer, diagnostics, source);
 }
 
 // Builds the node at its absolute path and recurses into compound children — the AST stays a
@@ -2440,7 +2474,7 @@ function collectState(
 			diagnostics.push(diagnostic("INVALID_STATES", "Map states must be an object.", `${pointer}/states`, source));
 			return;
 		}
-		const over = input.over === undefined ? undefined : toInputRef(input.over, `${pointer}/over`, diagnostics, source);
+		const over = input.over === undefined ? undefined : toMapOver(input.over, `${pointer}/over`, diagnostics, source);
 		if (input.over === undefined) {
 			diagnostics.push(
 				diagnostic("INVALID_MAP", `Map '${path}' must declare over — what it fans out on.`, `${pointer}/over`, source),
@@ -3127,10 +3161,22 @@ function externallyReadableActorActionState(
 	return undefined;
 }
 
-// A gate payload leaf carries parsed artifact content, not a path: the producer must declare
-// exactly one matching artifact with a JSON shape, and `select` must be a path of that shape.
+/** Artifacts of an action state that a consumer outside actors may read. */
+function readableArtifacts(
+	states: Readonly<Record<StatePath, StateAst>>,
+	actors: Readonly<Record<StatePath, ActorEndpointDeclarationAst>>,
+	producerPath: StatePath,
+): Readonly<Record<string, ArtifactAst>> | undefined {
+	const producer = states[producerPath];
+	const actionProducer =
+		producer?.kind === "state" ? producer : externallyReadableActorActionState(actors, producerPath);
+	return actionProducer === undefined ? undefined : declaredArtifactsForState(actionProducer);
+}
+
+type ProducerArtifacts = (state: StatePath) => Readonly<Record<string, ArtifactAst>> | undefined;
+
 function validateGatePayloadArtifactRefs(
-	producerArtifacts: (state: StatePath) => Readonly<Record<string, ArtifactAst>> | undefined,
+	producerArtifacts: ProducerArtifacts,
 	consumer: StatePath,
 	payload: GatePayloadAst,
 	pointer: string,
@@ -3138,65 +3184,58 @@ function validateGatePayloadArtifactRefs(
 	source: ChartSource,
 ): void {
 	for (const { pointer: leafPointer, ref } of gatePayloadArtifactLeaves(payload)) {
-		const at = `${pointer}${leafPointer}`;
-		const artifacts = producerArtifacts(ref.state);
-		const names = Object.keys(artifacts ?? {});
-		if (artifacts === undefined || names.length === 0) {
-			diagnostics.push(
-				diagnostic(
-					"UNKNOWN_FILE_SOURCE",
-					`artifactOf in gate payload of '${consumer}' references '${ref.state}', which declares no artifacts.`,
-					at,
-					source,
-				),
-			);
-			continue;
-		}
-		if (ref.artifact === undefined && names.length > 1) {
-			diagnostics.push(
-				diagnostic(
-					"AMBIGUOUS_ARTIFACT",
-					`artifactOf in gate payload of '${consumer}': '${ref.state}' declares several artifacts — name one.`,
-					at,
-					source,
-				),
-			);
-			continue;
-		}
-		const name = ref.artifact ?? names[0];
-		const declared = name === undefined || !Object.hasOwn(artifacts, name) ? undefined : artifacts[name];
-		if (declared === undefined) {
-			diagnostics.push(
-				diagnostic(
-					"UNKNOWN_ARTIFACT",
-					`artifactOf in gate payload of '${consumer}': '${ref.state}' declares no artifact '${ref.artifact}'.`,
-					at,
-					source,
-				),
-			);
-			continue;
-		}
-		if (declared.shape === undefined) {
-			diagnostics.push(
-				diagnostic(
-					"GATE_ARTIFACT_WITHOUT_SHAPE",
-					`artifactOf in gate payload of '${consumer}': artifact '${name}' of '${ref.state}' declares no shape; gate payloads carry parsed JSON content and require artifact(path, shape).`,
-					at,
-					source,
-				),
-			);
-			continue;
-		}
-		if (!schemaHasPath(declared.shape, ref.select)) {
-			diagnostics.push(
-				diagnostic(
-					"UNKNOWN_ARTIFACT_SELECTOR",
-					`artifactOf in gate payload of '${consumer}': select '${ref.select}' does not exist on artifact '${name}' of '${ref.state}'.`,
-					at,
-					source,
-				),
-			);
-		}
+		validateArtifactContentRef(
+			producerArtifacts,
+			{ name: `gate payload of '${consumer}'`, withoutShapeCode: "GATE_ARTIFACT_WITHOUT_SHAPE" },
+			ref,
+			`${pointer}${leafPointer}`,
+			diagnostics,
+			source,
+		);
+	}
+}
+
+// A gate payload leaf or map over carries parsed artifact content, not a path: the producer must
+// declare exactly one matching artifact with a JSON shape, and `select` must be a path of that shape.
+function validateArtifactContentRef(
+	producerArtifacts: ProducerArtifacts,
+	position: Readonly<{ name: string; withoutShapeCode: "GATE_ARTIFACT_WITHOUT_SHAPE" | "MAP_ARTIFACT_WITHOUT_SHAPE" }>,
+	ref: ArtifactOfAst,
+	pointer: string,
+	diagnostics: AuthoringDiagnostic[],
+	source: ChartSource,
+): void {
+	const report = (code: string, message: string) => {
+		diagnostics.push(diagnostic(code, `artifactOf in ${position.name}${message}`, pointer, source));
+	};
+	const artifacts = producerArtifacts(ref.state);
+	const names = Object.keys(artifacts ?? {});
+	if (artifacts === undefined || names.length === 0) {
+		report("UNKNOWN_FILE_SOURCE", ` references '${ref.state}', which declares no artifacts.`);
+		return;
+	}
+	if (ref.artifact === undefined && names.length > 1) {
+		report("AMBIGUOUS_ARTIFACT", `: '${ref.state}' declares several artifacts — name one.`);
+		return;
+	}
+	const name = ref.artifact ?? names[0];
+	const declared = name === undefined || !Object.hasOwn(artifacts, name) ? undefined : artifacts[name];
+	if (declared === undefined) {
+		report("UNKNOWN_ARTIFACT", `: '${ref.state}' declares no artifact '${ref.artifact}'.`);
+		return;
+	}
+	if (declared.shape === undefined) {
+		report(
+			position.withoutShapeCode,
+			`: artifact '${name}' of '${ref.state}' declares no shape; parsed JSON content requires artifact(path, shape).`,
+		);
+		return;
+	}
+	if (!schemaHasPath(declared.shape, ref.select)) {
+		report(
+			"UNKNOWN_ARTIFACT_SELECTOR",
+			`: select '${ref.select}' does not exist on artifact '${name}' of '${ref.state}'.`,
+		);
 	}
 }
 
@@ -3567,12 +3606,7 @@ function validateTargets(
 			}
 			if (node.action.kind === "gate") {
 				validateGatePayloadArtifactRefs(
-					(producerPath) => {
-						const producer = states[producerPath];
-						const actionProducer =
-							producer?.kind === "state" ? producer : externallyReadableActorActionState(actors, producerPath);
-						return actionProducer === undefined ? undefined : declaredArtifactsForState(actionProducer);
-					},
+					(producerPath) => readableArtifacts(states, actors, producerPath),
 					path,
 					node.action.payload,
 					`${pointer}/action/payload`,
@@ -3654,6 +3688,16 @@ function validateTargets(
 						`${pointer}/over`,
 						source,
 					),
+				);
+			}
+			if (node.over.kind === "artifactOf") {
+				validateArtifactContentRef(
+					(producerPath) => readableArtifacts(states, actors, producerPath),
+					{ name: `map over of '${path}'`, withoutShapeCode: "MAP_ARTIFACT_WITHOUT_SHAPE" },
+					node.over,
+					`${pointer}/over`,
+					diagnostics,
+					source,
 				);
 			}
 			if (node.over.kind === "input" && !hasInputDeclaration(states, path, node.over.name)) {
@@ -4132,6 +4176,9 @@ function validateDominatedRefs(
 		if (node.kind === "map") {
 			if (node.over.kind === "result") {
 				check(node.over.state, path, `${pointer}/over`, "result()");
+			}
+			if (node.over.kind === "artifactOf") {
+				check(node.over.state, path, `${pointer}/over`, "artifactOf()");
 			}
 			if (typeof node.onReenter === "object") {
 				for (const ref of node.onReenter.message.refs) {

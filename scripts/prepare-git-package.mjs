@@ -3,19 +3,26 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 
 const packageName = process.argv[2];
-const entryByPackage = {
-	"@surprisal/hyperchart": "packages/hyperchart/dist/index.js",
-	"@surprisal/pi-hyperchart": "packages/pi-hyperchart/dist/command.js",
-	"@surprisal/pi-durable-hyperchart": "packages/pi-durable-hyperchart/dist/index.js",
+/** The last files each package's build writes in its steps; with all of them there, nothing is left to build. */
+const outputsByPackage = {
+	"@surprisal/hyperchart": [
+		"packages/hyperchart/dist/index.js",
+		"packages/hyperchart/dist/projection/extract.js",
+		"packages/hyperchart/dist/inspector-web/client.js",
+		"packages/hyperchart/dist/projection-renderer/index.html",
+		"packages/hyperchart/dist/projection-renderer/renderer.json",
+	],
+	"@surprisal/pi-hyperchart": ["packages/pi-hyperchart/dist/command.js"],
+	"@surprisal/pi-durable-hyperchart": ["packages/pi-durable-hyperchart/dist/index.js"],
 };
-const entry = entryByPackage[packageName];
-if (entry === undefined) {
+const outputs = outputsByPackage[packageName];
+if (outputs === undefined) {
 	throw new Error(`Unknown package '${packageName}'`);
 }
 
 const root = resolve(import.meta.dirname, "..");
 try {
-	await access(resolve(root, entry));
+	await Promise.all(outputs.map((output) => access(resolve(root, output))));
 	process.exit(0);
 } catch {}
 

@@ -11,6 +11,7 @@ import type {
 	ArtifactAst,
 	TemplateAst,
 	SchemaAst,
+	OnReenterAst,
 	StateActionAst,
 	StateAst,
 	StatePath,
@@ -237,6 +238,12 @@ export type BranchProjection = {
 	// Per concrete actionUid, how many invoke records have entered that action state. Replayed from
 	// durable facts so visit ids stay stable without being stored in each log record.
 	stateVisits: Record<string, number>;
+	/**
+	 * Invokes of each concrete action state inside a map since the current spawn of its enclosing
+	 * maps. A new spawn drops the counts under it, so agent reentry never crosses map visits.
+	 * Actor states are absent: an actor's generation already ties it to one map instance.
+	 */
+	mapSpawnVisits: Record<StatePath, number>;
 	// Latest persisted agent session file per concrete actionUid. Optional runtime metadata used
 	// for onReenter resume; it never drives chart control flow.
 	sessions: Record<string, string>;
@@ -282,6 +289,7 @@ export function createBranchProjection(ast: ChartAst): BranchProjection {
 		inputs: {},
 		results: {},
 		stateVisits: {},
+		mapSpawnVisits: {},
 		sessions: {},
 		artifactPins: {},
 		artifactVersions: {},
@@ -624,6 +632,11 @@ export function projectBranch(
 					throw new Error(`Spawned record for non-map state ${record.path}`);
 				}
 				projection.spawns[record.path] = record.instances;
+				for (const statePath of Object.keys(projection.mapSpawnVisits)) {
+					if (underScope(statePath, record.path)) {
+						delete projection.mapSpawnVisits[statePath];
+					}
+				}
 				delete projection.queuedMapInstances[record.path];
 				const keys = canonicalMapKeys(record.instances);
 				if (keys.length === 0) {
@@ -733,6 +746,7 @@ export function projectBranch(
 							const key = actionUidKey(record.actionUid);
 							const visitId = (projection.stateVisits[key] ?? 0) + 1;
 							projection.stateVisits[key] = visitId;
+							countMapSpawnVisit(projection, ast, record.actionUid);
 							const artifactBindings = captureArtifactBindings(
 								projection,
 								ast,
@@ -1632,6 +1646,47 @@ function dequeueReadyMapInstances(projection: BranchProjection, ast: ChartAst): 
 		dequeuedAny = true;
 	}
 	return dequeuedAny;
+}
+
+function countMapSpawnVisit(projection: BranchProjection, ast: ChartAst, actionUid: ActionUID): void {
+	if (!isMapInstanceAction(ast, actionUid.state)) {
+		return;
+	}
+	const visit = (projection.mapSpawnVisits[actionUid.state] ?? 0) + 1;
+	projection.mapSpawnVisits[actionUid.state] = visit;
+	// Only map.onReenter carries a session across spawns. Otherwise drop the prior spawn's session,
+	// so a later reentry in this spawn cannot pick it up when this visit records none of its own.
+	if (visit === 1 && typeof enclosingMapOnReenter(ast, actionUid.state)?.policy !== "object") {
+		delete projection.sessions[actionUidKey(actionUid)];
+	}
+}
+
+function isMapInstanceAction(ast: ChartAst, statePath: StatePath): boolean {
+	return nearestInstance(statePath) !== undefined && actorContextForState(ast, statePath) === undefined;
+}
+
+/**
+ * Whether agent reentry covers this repeated visit: always outside a map, and inside one only when
+ * an earlier visit happened in the current spawn of the enclosing maps.
+ */
+export function isReentryInScope(state: RefResolutionState, statePath: StatePath): boolean {
+	return !isMapInstanceAction(state.ast, statePath) || (state.projection.mapSpawnVisits[statePath] ?? 0) > 1;
+}
+
+/** The innermost enclosing map that declares onReenter, with the scope its message renders in. */
+export function enclosingMapOnReenter(
+	ast: ChartAst,
+	statePath: StatePath,
+): { policy: OnReenterAst; scope: StatePath } | undefined {
+	let path = parentPath(statePath);
+	while (path !== undefined) {
+		const node = nodeAt(ast, path);
+		if (node?.kind === "map" && node.onReenter !== undefined) {
+			return { policy: node.onReenter, scope: path };
+		}
+		path = parentPath(path);
+	}
+	return undefined;
 }
 
 // Legacy journals written before structural map queuing (or before lowering a map's concurrency)

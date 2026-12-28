@@ -154,6 +154,8 @@ Map behavior:
 
 The spawn fact pins each key/item pair. Replay does not silently substitute a new array from changed upstream code.
 
+`over` also accepts `artifactOf("plan", { artifact: "outline", select: "chapters" })`, so a large collection can stay in a declared artifact instead of an action reply. Its content is read from the accepted snapshot before step 2. See [map states](api/dsl.md#map-states).
+
 ## Fan-in artifacts
 
 Inside a map, declare one artifact per instance:
@@ -268,6 +270,8 @@ An agent state may request session reuse:
 ```ts
 onReenter: resume(t`Address this new input: ${input("notes")}`)
 ```
+
+Agents may also declare the policy on the action itself: `agent("worker", { reentry: { resume: t`...` } })`. Inside a `map` it covers only the current spawn. A loop such as `measure → check → measure` within one instance resumes, while entering the map again starts the same key fresh. With nested maps, a new spawn of any enclosing map ends the scope. To carry an agent session across map visits, declare `onReenter` on the map; it then also governs the first visit in a new spawn of an action that has its own `reentry: { resume }`.
 
 Session reuse is intentionally narrow. Map and parallel session identity becomes ambiguous when only part of a fan-out is revisited. Do not rely on partial fan-out reuse unless the chart and host define that identity explicitly.
 

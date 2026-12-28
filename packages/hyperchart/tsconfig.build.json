@@ -1,3 +1,4 @@
 {
-	"extends": "./tsconfig.json"
+	"extends": "./tsconfig.json",
+	"exclude": ["src/react/fixtures/**", "src/react/stories/**", "src/projection/renderer/**"]
 }

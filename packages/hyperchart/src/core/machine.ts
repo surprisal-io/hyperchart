@@ -26,6 +26,7 @@ import type {
 	GuardRefAst,
 	InputRef,
 	JsonValue,
+	MapStateAst,
 	GateActionAst,
 	NotifyActionAst,
 	WaitForActionAst,
@@ -69,8 +70,10 @@ import {
 	actorEndpointCountForOwner,
 	allowedEventsForAction,
 	type BranchProjection,
+	enclosingMapOnReenter,
 	hasTransition,
 	isFinalState,
+	isReentryInScope,
 	type PendingAction,
 	type ProjectedActorEndpointOccurrence,
 	type ProjectedActorOccurrence,
@@ -102,6 +105,13 @@ export type MachineState = {
 	// same invoke/run/validation/feedback twice; starts empty on restart, so unfinished work
 	// re-runs.
 	dispatched: Set<EffectId>;
+	// Artifact content answered for a map_over_artifact effect, held until its spawned fact is projected.
+	// A machine-lifetime view: a restart before that fact reads the snapshot again.
+	mapOverValues: Map<EffectId, JsonValue>;
+	// Invoke seqIds committed during this machine lifetime (never populated for actions restored
+	// from a prior lifetime on restart or rewind). Used to clear unpinned declared outputs once
+	// before a brand-new invocation runs.
+	freshInvokeSeqIds: Set<number>;
 	// Accepted pool facts can be in flight while unrelated runtime events continue. These
 	// reservations are a machine-lifetime scheduling view only: projection remains the durable
 	// owner of mailbox and worker state once the matching append is acknowledged.
@@ -210,15 +220,20 @@ export type GateEffect = Readonly<{
 	reply?: SchemaAst;
 }>;
 
-/** One artifactOf() leaf of a gate payload, bound to the accepted snapshot it must be read from. */
-export type GatePayloadArtifactRead = Omit<RenderedArtifact, "snapshot"> &
+/** An artifactOf() whose content becomes chart data, bound to the accepted snapshot it is read from. */
+export type ArtifactContentRead = Omit<RenderedArtifact, "snapshot"> &
 	Readonly<{
-		/** RFC 6901 pointer of the leaf inside the payload. */
-		pointer: string;
 		snapshot: ArtifactPin;
 		name: string;
 		sourceState: StatePath;
 		shape: SchemaAst;
+	}>;
+
+/** One artifactOf() leaf of a gate payload. */
+export type GatePayloadArtifactRead = ArtifactContentRead &
+	Readonly<{
+		/** RFC 6901 pointer of the leaf inside the payload. */
+		pointer: string;
 	}>;
 
 // Before a gate whose payload has artifactOf() leaves can open, the runtime reads each pinned
@@ -229,6 +244,18 @@ export type GatePayloadEffect = Readonly<{
 	id: EffectId;
 	actionUid: ActionUID;
 	artifacts: readonly GatePayloadArtifactRead[];
+}>;
+
+// Before a map over artifactOf() can spawn, the runtime reads the pinned snapshot, validates it
+// against the declared shape, applies `select`, and answers with a `map_over_artifact` event. The machine
+// then appends the spawned fact with the content. The id names the pin, so a moved pin is a new
+// effect and an answer for the old one is ignored.
+export type MapOverArtifactEffect = Readonly<{
+	kind: "map_over_artifact";
+	id: EffectId;
+	/** Concrete path of the map waiting to spawn. */
+	map: StatePath;
+	artifact: ArtifactContentRead;
 }>;
 
 // A command to execute: same completion contract as an agent (events + reply for the parsed
@@ -414,6 +441,16 @@ export type CancelEffect = Readonly<{
 	restore?: readonly RenderedArtifact[];
 }>;
 
+// Unpinned declared outputs of a newly created invoke are cleared before the action starts,
+// so stale files left on disk by an abandoned attempt (e.g. after rewind / retryFrom) cannot
+// pass artifact validation as if the new invocation wrote them.
+export type ClearOutputsEffect = Readonly<{
+	kind: "clear_outputs";
+	id: EffectId;
+	actionUid: ActionUID;
+	artifacts: readonly RenderedArtifact[];
+}>;
+
 // Borrowed working files are mounted from their selected snapshot (or empty) before the
 // invocation's first action effect, once per agent session, and the action's rollback paths are
 // returned to their `rollback.to` revision (or removed) when its outcome is accepted. The runtime performs
@@ -435,12 +472,14 @@ export type RestoreEffect = Readonly<{
 export type Effect =
 	| ActionEffect
 	| GatePayloadEffect
+	| MapOverArtifactEffect
 	| DurableRecordsEffect
 	| ActorEffect
 	| ValidateEffect
 	| TimerEffect
 	| CancelEffect
 	| UserGateEffect
+	| ClearOutputsEffect
 	| BorrowEffect
 	| RestoreEffect;
 
@@ -524,13 +563,27 @@ export type ActorEffectMachineEvent = Readonly<{
 	error?: string;
 }>;
 
+export type ArtifactContentFailure = Readonly<{
+	kind: "failed";
+	error: string;
+	failureKind?: "validation" | "protocol" | "runtime";
+	code?: string;
+}>;
+
 // The runtime's answer to a gate_payload effect: per leaf pointer, the pin it read and the value.
 export type GatePayloadMachineEvent = Readonly<{
 	kind: "gate_payload";
 	effectId: EffectId;
 	outcome:
 		| Readonly<{ kind: "resolved"; values: Readonly<Record<string, Readonly<{ hash: string; value: JsonValue }>>> }>
-		| Readonly<{ kind: "failed"; error: string; failureKind?: "validation" | "protocol" | "runtime"; code?: string }>;
+		| ArtifactContentFailure;
+}>;
+
+// The runtime's answer to a map_over_artifact effect: the (selected) content of the pin the effect names.
+export type MapOverArtifactMachineEvent = Readonly<{
+	kind: "map_over_artifact";
+	effectId: EffectId;
+	outcome: Readonly<{ kind: "resolved"; value: JsonValue }> | ArtifactContentFailure;
 }>;
 
 /** No host confirmed a user() gate delivery before the controller's deadline. */
@@ -555,6 +608,7 @@ export type MachineEvent =
 	| ActorEffectMachineEvent
 	| CompletionEffectMachineEvent
 	| GatePayloadMachineEvent
+	| MapOverArtifactMachineEvent
 	| UserGateMachineEvent;
 
 export type MachineOutput = MachineOutputEffect | MachineOutputFinal | MachineOutputError;
@@ -655,6 +709,9 @@ export function createMachineOutput(state: MachineState, responses: readonly (Ef
 	for (const entry of fresh) {
 		state.dispatched.add(entry.id);
 	}
+	// Fresh invoke markers apply only to the immediate dispatch after invoke commit; an already
+	// running action must never receive a delayed clear_outputs on a later tick.
+	state.freshInvokeSeqIds.clear();
 
 	// Keep per-invocation dispatch reservations, but acknowledge bounded groups of simultaneous
 	// starts together. No executor runs before its invocation group is durably acknowledged.
@@ -825,17 +882,27 @@ function gatePayloadArtifactReads(
 	payload: GatePayloadAst,
 	stateId: StatePath,
 ): GatePayloadArtifactRead[] {
-	return gatePayloadArtifactLeaves(payload).map(({ pointer, ref }) => {
-		const read = renderRead(state as MachineState, ref, stateId);
-		const { snapshot, name, sourceState, shape } = read;
-		if (snapshot === undefined || snapshot === "empty" || name === undefined || sourceState === undefined) {
-			throw new Error(`Gate payload in state ${stateId}: artifactOf('${ref.state}') has no accepted snapshot to read`);
-		}
-		if (shape === undefined) {
-			throw new Error(`Gate payload in state ${stateId}: artifact '${name}' of ${sourceState} declares no shape`);
-		}
-		return { ...read, pointer, snapshot, name, sourceState, shape };
-	});
+	return gatePayloadArtifactLeaves(payload).map(({ pointer, ref }) => ({
+		...artifactContentRead(state, ref, stateId, `Gate payload in state ${stateId}`),
+		pointer,
+	}));
+}
+
+function artifactContentRead(
+	state: Pick<MachineState, "ast" | "projection">,
+	ref: ArtifactOfAst,
+	stateId: StatePath,
+	context: string,
+): ArtifactContentRead {
+	const read = renderRead(state as MachineState, ref, stateId);
+	const { snapshot, name, sourceState, shape } = read;
+	if (snapshot === undefined || snapshot === "empty" || name === undefined || sourceState === undefined) {
+		throw new Error(`${context}: artifactOf('${ref.state}') has no accepted snapshot to read`);
+	}
+	if (shape === undefined) {
+		throw new Error(`${context}: artifact '${name}' of ${sourceState} declares no shape`);
+	}
+	return { ...read, snapshot, name, sourceState, shape };
 }
 
 /**
@@ -926,7 +993,7 @@ function pendingEffects(state: MachineState, pending: PendingAction): Effect[] {
 		node?.action.kind === "gate" ||
 		node?.action.kind === "waitFor" ||
 		node?.action.kind === "notify";
-	const effects: Effect[] = [...borrowEffects(pending)];
+	const effects: Effect[] = [...clearOutputsEffects(state, pending), ...borrowEffects(pending)];
 	if (!journalAction || pending.phase === "validating") {
 		effects.push(pendingEffect(state, pending));
 	}
@@ -1371,7 +1438,7 @@ function resumeRequestForAction(state: MachineState, actionUid: ActionUID, id: E
 	if (parts === null || parts.visitId <= 1) {
 		return undefined;
 	}
-	const match = onReenterForAction(state.ast, actionUid.state);
+	const match = onReenterForAction(state, actionUid.state);
 	if (match === undefined || match.policy === "restart") {
 		return undefined;
 	}
@@ -1384,24 +1451,20 @@ function resumeRequestForAction(state: MachineState, actionUid: ActionUID, id: E
 }
 
 function onReenterForAction(
-	ast: ChartAst,
+	state: MachineState,
 	statePath: StatePath,
 ): { policy: OnReenterAst; scope: StatePath } | undefined {
-	const own = actionStateAtMachine(ast, statePath);
-	if (own !== undefined && own.action.kind === "agent" && own.action.reentry !== undefined) {
-		const policy: OnReenterAst =
-			own.action.reentry === "restart" ? "restart" : { kind: "resume", message: own.action.reentry.resume };
-		return { policy, scope: statePath };
-	}
-	let cur = parentPath(statePath);
-	while (cur !== undefined) {
-		const node = nodeAt(ast, cur);
-		if (node?.kind === "map" && node.onReenter !== undefined) {
-			return { policy: node.onReenter, scope: cur };
+	const own = actionStateAtMachine(state.ast, statePath);
+	if (own?.action.kind === "agent" && own.action.reentry !== undefined) {
+		if (own.action.reentry === "restart") {
+			return { policy: "restart", scope: statePath };
 		}
-		cur = parentPath(cur);
+		// A visit from an earlier spawn belongs to another map visit: only map.onReenter spans those.
+		if (isReentryInScope(state, statePath)) {
+			return { policy: { kind: "resume", message: own.action.reentry.resume }, scope: statePath };
+		}
 	}
-	return undefined;
+	return enclosingMapOnReenter(state.ast, statePath);
 }
 
 function effectIdParts(id: EffectId): { actionUid: ActionUID; visitId: number; seqId: number } | null {
@@ -1683,19 +1746,7 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			}
 			if (event.outcome.kind === "failed") {
 				return createMachineOutput(state, [
-					{
-						kind: "append",
-						id: `failure:${event.effectId}`,
-						records: [
-							{
-								type: "failure_intent",
-								origin: pending.actionUid.state,
-								error: event.outcome.error,
-								failureKind: event.outcome.failureKind ?? "runtime",
-								...(event.outcome.code === undefined ? {} : { code: event.outcome.code }),
-							},
-						],
-					},
+					artifactContentFailureAppend(event.effectId, pending.actionUid.state, event.outcome),
 				]);
 			}
 			const current = gatePayloadEffect(state, pending);
@@ -1715,6 +1766,21 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			);
 			assert(draft !== undefined, `Gate payload read for non-gate state ${pending.actionUid.state}`);
 			return createMachineOutput(state, [{ kind: "append", id: gateOpenEffectId(pending), records: [draft] }]);
+		}
+		case "map_over_artifact": {
+			const waiting = mapsAwaitingSpawn(state).find(
+				({ leaf, node }) =>
+					isArtifactOfAst(node.over) && mapOverArtifactEffect(state, leaf, node.over).id === event.effectId,
+			);
+			// The map was left, already spawned, or its accepted pin moved: a stale read is ignored.
+			if (waiting === undefined) {
+				break;
+			}
+			if (event.outcome.kind === "failed") {
+				return createMachineOutput(state, [artifactContentFailureAppend(event.effectId, waiting.leaf, event.outcome)]);
+			}
+			state.mapOverValues.set(event.effectId, event.outcome.value);
+			break;
 		}
 		case "user_gate": {
 			// Undelivered gate: fail the branch at the gate's state, like any other action failure.
@@ -1959,6 +2025,11 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 			// region's event exited the whole parallel. The runtime must kill it.
 			const abandoned: PendingAction[] = [];
 			state.projection = projectBranch(state.projection, state.ast, event.records, abandoned);
+			for (const record of event.records) {
+				if (record.type === "state_action" && record.kind === "invoke") {
+					state.freshInvokeSeqIds.add(record.seqId);
+				}
+			}
 			removePoolAdmissionReservations(state, event.effectId);
 			return createMachineOutput(
 				state,
@@ -1968,6 +2039,26 @@ export function stepMachine(state: MachineState, event: MachineEvent): MachineOu
 	}
 
 	return createMachineOutput(state, []);
+}
+
+function artifactContentFailureAppend(
+	effectId: EffectId,
+	origin: StatePath,
+	failure: ArtifactContentFailure,
+): RecordAppend {
+	return {
+		kind: "append",
+		id: `failure:${effectId}`,
+		records: [
+			{
+				type: "failure_intent",
+				origin,
+				error: failure.error,
+				failureKind: failure.failureKind ?? "runtime",
+				...(failure.code === undefined ? {} : { code: failure.code }),
+			},
+		],
+	};
 }
 
 // Borrowed working files belong to the pending invocation whose bindings selected them. Rollback
@@ -1991,6 +2082,55 @@ function restoreEffects(pending: PendingAction, id: EffectId): RestoreEffect[] {
 		return [];
 	}
 	return [{ kind: "restore", id: `restore:${id}`, actionUid: pending.actionUid, artifacts }];
+}
+
+// Desired once for a brand-new invoke created in this machine lifetime: removes stale unpinned
+// declared outputs left on disk (e.g. from an abandoned attempt before a rewind). Skips restored
+// pending actions, retries/nudges, borrowed/rollback paths, pinned paths (e.g. reentry), and any
+// path declared by another active action.
+function clearOutputsEffects(state: MachineState, pending: PendingAction): ClearOutputsEffect[] {
+	if (
+		pending.phase !== "running" ||
+		pending.seqId !== pending.invokeSeqId ||
+		!state.freshInvokeSeqIds.has(pending.invokeSeqId)
+	) {
+		return [];
+	}
+	const declared = "artifacts" in pending.definition ? pending.definition.artifacts : undefined;
+	if (declared === undefined) {
+		return [];
+	}
+	const otherActivePaths = new Set<string>();
+	for (const other of state.projection.pendingActions) {
+		if (other.invokeSeqId === pending.invokeSeqId) {
+			continue;
+		}
+		for (const binding of Object.values(other.artifactBindings ?? {})) {
+			otherActivePaths.add(binding.path);
+		}
+	}
+	const seen = new Set<string>();
+	const artifacts: RenderedArtifact[] = [];
+	for (const [name, binding] of Object.entries(pending.artifactBindings ?? {})) {
+		const spec = declared[name];
+		if (
+			spec === undefined ||
+			spec.source !== undefined ||
+			binding.rollback !== undefined ||
+			state.projection.artifactPins[binding.path] !== undefined ||
+			otherActivePaths.has(binding.path) ||
+			seen.has(binding.path)
+		) {
+			continue;
+		}
+		seen.add(binding.path);
+		artifacts.push(binding);
+	}
+	if (artifacts.length === 0) {
+		return [];
+	}
+	const id = `clear_outputs:${actionUidKey(pending.actionUid)}:${pending.visitId}:${pending.invokeSeqId}`;
+	return [{ kind: "clear_outputs", id, actionUid: pending.actionUid, artifacts }];
 }
 
 // Desired in every phase of one session, so nudges and guard corrections keep the working edits;
@@ -2226,15 +2366,24 @@ function dueInvokes(state: MachineState): ActionUID[] {
 
 // A bare map leaf is a placeholder awaiting its fan-out: resolve `over` from the same facts
 // templates render from and pin the keys and items as a spawned fact. Replay reads the fact and
-// never re-resolves — the instances are frozen at birth.
-function dueSpawns(state: MachineState): RecordAppend[] {
-	const appends: RecordAppend[] = [];
-	for (const leaf of state.projection.activeLeaves) {
-		const node = nodeAt(state.ast, leaf);
-		if (node?.kind !== "map" || lastSegmentKey(leaf) !== undefined) {
-			continue;
+// never re-resolves — the instances are frozen at birth. An artifactOf() source is read by the
+// runtime first (map_over_artifact); the spawn becomes due once that content is known.
+function dueSpawns(state: MachineState): (RecordAppend | MapOverArtifactEffect)[] {
+	const due: (RecordAppend | MapOverArtifactEffect)[] = [];
+	const usedValues = new Set<EffectId>();
+	for (const { leaf, node } of mapsAwaitingSpawn(state)) {
+		let over: unknown;
+		if (isArtifactOfAst(node.over)) {
+			const read = mapOverArtifactEffect(state, leaf, node.over);
+			if (!state.mapOverValues.has(read.id)) {
+				due.push(read);
+				continue;
+			}
+			usedValues.add(read.id);
+			over = state.mapOverValues.get(read.id);
+		} else {
+			over = resolveRef(state, node.over, leaf);
 		}
-		const over = resolveRef(state, node.over, leaf);
 		const instances = Array.isArray(over) ? Object.fromEntries(over.map((item, index) => [String(index), item])) : over;
 		if (typeof instances !== "object" || instances === null) {
 			throw new Error(`Map ${leaf}: 'over' must resolve to a record or an array, got ${typeof over}`);
@@ -2244,13 +2393,30 @@ function dueSpawns(state: MachineState): RecordAppend[] {
 				throw new Error(`Map ${leaf}: instance key '${key}' must match [A-Za-z0-9_-]+`);
 			}
 		}
-		appends.push({
+		due.push({
 			kind: "append",
 			id: `spawn:${leaf}`,
 			records: [{ type: "spawned", path: leaf, instances: instances as Record<string, unknown> }],
 		});
 	}
-	return appends;
+	for (const id of state.mapOverValues.keys()) {
+		if (!usedValues.has(id)) {
+			state.mapOverValues.delete(id);
+		}
+	}
+	return due;
+}
+
+function mapsAwaitingSpawn(state: MachineState): Array<{ leaf: StatePath; node: MapStateAst }> {
+	return state.projection.activeLeaves.flatMap((leaf) => {
+		const node = nodeAt(state.ast, leaf);
+		return node?.kind === "map" && lastSegmentKey(leaf) === undefined ? [{ leaf, node }] : [];
+	});
+}
+
+function mapOverArtifactEffect(state: MachineState, leaf: StatePath, over: ArtifactOfAst): MapOverArtifactEffect {
+	const artifact = artifactContentRead(state, over, leaf, `Map ${leaf}`);
+	return { kind: "map_over_artifact", id: `map:over:${leaf}:${artifact.snapshot.hash}`, map: leaf, artifact };
 }
 
 function ownerOccurrencesForActor(
@@ -3362,6 +3528,8 @@ export function createMachine(ast: ChartAst, projection: BranchProjection): Mach
 		ast,
 		projection,
 		dispatched: new Set(),
+		mapOverValues: new Map(),
+		freshInvokeSeqIds: new Set(),
 		poolAdmissionReservations: new Map(),
 	};
 }

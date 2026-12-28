@@ -485,7 +485,7 @@ function stateDsl(ast: ChartAst, path: StatePath, actorBindings: ReadonlyMap<Sta
 		return `map(${objectDsl([
 			["actors", actorsDsl(ast, path, actorBindings)],
 			["input", schemaRecordDsl(state.input)],
-			["over", inputRefDsl(state.over)],
+			["over", hyperchartValueSource(state.over)],
 			["concurrency", state.concurrency === undefined ? undefined : String(state.concurrency)],
 			["onReenter", onReenterDsl(state.onReenter)],
 			["initial", stringDsl(state.initial)],

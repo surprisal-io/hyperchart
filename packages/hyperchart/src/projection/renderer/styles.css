@@ -1,0 +1,110 @@
+@import "../../react/styles.css";
+@source "./*.tsx";
+
+/* Only what the Inspector's own stylesheet has no word for: the marks of a change. */
+html,
+body,
+#root {
+	height: 100%;
+	margin: 0;
+}
+
+[data-hyperchart-root] {
+	--hcp-added: var(--accent-green);
+	--hcp-removed: var(--accent-red);
+	--hcp-modified: var(--accent-yellow);
+}
+
+[data-status="added"],
+[data-line="added"] {
+	--hcp-status: var(--hcp-added);
+}
+
+[data-status="removed"],
+[data-line="removed"] {
+	--hcp-status: var(--hcp-removed);
+}
+
+[data-status="modified"],
+[data-status="unchanged"][data-touched] {
+	--hcp-status: var(--hcp-modified);
+}
+
+/* Laid over the Inspector's card, which keeps its own border, so it is not restyled. */
+.hcp-node:is([data-touched], :not([data-status="unchanged"]))::after {
+	position: absolute;
+	z-index: 10;
+	inset: 0;
+	border: 1.5px solid var(--hcp-status);
+	border-radius: 0.75rem;
+	content: "";
+	pointer-events: none;
+}
+
+.hcp-node:not([data-status="unchanged"])::after {
+	background: color-mix(in srgb, var(--hcp-status) 7%, transparent);
+}
+
+.hcp-node[data-status="removed"]::after {
+	border-style: dashed;
+}
+
+/* A selected card shows the Inspector's own selection border. */
+.hcp-node[data-projections-selected]::after {
+	border-color: transparent;
+}
+
+/* On the card's edge, clear of the connection points and above the mark laid over the card. */
+.hcp-node-badge {
+	z-index: 11;
+	top: -9px;
+}
+
+.hcp-node-inside {
+	z-index: 11;
+}
+
+.hcp-section-badge {
+	top: 7px;
+}
+
+/* Room for the badge laid over the end of the section's header. */
+.hcp-section > section > button {
+	padding-right: 88px;
+}
+
+/* Beside a host's second frame there is no room for the panel, so it covers the graph's edge. */
+.hcp-panel-over {
+	position: absolute;
+	z-index: 10;
+	inset: 0 0 0 auto;
+	width: min(390px, 90%);
+}
+
+.hcp-line {
+	display: flex;
+	gap: 6px;
+	padding: 0 8px;
+}
+
+.hcp-line:not([data-line="context"]),
+.hcp-code-line:not([data-line="context"]) {
+	background: color-mix(in srgb, var(--hcp-status) 12%, transparent);
+}
+
+.hcp-line > :first-child {
+	flex: none;
+	user-select: none;
+}
+
+.hcp-line > :last-child {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.hcp-line mark,
+.hcp-code-line mark {
+	border-radius: 3px;
+	background: color-mix(in srgb, var(--hcp-status) 38%, transparent);
+	color: inherit;
+}

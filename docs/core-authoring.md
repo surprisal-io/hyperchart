@@ -372,7 +372,7 @@ artifacts: {
 
 The path may be a template. A shape is optional; when present, Hyperchart validates file content before accepting completion.
 
-Read artifacts through declared refs:
+Read artifacts through declared refs. In `map({ over })` and `gate()` payloads, `artifactOf()` is the parsed JSON content of a shaped artifact; elsewhere it is a file read ([full list](api/dsl.md#artifactofstate-options)):
 
 ```ts
 reads: [artifactOf("build", { artifact: "report" })]

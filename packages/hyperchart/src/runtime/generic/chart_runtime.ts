@@ -11,7 +11,10 @@ import {
 	isJoinedArtifacts,
 	type AgentEffect,
 	type AgentOutcome,
+	type ArtifactContentFailure,
+	type ArtifactContentRead,
 	type BorrowEffect,
+	type ClearOutputsEffect,
 	type Effect,
 	type GatePayloadEffect,
 	type MachineEvent,
@@ -245,19 +248,18 @@ export class ChartRuntime implements Runtime {
 							this.readGatePayloadArtifacts(effect).then(
 								(values) =>
 									this.send({ kind: "gate_payload", effectId: effect.id, outcome: { kind: "resolved", values } }),
-								(error: unknown) => {
-									const code = extractErrorCode(error);
-									this.send({
-										kind: "gate_payload",
-										effectId: effect.id,
-										outcome: {
-											kind: "failed",
-											error: errorMessage(error),
-											failureKind: error instanceof GatePayloadValidationError ? "validation" : "runtime",
-											...(code === undefined ? {} : { code }),
-										},
-									});
-								},
+								(error: unknown) =>
+									this.send({ kind: "gate_payload", effectId: effect.id, outcome: artifactContentFailure(error) }),
+							),
+						);
+						break;
+					case "map_over_artifact":
+						this.track(
+							this.readArtifactContent(effect.artifact, `Map ${effect.map} over`).then(
+								(value) =>
+									this.send({ kind: "map_over_artifact", effectId: effect.id, outcome: { kind: "resolved", value } }),
+								(error: unknown) =>
+									this.send({ kind: "map_over_artifact", effectId: effect.id, outcome: artifactContentFailure(error) }),
 							),
 						);
 						break;
@@ -421,6 +423,9 @@ export class ChartRuntime implements Runtime {
 					}
 					case "user_gate":
 						this.options.onUserGate?.(effect);
+						break;
+					case "clear_outputs":
+						await this.clearOutputs(effect);
 						break;
 					case "borrow":
 						await this.borrow(effect);
@@ -626,6 +631,19 @@ export class ChartRuntime implements Runtime {
 		return this.prepareReadPaths(effect);
 	}
 
+	/** Remove stale unpinned output files left on disk before a brand-new invocation runs. */
+	private async clearOutputs(effect: ClearOutputsEffect): Promise<void> {
+		const action = actionUidKey(effect.actionUid);
+		for (const artifact of effect.artifacts) {
+			const path = renderedArtifactPath(artifact, this.options.workDir);
+			const held = this.borrowedPaths.get(path);
+			if (held !== undefined && !held.holders.has(action)) {
+				continue;
+			}
+			await fsp.rm(path, { force: true });
+		}
+	}
+
 	/** Mount borrowed working files from their selected snapshot (or empty), holding rollback paths. */
 	private async borrow(effect: BorrowEffect): Promise<void> {
 		const store = this.artifactStore;
@@ -779,41 +797,45 @@ export class ChartRuntime implements Runtime {
 		}
 	}
 
-	/**
-	 * Read each artifactOf() gate payload leaf from its accepted pin — never the workspace file —
-	 * and validate the stored bytes against the producer's declared shape before selecting.
-	 */
 	private async readGatePayloadArtifacts(
 		effect: GatePayloadEffect,
 	): Promise<Record<string, { hash: string; value: JsonValue }>> {
+		const values: Record<string, { hash: string; value: JsonValue }> = {};
+		for (const artifact of effect.artifacts) {
+			values[artifact.pointer] = {
+				hash: artifact.snapshot.hash,
+				value: await this.readArtifactContent(artifact, "Gate payload"),
+			};
+		}
+		return values;
+	}
+
+	/**
+	 * Read an artifactOf() value from its accepted pin — never the workspace file — and validate the
+	 * stored bytes against the producer's declared shape before selecting.
+	 */
+	private async readArtifactContent(artifact: ArtifactContentRead, consumer: string): Promise<JsonValue> {
+		const label = `${consumer} artifact '${artifact.name}' of ${artifact.sourceState}`;
 		const store = this.artifactStore;
 		if (store === undefined) {
-			throw new Error("Gate payload artifacts require a run artifact store");
+			throw new Error(`${label}: requires a run artifact store`);
 		}
 		const validate = this.options.validateArtifactSnapshot;
 		if (validate === undefined) {
 			throw new Error("Execution did not provide artifact snapshot validation");
 		}
-		const values: Record<string, { hash: string; value: JsonValue }> = {};
-		for (const artifact of effect.artifacts) {
-			const label = `Gate payload artifact '${artifact.name}' of ${artifact.sourceState}`;
-			const bytes = await fsp.readFile(await store.get(artifact.snapshot.hash));
-			if (bytes.byteLength !== artifact.snapshot.size) {
-				throw new Error(`${label}: stored revision has an invalid size`);
-			}
-			const content = bytes.toString("utf8");
-			const check = await validate(artifact, content);
-			if (!check.ok) {
-				throw new GatePayloadValidationError(
-					`${label}: accepted revision does not match its shape: ${check.errors.join("; ")}`,
-				);
-			}
-			values[artifact.pointer] = {
-				hash: artifact.snapshot.hash,
-				value: selectedArtifactContent(artifact, content) as JsonValue,
-			};
+		const bytes = await fsp.readFile(await store.get(artifact.snapshot.hash));
+		if (bytes.byteLength !== artifact.snapshot.size) {
+			throw new Error(`${label}: stored revision has an invalid size`);
 		}
-		return values;
+		const content = bytes.toString("utf8");
+		const check = await validate(artifact, content);
+		if (!check.ok) {
+			throw new ArtifactContentValidationError(
+				`${label}: accepted revision does not match its shape: ${check.errors.join("; ")}`,
+			);
+		}
+		return selectedArtifactContent(artifact, content) as JsonValue;
 	}
 
 	/**
@@ -874,7 +896,17 @@ export class ChartRuntime implements Runtime {
 	}
 }
 
-class GatePayloadValidationError extends Error {}
+class ArtifactContentValidationError extends Error {}
+
+function artifactContentFailure(error: unknown): ArtifactContentFailure {
+	const code = extractErrorCode(error);
+	return {
+		kind: "failed",
+		error: errorMessage(error),
+		failureKind: error instanceof ArtifactContentValidationError ? "validation" : "runtime",
+		...(code === undefined ? {} : { code }),
+	};
+}
 
 function toFailedEvent(error: unknown): { type: "FAILED"; error: string } {
 	return { type: "FAILED", error: errorMessage(error) };
