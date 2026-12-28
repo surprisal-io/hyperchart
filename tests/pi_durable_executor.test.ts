@@ -6836,6 +6836,193 @@ describe("PiDurableAgentExecutor", () => {
 		}
 	});
 
+	it("writes cancelled progress immediately on cancel() before a slow abort finishes", async () => {
+		const dir = await makeTempDir();
+		let toolStartedResolve: (() => void) | undefined;
+		const toolStarted = new Promise<void>((resolve) => {
+			toolStartedResolve = resolve;
+		});
+		let releaseTool: (() => void) | undefined;
+		const holdTool = new Promise<void>((resolve) => {
+			releaseTool = resolve;
+		});
+
+		const stubbornTool = defineTool({
+			name: "stubborn_tool",
+			description: "Ignores abort until released",
+			parameters: obj({}),
+			async execute() {
+				toolStartedResolve?.();
+				await holdTool;
+				return { output: [{ type: "text", text: "done" }] };
+			},
+		});
+		const ext = defineExtension({ name: "stubborn-ext", tools: [stubbornTool] });
+		const mock = createMockModels(() =>
+			makeAssistantMessage([{ type: "toolCall", id: "st_1", name: "stubborn_tool", arguments: {} }], "toolUse"),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [ext],
+		});
+		const progress = createMemoryProgressSink();
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			sessionProgress: progress.sink,
+		});
+		const actionUid = { chart: "slow-abort", state: "work", action: "worker" };
+		try {
+			executor.start(
+				{
+					kind: "agent",
+					id: "slow-abort:work:worker:1:1",
+					actionUid,
+					sessionId: "sess-slow-abort",
+					action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+					task: "Run stubborn tool",
+					events: ["DONE"],
+				},
+				() => {},
+			);
+			await toolStarted;
+			const cancelPromise = executor.cancel(actionUid);
+			// Poll briefly while stubborn_tool is still blocking abort() — status must already be "cancelled".
+			for (let attempt = 0; attempt < 40; attempt += 1) {
+				if ([...progress.sessions.values()][0]?.status === "cancelled") {
+					break;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			expect([...progress.sessions.values()][0]?.status).toBe("cancelled");
+			releaseTool?.();
+			await cancelPromise;
+		} finally {
+			releaseTool?.();
+			await executor.dispose();
+		}
+	});
+
+	it("preserves newline boundaries across multiple assistant text blocks in lastMessage", async () => {
+		const dir = await makeTempDir();
+		const mock = createMockModels(() =>
+			makeAssistantMessage(
+				[
+					{ type: "text", text: "First paragraph." },
+					{ type: "text", text: "Second paragraph." },
+					{ type: "toolCall", id: "f_para", name: "finish", arguments: { event: "DONE" } },
+				],
+				"toolUse",
+			),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [],
+		});
+		const progress = createMemoryProgressSink();
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+			sessionProgress: progress.sink,
+		});
+		const actionUid = { chart: "multi-text", state: "work", action: "worker" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "multi-text:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-multi-text",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Write two blocks",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toEqual({ kind: "completed", event: { type: "DONE" } });
+			const lastMessage = [...progress.sessions.values()][0]?.lastMessage;
+			expect(lastMessage).toContain("First paragraph.");
+			expect(lastMessage).toContain("Second paragraph.");
+			expect(lastMessage).not.toContain("First paragraph.Second paragraph.");
+		} finally {
+			await executor.dispose();
+		}
+	});
+
+	it("surfaces infrastructure errors when multiple finish calls in one round are blocked by a hook", async () => {
+		const dir = await makeTempDir();
+		const blockerExt = defineExtension({
+			name: "double-blocker",
+			hooks: [
+				hook(ToolTask, {
+					beforeTool: async (call) => (call.name === "finish" ? { block: "policy denied finish" } : undefined),
+				}),
+			],
+		});
+		const mock = createMockModels(() =>
+			makeAssistantMessage(
+				[
+					{ type: "toolCall", id: "fb_1", name: "finish", arguments: { event: "DONE" } },
+					{ type: "toolCall", id: "fb_2", name: "finish", arguments: { event: "DONE" } },
+				],
+				"toolUse",
+			),
+		);
+		const standalone = await openStandaloneDurableHarness({
+			storage: { kind: "memory" },
+			models: mock.models,
+			cwd: dir,
+			extensions: [blockerExt],
+		});
+		const executor = new PiDurableAgentExecutor({
+			harness: standalone.harness,
+			ownsHarness: true,
+			workDir: dir,
+			branchId: "main",
+			defaultModel: "mock/mock-model",
+		});
+		const actionUid = { chart: "double-blocked", state: "work", action: "worker" };
+		try {
+			const outcome = await new Promise((resolve) =>
+				executor.start(
+					{
+						kind: "agent",
+						id: "double-blocked:work:worker:1:1",
+						actionUid,
+						sessionId: "sess-double-blocked",
+						action: { uid: actionUid, kind: "agent", name: "worker", onFail: { nudge: 0, restart: 0 } },
+						task: "Call finish twice while blocked",
+						events: ["DONE"],
+					},
+					resolve,
+				),
+			);
+			expect(outcome).toMatchObject({
+				kind: "failed",
+				failure: {
+					kind: "runtime",
+					retryable: false,
+					message: expect.stringContaining("policy denied finish"),
+				},
+			});
+			expect((outcome as { failure: { message: string } }).failure.message).toContain("finish tool failed (blocked)");
+		} finally {
+			await executor.dispose();
+		}
+	});
+
 	it("parses model references and transforms provider payloads cleanly", () => {
 		expect(parseModelRef("openai/gpt-5")).toEqual({ provider: "openai", modelId: "gpt-5" });
 		expect(parseModelRef("openrouter/anthropic/claude-opus-4")).toEqual({

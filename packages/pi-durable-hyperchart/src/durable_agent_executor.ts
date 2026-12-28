@@ -812,6 +812,10 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 				}
 				await live.detachProgress?.().catch(() => undefined);
 				if (this.isStopped(key, generation)) {
+					if (progressState.started && !progressState.terminalWritten) {
+						progressState.terminalWritten = true;
+						await this.patchTerminalProgress(effect, "cancelled");
+					}
 					live.abortPromise ??= this.abortConversation(live.conversation);
 					await live.abortPromise.catch(() => undefined);
 				}
@@ -1074,8 +1078,8 @@ export class PiDurableAgentExecutor implements AgentExecutor {
 			const activeTool = liveState?.tools?.find((slot) => slot.status === "running" || slot.status === "pending");
 			const partial = liveState?.generation?.message;
 			const partialText =
-				partial === undefined ? undefined : extractModelText(partial.content, "")?.trim() || undefined;
-			const partialReasoning = partial === undefined ? undefined : extractAssistantThinking(partial.content);
+				partial === undefined ? undefined : extractModelText(partial.content, "\n")?.trim() || undefined;
+			const partialReasoning = partial === undefined ? undefined : extractAssistantThinking(partial.content, "\n");
 			const lastText = lastAssistantTextFromEntries(view.entries);
 			const patch: SessionProgressPatch = {
 				actionName: definition.name,

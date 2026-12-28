@@ -4,25 +4,70 @@ Pi Durable backend for [Hyperchart](https://github.com/surprisal-io/hyperchart).
 
 Runs Hyperchart `agent()` states on top of `@earendil-works/pi-durable` (`Harness` + `Conversation`), keeping Hyperchart's journal as the authoritative workflow log while reusing Pi Durable's durable conversations, tools, hooks, usage tracking, and persistence — either standalone (`MemoryStorage`, `SqliteStorage`, `JsonlStorage`) or embedded inside a Pi Roam host `Harness`.
 
+## Quickstart (standalone)
+
+```ts
+import {
+	PiDurableAgentExecutor,
+	abortOrphanedHyperchartConversations,
+	openStandaloneDurableHarness,
+} from "@surprisal/pi-durable-hyperchart";
+
+const standalone = await openStandaloneDurableHarness({
+	storage: { kind: "sqlite", path: "./durable.sqlite" }, // or "memory" | "jsonl" | "custom"
+	models,
+	cwd: workDir,
+});
+await abortOrphanedHyperchartConversations(standalone.harness);
+
+const executor = new PiDurableAgentExecutor({
+	harness: standalone.harness,
+	ownsHarness: true,
+	workDir,
+	branchId: "main",
+	defaultModel: "openai/gpt-5",
+	modelRoles: { fast: "openai/gpt-5-mini" },
+	toolsets: { research: ["read", "grep"] },
+	baseExtensions: ["coding-tools"],
+	resolveSessionOverrides: ({ agentName }) => ({
+		strictFinish: true,
+		samplingParams: { temperature: 0.2 },
+	}),
+});
+```
+
+### Executor and override options
+
+- **`PiDurableAgentExecutor(options: DurableExecutorOptions)`**:
+  - `harness` — Pi Durable `Harness` (shared host `Harness` or standalone).
+  - `ownsHarness` — when `true`, `dispose()` closes `harness`. Keep `false` (default) on a shared host `Harness`.
+  - `workDir` / `projectDir` / `branchId` — working directory, optional project root for prompt context, and branch namespace for durable session keys.
+  - `definitionDirs` / `loadDefinition` — agent definition lookup.
+  - `defaultModel` / `modelRoles` / `toolsets` — defaults fed into `buildSessionPlan()`.
+  - `baseExtensions` — optional default extension allowlist when `resolveSessionOverrides().extensions` is omitted; when unset, conversations inherit host `settings.extensions` with `{ add: ["hyperchart"] }`.
+  - `resolveSessionOverrides` — per-invocation overrides (`model`, `thinkingLevel`, `tools`, `extensions`, `cwd`, `appendSystemPrompt`, `maxTurns`, `strictFinish`, `samplingParams`).
+  - `sessionProgress` / `schemaRegistry` — optional Hyperchart progress sink and schema registry.
+- **Tool and extension names**: `PiDurableAgentExecutor` verifies that `HyperchartExtension` is installed and that Hyperchart's own direct `finish` tool is exposed in `resolved.tools`. Other unknown names in `tools` or `extensions` are passed through to Pi Durable without extra validation (Pi Durable ignores unrecognized names).
+
 ## Architecture
 
 `@surprisal/pi-durable-hyperchart` uses a **single static extension** (`HyperchartExtension`) installed once per `Harness` registry plus a conversation-scoped document (`HyperchartInvocationDoc`). `PiDurableAgentExecutor` never mutates `Registry` at runtime and does not require a `Registry` handle, so it plugs directly into Pi Roam plugins (which receive only `Harness` and contribute extensions declaratively).
 
-- **`HyperchartExtension`** registers the static `finish` tool (`callers: ["model"]`, `replay: "safe"`), `TerminateRoundTask`, and three `GenerationTask` hooks:
-  - `beforeRequest`: injects the active invocation's exact `finishSchema` from `HyperchartInvocationDoc` on Hyperchart conversations, or strips `finish` (and any resulting empty system message) on non-Hyperchart / forked conversations.
+- **`HyperchartExtension`** registers the static `finish` tool (`callers: ["model"]`, `replay: "safe"`, `direct: true`), `TerminateRoundTask`, and three `GenerationTask` hooks:
+  - `beforeRequest`: injects the active invocation's exact `finishSchema` from `HyperchartInvocationDoc` on Hyperchart conversations, or strips any `finish` tool declaration (and any resulting empty system message) when no invocation doc is active.
   - `beforeProviderRequest`: applies `strictFinish` and `samplingParams` from `HyperchartInvocationDoc`.
   - `afterTools`: schedules `TerminateRoundTask` whenever a Hyperchart conversation calls `finish` (handling single, parallel, rejected, and post-crash rounds in one place).
 - **`HyperchartInvocationDoc`** (`scope: "conversation"`, `history: "latest"`, `fork: "initial"`) stores JSON-only per-invocation settings (`finishSchema`, `strictFinish`, `samplingParams`, `invocationId`, `actionUid`). Static stage tools can read it via `api.snapshot(HyperchartInvocationDoc, api.conversationId, context)`.
-- **`readFinishOutcome()`** reads and validates the `finish` result directly from persisted `ToolResultEntry` records (re-applying `validateToolArguments` coercion and `SchemaRegistry` validation), giving a single unified code path for both live turns and post-crash recovery.
+- **`readFinishOutcome()`** reads and validates the `finish` result directly from persisted `ToolResultEntry` records (re-applying `validateToolArguments` coercion and `SchemaRegistry` validation), giving a single unified code path for both live turns and post-crash recovery. Calling `finish` more than once in a single assistant turn is rejected as a validation error (unless a `finish` call failed with an infrastructure diagnostic such as `blocked` / `aborted`, which surfaces as a runtime failure).
 
-## Sharing a `Harness` with non-Hyperchart conversations
+## Sharing a `Harness` and crash recovery
 
-Hosts sharing a `Harness` with ordinary user conversations (such as Pi Roam) should:
+Hosts using persistent storage (both shared hosts such as Pi Roam and standalone hosts reopening SQLite/JSONL) should:
 
-1. Install `HyperchartExtension` once on the shared `Registry` at startup before `Harness.open()` (or contribute it via Pi Roam `HarnessPlugins`). `HyperchartFinishTool` carries `direct: true` so Pi Roam exposes `finish` directly to the model instead of deferring it to code mode. Non-Hyperchart conversations and forked conversations have no `HyperchartInvocationDoc` (`fork: "initial"`), so `beforeRequest` hides Hyperchart's `finish` from them automatically.
-   - **Tool-name collision note:** if another extension also defines a tool named `"finish"`, Pi Durable resolves duplicate tool names by registry order (last-wins on a standard `Harness`, first-wins in Pi Roam). On a standard/standalone `Harness`, omitting `HyperchartExtension` from default `settings.extensions` lets `PiDurableAgentExecutor` add it only to Hyperchart conversations (`{ add: ["hyperchart"] }`), allowing both `"finish"` tools to coexist regardless of installation order. In Pi Roam, avoid registering another extension's tool under the name `"finish"`.
+1. Install `HyperchartExtension` once on the `Registry` at startup before `Harness.open()` (or contribute it via Pi Roam `HarnessPlugins`). `HyperchartFinishTool` carries `direct: true` so Pi Roam exposes `finish` directly to the model instead of deferring it to code mode. Non-Hyperchart conversations and forked conversations have no `HyperchartInvocationDoc` (`fork: "initial"`), so `beforeRequest` strips `finish` from them automatically.
+   - **Tool-name collision note:** do not enable another extension's tool named `"finish"` on a conversation that also has `HyperchartExtension` active (`beforeRequest` strips any `finish` declaration when no `HyperchartInvocationDoc` is present, and Hyperchart conversations fail fast if another extension shadows Hyperchart's `finish`). On a standard/standalone `Harness`, omitting `HyperchartExtension` from default `settings.extensions` lets `PiDurableAgentExecutor` add it only to Hyperchart conversations (`{ add: ["hyperchart"] }`), keeping user chats with a custom `finish` tool completely isolated. In Pi Roam, avoid registering another extension's tool under the name `"finish"`.
 2. Register any stage-specific tools as static extensions on the `Harness` (adding `direct: true` to tools that the model should call directly in Pi Roam) and select them per invocation through `resolveSessionOverrides().extensions` / `tools`.
-3. Call `abortOrphanedHyperchartConversations(harness)` immediately after `Harness.open()`, before any user conversation calls `submit()`, so unfinished Hyperchart runs left behind by a crash are cleanly aborted instead of waking up before `PiDurableAgentExecutor` re-attaches:
+3. Call `abortOrphanedHyperchartConversations(harness)` immediately after `Harness.open()` (or `openStandaloneDurableHarness()`), before submitting new work, so unfinished Hyperchart runs left behind by a crash do not wake up and spend model turns before `PiDurableAgentExecutor` re-attaches:
 
 ```ts
 import {
@@ -40,7 +85,7 @@ Note that `abortOrphanedHyperchartConversations` wakes the `Harness` scheduler i
 
 ## Live steering (`steer()`)
 
-`steer()` checks `LiveDoc` (both `tools` and the in-flight `generation.message`) atomically with `conversation.admit(tx, ...)` and rejects once a `finish` call is visible or the conversation is idle. If a steer is admitted before the model begins emitting `finish` in the current turn, Pi Durable may run a follow-up turn after the round ends; `readFinishOutcome()` scans from the original submission's `settled.answer` forward and takes the first valid `finish` (so a valid `finish` from the initial turn wins over any follow-up turn, while a valid `finish` from the follow-up turn is still accepted if the initial turn produced plain text or an invalid `finish`).
+`steer()` checks `LiveDoc` (both `tools` and the in-flight `generation.message`) atomically with `conversation.admit(tx, ...)` and rejects once a `finish` call is visible or the conversation is idle. If a steer is admitted before the model begins emitting `finish` in the current turn, Pi Durable may run a follow-up turn after the round ends; `readFinishOutcome()` scans from the original submission's `settled.answer` forward and takes the first valid `finish` turn (so a valid single `finish` in the initial turn wins over any follow-up turn, while a valid `finish` from the follow-up turn is still accepted if the initial turn produced plain text or an invalid `finish`).
 
 ## Reentry and `resume.session`
 

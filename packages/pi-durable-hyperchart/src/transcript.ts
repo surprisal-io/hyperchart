@@ -132,7 +132,7 @@ export function lastAssistantTextFromEntries(entries: readonly EntryRecord[]): s
 		if (message?.role !== "assistant") {
 			continue;
 		}
-		const text = extractModelText(message.content, "")?.trim();
+		const text = extractModelText(message.content, "\n")?.trim();
 		if (text !== undefined && text.length > 0) {
 			return text;
 		}
@@ -175,7 +175,7 @@ export function extractModelText(content: unknown, separator = "\n\n"): string |
 	return parts.length === 0 ? undefined : parts.join(separator);
 }
 
-export function extractAssistantThinking(content: unknown, separator = ""): string | undefined {
+export function extractAssistantThinking(content: unknown, separator = "\n"): string | undefined {
 	if (!Array.isArray(content)) {
 		return undefined;
 	}

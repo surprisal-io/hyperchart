@@ -353,7 +353,20 @@ export async function readFinishOutcome(
 			continue;
 		}
 		if (finishCalls.length > 1) {
-			firstRejection ??= `finish must be called at most once per turn (received ${finishCalls.length} calls)`;
+			for (const call of finishCalls) {
+				const result = resultsByCallId.get(call.id);
+				if (result?.message.isError) {
+					const infra = result.diagnostics.find(
+						(diag) => diag.code !== undefined && INFRASTRUCTURE_TOOL_DIAGNOSTIC_CODES.has(diag.code),
+					);
+					if (infra !== undefined) {
+						firstInfraError ??= { code: infra.code ?? "tool_error", message: infra.message };
+					}
+				}
+			}
+			if (firstInfraError === undefined) {
+				firstRejection ??= `finish must be called at most once per turn (received ${finishCalls.length} calls)`;
+			}
 			continue;
 		}
 
