@@ -119,7 +119,7 @@ const afterChart = chart({
 				evaluate: {
 					kind: "state",
 					action: agent("reviewer", {
-						task: t`Review candidate ${key("reviews")}: ${item("reviews", "title")} (${item("reviews", "rubric")}).`,
+						task: t`Review candidate ${key()}: ${item("title")} (${item("rubric")}).`,
 					}),
 					transitions: { REVIEWED: "reviewed" },
 				},

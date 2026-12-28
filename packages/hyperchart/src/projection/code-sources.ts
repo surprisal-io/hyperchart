@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { GuardRefAst, StateActionAst } from "../core/types.js";
@@ -52,13 +52,75 @@ const SOURCE_EXTENSIONS: Record<string, readonly string[]> = {
 const PROJECT_DIRECTORY = /^\$(?:HYPERCHART_PROJECT_DIR|\{HYPERCHART_PROJECT_DIR\})\//;
 const SHELL_SEPARATORS = /[\s"'`;|&()<>=]+/;
 
-function languageOf(file: string, text: string): string | undefined {
+const SHEBANG_PROBE_BYTES = 256;
+const HASH_CHUNK_BYTES = 64 * 1024;
+
+function readPrefix(file: string, maxBytes: number): string {
+	const fd = openSync(file, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(maxBytes);
+		const read = readSync(fd, buffer, 0, maxBytes, 0);
+		return buffer.subarray(0, read).toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function hashFile(file: string): string {
+	const hash = createHash("sha256");
+	const fd = openSync(file, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+		for (;;) {
+			const read = readSync(fd, buffer, 0, buffer.length, null);
+			if (read === 0) {
+				break;
+			}
+			hash.update(buffer.subarray(0, read));
+		}
+	} finally {
+		closeSync(fd);
+	}
+	return hash.digest("hex");
+}
+
+function languageOf(file: string, head: () => string): string | undefined {
 	const byExtension = LANGUAGES[path.extname(file).toLowerCase()];
 	if (byExtension !== undefined) {
 		return byExtension;
 	}
-	const shebang = /^#!.*/.exec(text)?.[0];
+	const shebang = /^#!.*/.exec(head())?.[0];
 	return shebang && INTERPRETERS.find(([name]) => name.test(shebang))?.[1];
+}
+
+/**
+ * Resolves `candidate` to a POSIX path inside `root`. Returns `undefined` if it is not a regular file,
+ * escapes `root` (including via symlink), lives inside `node_modules`/`.git`, or is absent from `listed`.
+ */
+export function resolveRepositoryFile(
+	root: string,
+	candidate: string,
+	listed?: ReadonlySet<string>,
+): string | undefined {
+	let realRoot: string;
+	let file: string;
+	try {
+		realRoot = realpathSync(root);
+		file = realpathSync(candidate);
+		if (!statSync(file).isFile()) {
+			return undefined;
+		}
+	} catch {
+		return undefined;
+	}
+	const relative = path.relative(realRoot, file);
+	const segments = relative.split(path.sep);
+	const inside = !path.isAbsolute(relative) && segments[0] !== "..";
+	if (!inside || segments.includes("node_modules") || segments.includes(".git")) {
+		return undefined;
+	}
+	const posix = segments.join("/");
+	return listed === undefined || listed.has(posix) ? posix : undefined;
 }
 
 /** The words of a command that may name a file: its arguments, and the words of an inline shell script. */
@@ -87,45 +149,34 @@ export function createCodeCollector(root: string, listed?: ReadonlySet<string>):
 	const files: Record<string, CodeFile> = {};
 	let total = 0;
 
-	const repositoryPath = (candidate: string): string | undefined => {
-		let file: string;
-		try {
-			file = realpathSync(candidate);
-			if (!statSync(file).isFile()) {
-				return undefined;
-			}
-		} catch {
-			return undefined;
-		}
-		const relative = path.relative(root, file);
-		const segments = relative.split(path.sep);
-		const inside = !path.isAbsolute(relative) && segments[0] !== "..";
-		if (!inside || segments.includes("node_modules") || segments.includes(".git")) {
-			return undefined;
-		}
-		const posix = segments.join("/");
-		return listed === undefined || listed.has(posix) ? posix : undefined;
-	};
-
 	const read = (candidate: string): string | undefined => {
-		const file = repositoryPath(candidate);
+		const file = resolveRepositoryFile(root, candidate, listed);
 		if (file === undefined || file in files) {
 			return file;
 		}
-		const content = readFileSync(path.join(root, file));
-		const text = content.toString("utf8");
-		const language = languageOf(file, text);
+		const fullPath = path.join(root, file);
+		const language = languageOf(file, () => readPrefix(fullPath, SHEBANG_PROBE_BYTES));
 		if (language === undefined) {
 			return undefined;
 		}
-		const fits = content.length <= MAX_CODE_FILE_BYTES && total + content.length <= MAX_CODE_TOTAL_BYTES;
-		total += fits ? content.length : 0;
-		files[file] = {
-			language,
-			bytes: content.length,
-			sha256: createHash("sha256").update(content).digest("hex"),
-			...(fits && { text }),
-		};
+		const bytes = statSync(fullPath).size;
+		const fits = bytes <= MAX_CODE_FILE_BYTES && total + bytes <= MAX_CODE_TOTAL_BYTES;
+		if (fits) {
+			const content = readFileSync(fullPath);
+			total += content.length;
+			files[file] = {
+				language,
+				bytes: content.length,
+				sha256: createHash("sha256").update(content).digest("hex"),
+				text: content.toString("utf8"),
+			};
+		} else {
+			files[file] = {
+				language,
+				bytes,
+				sha256: hashFile(fullPath),
+			};
+		}
 		return file;
 	};
 
