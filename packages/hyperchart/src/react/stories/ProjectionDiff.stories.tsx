@@ -282,8 +282,12 @@ export const MapDrillDown: Story = {
 	},
 	play: async ({ canvasElement }) => {
 		const page = within(canvasElement);
-		const mapNode = await page.findByText("reviews");
+		await page.findByText("reviews");
+		const mapNode = canvasElement.querySelector<HTMLElement>('.react-flow__node[data-id="reviews"]');
+		if (mapNode === null) {
+			throw new Error("Expected reviews node in React Flow graph");
+		}
 		await userEvent.dblClick(mapNode);
-		await expect(await page.findByText("evaluate")).toBeVisible();
+		await expect(await page.findByRole("button", { name: "reviews" })).toBeVisible();
 	},
 };

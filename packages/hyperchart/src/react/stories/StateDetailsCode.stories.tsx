@@ -66,7 +66,7 @@ export const FunctionSource: Story = {};
 export const FunctionSourceOpen: Story = {
 	play: async ({ canvasElement }) => {
 		const page = within(canvasElement.ownerDocument.body);
-		await userEvent.click(page.getByRole("button", { name: /score\.mjs · scoreCandidate/ }));
+		await userEvent.click(page.getByRole("button", { name: /score\.mjs\s*·\s*scoreCandidate/ }));
 		await expect(await page.findByRole("dialog", { name: /scoreCandidate/ })).toBeVisible();
 	},
 };
