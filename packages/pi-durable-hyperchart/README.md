@@ -46,12 +46,13 @@ const executor = new PiDurableAgentExecutor({
   - `defaultModel` / `modelRoles` / `toolsets` — defaults fed into `buildSessionPlan()`.
   - `baseExtensions` — optional default extension allowlist when `resolveSessionOverrides().extensions` is omitted; when unset, conversations inherit host `settings.extensions` with `{ add: ["hyperchart"] }`.
   - `resolveSessionOverrides` — per-invocation overrides (`model`, `thinkingLevel`, `tools`, `extensions`, `cwd`, `appendSystemPrompt`, `maxTurns`, `strictFinish`, `samplingParams`).
+  - `onConversationReady` — awaited before each prompt, once the conversation is created and configured (see [Registering conversations with the host](#registering-conversations-with-the-host)).
   - `sessionProgress` / `schemaRegistry` — optional Hyperchart progress sink and schema registry.
 - **Tool and extension names**: `PiDurableAgentExecutor` verifies that `HyperchartExtension` is installed and that Hyperchart's own direct `finish` tool is exposed in `resolved.tools`. Other unknown names in `tools` or `extensions` are passed through to Pi Durable without extra validation (Pi Durable ignores unrecognized names).
 
 ## Architecture
 
-`@surprisal/pi-durable-hyperchart` uses a **single static extension** (`HyperchartExtension`) installed once per `Harness` registry plus a conversation-scoped document (`HyperchartInvocationDoc`). `PiDurableAgentExecutor` never mutates `Registry` at runtime and does not require a `Registry` handle, so it plugs directly into Pi Roam plugins (which receive only `Harness` and contribute extensions declaratively).
+`@surprisal/pi-durable-hyperchart` uses a **single static extension** (`HyperchartExtension`) installed once per `Harness` registry plus a conversation-scoped document (`HyperchartInvocationDoc`). `PiDurableAgentExecutor` never mutates `Registry` at runtime and does not require a `Registry` handle, so it fits Pi Roam plugins, which receive only `Harness` and contribute extensions declaratively. Such a host also has to [register each conversation](#registering-conversations-with-the-host) and to keep the runner from [handling its process](#sharing-the-hosts-process).
 
 - **`HyperchartExtension`** registers the static `finish` tool (`callers: ["model"]`, `replay: "safe"`, `direct: true`), `TerminateRoundTask`, and three `GenerationTask` hooks:
   - `beforeRequest`: injects the active invocation's exact `finishSchema` from `HyperchartInvocationDoc` on Hyperchart conversations, or strips any `finish` tool declaration (and any resulting empty system message) when no invocation doc is active.
@@ -82,6 +83,33 @@ await abortOrphanedHyperchartConversations(harness, context);
 ```
 
 Note that `abortOrphanedHyperchartConversations` wakes the `Harness` scheduler if any orphaned Hyperchart conversations are present, so any other interrupted non-Hyperchart conversations in the same `Harness` may also resume.
+
+## Registering conversations with the host
+
+The executor writes the action's model, thinking level, tools and folder into the Pi Durable conversation. A host may keep its own record of each conversation and go by that instead: Pi Roam builds a conversation's environment from its registered location, not from the conversation's `cwd`, and loads only the models its session settings name. `onConversationReady` is where such a host registers the conversation, with everything already resolved:
+
+```ts
+const executor = new PiDurableAgentExecutor({
+	harness,
+	workDir,
+	branchId: "main",
+	onConversationReady: async ({ conversationId, agentName, model, cwd, restored }, context) => {
+		await registerWithHost({ conversationId, name: agentName, model, folder: cwd }, context);
+	},
+});
+```
+
+- It is awaited after the conversation is configured and before its prompt is submitted: no model request is made until it resolves.
+- It runs for every prompt, so also for nudges and after a restart (`restored: true`). Keep it idempotent.
+- A rejection fails the action with that message and `retryable: false`.
+- `context` is cancelled when the action is cancelled or superseded; `cancel()` waits for the callback, so let it end then.
+- A host that sets its own tools filter while registering must keep `finish` in it; the executor checks this afterwards.
+
+A `finish` recovered from before a crash needs no model request, so the callback is not called for it.
+
+## Sharing the host's process
+
+A chart run embedded next to other work passes `ownsProcess: false` to `createHyperchartRunnerController()`, so that the controller leaves signals and the exit code to the host. See the [runtime API](../../docs/api/runtime.md#sharing-the-hosts-process).
 
 ## Live steering (`steer()`)
 

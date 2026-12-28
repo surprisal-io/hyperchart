@@ -95,6 +95,12 @@ export type RunnerCommonConfig = {
 	 * runners started from a config file.
 	 */
 	hostServices?: unknown;
+	/**
+	 * Whether the runner owns its process (default `true`): it stops the run on SIGTERM/SIGINT and exits, and a failed run
+	 * sets `process.exitCode`. A host embedding the controller in a process it shares passes `false` and calls `stop()`
+	 * itself. In-process only: a runner started from a config file always owns its process.
+	 */
+	ownsProcess?: boolean;
 };
 
 /** Legacy singleton input remains accepted; branchIds are initial runner seeds. */
@@ -452,8 +458,10 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		};
 		this.heartbeat = setInterval(() => this.patchStatus({ pid: process.pid, heartbeatAt: Date.now() }), 2_000);
 		this.heartbeat.unref();
-		process.on("SIGTERM", this.onSigterm);
-		process.on("SIGINT", this.onSigint);
+		if (this.config.ownsProcess !== false) {
+			process.on("SIGTERM", this.onSigterm);
+			process.on("SIGINT", this.onSigint);
+		}
 	}
 
 	onBranchChange(listener: () => void): () => void {
@@ -1681,7 +1689,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			});
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
 			if (terminalState === "failed") {
-				process.exitCode = 1;
+				markProcessFailed(this.config);
 			}
 		} catch (terminalError) {
 			const message = terminalError instanceof Error ? terminalError.message : String(terminalError);
@@ -1701,7 +1709,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				})
 				.catch((statusError: unknown) => console.warn(`Hyperchart status write failed: ${errorMessage(statusError)}`));
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
-			process.exitCode = 1;
+			markProcessFailed(this.config);
 			state = "failed";
 			error = message;
 		}
@@ -2078,7 +2086,7 @@ async function prepareRunnerController(
 			error: message,
 			terminalNotification,
 		});
-		process.exitCode = 1;
+		markProcessFailed(config);
 		throw error;
 	}
 }
@@ -2093,6 +2101,13 @@ export async function runHyperchartRunner(
 		await controller.start();
 	} catch {
 		// Factory failures are already reported through operational run status.
+	}
+}
+
+/** A failed run is the exit code of a process of its own, never of one shared with an embedding host. */
+function markProcessFailed({ ownsProcess }: RunnerCommonConfig): void {
+	if (ownsProcess !== false) {
+		process.exitCode = 1;
 	}
 }
 

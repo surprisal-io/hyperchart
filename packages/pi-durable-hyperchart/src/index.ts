@@ -4,6 +4,7 @@ export {
 	PiDurableAgentExecutor,
 } from "./durable_agent_executor.js";
 export type {
+	DurableConversationReadyContext,
 	DurableExecutorOptions,
 	DurableSessionOverrides,
 	DurableSessionOverridesContext,

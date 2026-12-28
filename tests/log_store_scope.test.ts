@@ -82,7 +82,7 @@ it("never lets a per-run config override the host's selected backend", async () 
 	await store.close();
 	await expect(openRunLogStore("run")).rejects.toThrow(/storage scope is required/);
 });
-it("parses runner config objects directly and strips hostServices", () => {
+it("parses runner config objects directly and strips in-process options", () => {
 	const storage = fixtureStorage();
 	const parsed = parseRunnerConfig(
 		{
@@ -96,6 +96,7 @@ it("parses runner config objects directly and strips hostServices", () => {
 			modelRoles: { reviewer: "anthropic/sonnet" },
 			toolsets: { reading: ["read"] },
 			hostServices: { shouldNotSurvive: true },
+			ownsProcess: false,
 		},
 		"stdin",
 	);
@@ -104,6 +105,7 @@ it("parses runner config objects directly and strips hostServices", () => {
 	expect(parsed.modelRoles).toEqual({ reviewer: "anthropic/sonnet" });
 	expect(parsed.toolsets).toEqual({ reading: ["read"] });
 	expect("hostServices" in parsed).toBe(false);
+	expect("ownsProcess" in parsed).toBe(false);
 	expect(() =>
 		parseRunnerConfig(
 			{ runId: 123, chartPath: "c.ts", chartId: "c", workDir: "/", branchId: "main", storage },

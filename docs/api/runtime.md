@@ -470,6 +470,27 @@ function never has to work out which run it belongs to. Use it instead of proces
 every run and every branch of the process. Script actions and script guards run in a subprocess and cannot
 receive it.
 
+### Sharing the host's process
+
+By default the controller owns its process: it stops the run on `SIGTERM` and `SIGINT` and exits with the
+signal-derived code, and a failed run sets `process.exitCode`. A host that embeds the controller in a process it shares
+with other work (a chat session, a server) passes `ownsProcess: false`:
+
+```ts
+const controller = await createHyperchartRunnerController(
+  { runId, chartId, chartPath, workDir, branchId: "main", ownsProcess: false },
+  buildExecutor,
+);
+// from the host's own shutdown, before it closes what the executors use:
+await controller.stop();
+```
+
+The controller then installs no signal handlers and touches neither `process.exit()` nor `process.exitCode`; the outcome
+is only in `start()`'s `RunnerOutcome` and the run status. The host has to call `stop()`, or the run is left as after a
+crash. `status.json` still records the shared process's `pid`, so such a run is stopped through its host, never by
+signalling that pid. Like `hostServices`, the option is in-process only: a runner started from a config file owns its
+process.
+
 ## Guards
 
 ### `runGuard()`
