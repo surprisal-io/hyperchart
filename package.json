@@ -6,6 +6,7 @@
 	"workspaces": [
 		"packages/hyperchart",
 		"packages/pi-hyperchart",
+		"packages/pi-durable-hyperchart",
 		"packages/claude-hyperchart"
 	],
 	"pi": {
@@ -21,7 +22,7 @@
 	},
 	"scripts": {
 		"clean": "node scripts/clean-dist.mjs",
-		"build": "npm run clean && npm run build -w @surprisal/hyperchart && npm run build -w @surprisal/pi-hyperchart && npm run build -w @surprisal/claude-hyperchart",
+		"build": "npm run clean && npm run build -w @surprisal/hyperchart && npm run build -w @surprisal/pi-hyperchart && npm run build -w @surprisal/pi-durable-hyperchart && npm run build -w @surprisal/claude-hyperchart",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"test": "vitest run",
 		"test:integration": "vitest run --config vitest.integration.config.ts",

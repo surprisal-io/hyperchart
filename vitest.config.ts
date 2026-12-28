@@ -19,6 +19,10 @@ export default defineConfig({
 			{ find: /^@surprisal\/hyperchart\/internal\/core\/(.*)$/, replacement: core("core/$1.ts") },
 			{ find: /^@surprisal\/hyperchart\/internal\/utils\/(.*)$/, replacement: core("utils/$1.ts") },
 			{ find: /^@surprisal\/hyperchart$/, replacement: core("index.ts") },
+			{
+				find: /^@surprisal\/pi-durable-hyperchart$/,
+				replacement: resolve(import.meta.dirname, "packages/pi-durable-hyperchart/src/index.ts"),
+			},
 		],
 	},
 	test: {

@@ -29,9 +29,9 @@ export function buildSessionPlan(
 	definition: AgentDefinition,
 	effect: AgentEffect,
 	options: {
-		defaultModel?: string;
-		modelRoles?: Record<string, string>;
-		toolsets?: Record<string, string[]>;
+		defaultModel?: string | undefined;
+		modelRoles?: Readonly<Record<string, string>> | undefined;
+		toolsets?: Readonly<Record<string, readonly string[]>> | undefined;
 	} = {},
 ): SessionPlan {
 	const roleModel = definition.role === undefined ? undefined : options.modelRoles?.[definition.role];

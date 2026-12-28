@@ -13,6 +13,7 @@ const outputsByPackage = {
 		"packages/hyperchart/dist/projection-renderer/renderer.json",
 	],
 	"@surprisal/pi-hyperchart": ["packages/pi-hyperchart/dist/command.js"],
+	"@surprisal/pi-durable-hyperchart": ["packages/pi-durable-hyperchart/dist/index.js"],
 };
 const outputs = outputsByPackage[packageName];
 if (outputs === undefined) {
@@ -26,7 +27,7 @@ try {
 } catch {}
 
 run("npm", ["install", "--include=dev", "--ignore-scripts"], root);
-if (packageName === "@surprisal/pi-hyperchart") {
+if (packageName === "@surprisal/pi-hyperchart" || packageName === "@surprisal/pi-durable-hyperchart") {
 	run("npm", ["run", "build", "-w", "@surprisal/hyperchart"], root);
 }
 run("npm", ["run", "build", "-w", packageName], root);

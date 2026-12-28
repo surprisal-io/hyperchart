@@ -86,3 +86,36 @@ export function buildFinishSchema(effect: AgentEffect, options: { strict?: boole
 		additionalProperties: false,
 	};
 }
+
+/** Returns the payload with `finish` marked strict, or undefined when it has no such tool. */
+export function markFinishStrict(payload: unknown): unknown {
+	if (!isRecord(payload) || !Array.isArray(payload.tools)) {
+		return undefined;
+	}
+	let marked = false;
+	const tools = payload.tools.map((tool: unknown) => {
+		if (!isRecord(tool) || tool.type !== "function") {
+			return tool;
+		}
+		// Chat Completions nests the function; the Responses API keeps it flat.
+		if (isRecord(tool.function) && tool.function.name === "finish") {
+			marked = true;
+			return { ...tool, function: { ...tool.function, strict: true } };
+		}
+		if (tool.name === "finish") {
+			marked = true;
+			return { ...tool, strict: true };
+		}
+		return tool;
+	});
+	return marked ? { ...payload, tools } : undefined;
+}
+
+/** Returns the payload with sampling parameters set at top level, or undefined when not a request object. */
+export function withSamplingParams(payload: unknown, params: Readonly<Record<string, unknown>>): unknown {
+	return isRecord(payload) ? { ...payload, ...params } : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
