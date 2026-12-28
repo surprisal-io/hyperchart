@@ -12,7 +12,7 @@ import { createAgentDefaultsResolver } from "../runtime/generic/agent_definition
 import { parseSimpleFrontmatter } from "../runtime/generic/frontmatter.js";
 import { astNode, chartItems, type ProjectedChart, stateAction } from "./chart-document.js";
 import { importChartModule, installedCheckout, withPackages } from "./chart-loader.js";
-import { type CodeCollector, createCodeCollector } from "./code-sources.js";
+import { type CodeCollector, createCodeCollector, resolveRepositoryFile } from "./code-sources.js";
 import type {
 	CodeFile,
 	HyperchartExtraction,
@@ -79,21 +79,27 @@ function keyedChartFiles(files: readonly string[]): Map<string, string> {
 	return byKey;
 }
 
-function readAgents(root: string, chartDirectory: string): AgentFile[] {
+function readAgents(root: string, chartDirectory: string, listed?: ReadonlySet<string>): AgentFile[] {
 	const folder = path.posix.join(chartDirectory, "agents");
 	const directory = path.join(root, folder);
-	return (existsSync(directory) ? readdirSync(directory).sort() : [])
-		.filter((name) => name.endsWith(".md"))
-		.map((name) => {
-			const file = path.posix.join(folder, name);
-			const { frontmatter, body } = parseSimpleFrontmatter(readFileSync(path.join(root, file), "utf8"));
-			return {
-				name: typeof frontmatter.name === "string" ? frontmatter.name : name.slice(0, -".md".length),
-				file,
-				settings: frontmatter,
-				instructions: body.trim(),
-			};
+	const agents: AgentFile[] = [];
+	for (const name of existsSync(directory) ? readdirSync(directory).sort() : []) {
+		if (!name.endsWith(".md")) {
+			continue;
+		}
+		const file = resolveRepositoryFile(root, path.join(directory, name), listed);
+		if (file === undefined) {
+			continue;
+		}
+		const { frontmatter, body } = parseSimpleFrontmatter(readFileSync(path.join(root, file), "utf8"));
+		agents.push({
+			name: typeof frontmatter.name === "string" ? frontmatter.name : name.slice(0, -".md".length),
+			file,
+			settings: frontmatter,
+			instructions: body.trim(),
 		});
+	}
+	return agents;
 }
 
 function agentEntity(key: string, agent: AgentFile): ProjectionEntity {
@@ -199,7 +205,7 @@ async function extractFrom(
 	const inspections: Record<string, ProjectedChart["inspected"]> = {};
 	const states: Record<string, Record<string, StateCodeReferences>> = {};
 	for (const [fileKey, file] of charts) {
-		const agents = readAgents(root, path.posix.dirname(file));
+		const agents = readAgents(root, path.posix.dirname(file), listed);
 		entities.push(...agents.map((agent) => agentEntity(fileKey, agent)));
 		for (const chart of await readChartFile(root, fileKey, file, agents)) {
 			const items = chartItems(chart);
@@ -286,7 +292,18 @@ async function main(): Promise<void> {
 	process.stdout.write(`${JSON.stringify(extraction)}\n`, () => process.exit());
 }
 
-if (process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+function isMainModule(url: string): boolean {
+	if (process.argv[1] === undefined) {
+		return false;
+	}
+	try {
+		return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(url));
+	} catch {
+		return false;
+	}
+}
+
+if (isMainModule(import.meta.url)) {
 	// Standard output carries the document alone, whatever a chart module prints while it loads.
 	console.log = console.error;
 	console.info = console.error;

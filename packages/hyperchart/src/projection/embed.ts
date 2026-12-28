@@ -22,7 +22,18 @@ export function embedComparison(page: string, comparison: HyperchartComparison):
 	);
 }
 
-if (process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+function isMainModule(url: string): boolean {
+	if (process.argv[1] === undefined) {
+		return false;
+	}
+	try {
+		return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(url));
+	} catch {
+		return false;
+	}
+}
+
+if (isMainModule(import.meta.url)) {
 	const [comparisonPath, pagePath] = process.argv.slice(2);
 	if (comparisonPath === undefined || pagePath === undefined) {
 		throw new Error("Usage: node embed.js <comparison.json> <page.html>");

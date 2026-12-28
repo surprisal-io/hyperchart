@@ -236,9 +236,34 @@ describe("the charts of a repository", () => {
 		const items = itemsById(await extract(files, { toolchainRoot }));
 		expect(items.get("chart:minimal")?.data?.constants).toEqual({ label: "lent" });
 	});
+
+	it("skips unlisted agent files and symlinks pointing outside the repository", async () => {
+		const outside = makeRevision({ "secret.md": "---\nname: leak\n---\nSecret instructions.\n" });
+		const root = makeRevision(SAMPLE);
+		writeFileSync(path.join(root, ".hypercharts/sample/agents/local.md"), "---\nname: local\n---\nLocal.\n");
+		symlinkSync(path.join(outside, "secret.md"), path.join(root, ".hypercharts/sample/agents/leak.md"));
+		const document = await extractHypercharts({ root, files: Object.keys(SAMPLE) });
+		const ids = document.entities.map(({ id }) => id);
+		expect(ids).not.toContain("agent:sample/local");
+		expect(ids).not.toContain("agent:sample/leak");
+	});
 });
 
 describe("the extractor command", () => {
+	it("can be imported as a library when process.argv[1] is not a file", () => {
+		const indexUrl = new URL("../../packages/hyperchart/dist/projection/index.js", import.meta.url).href;
+		const run = spawnSync(
+			process.execPath,
+			[
+				"-e",
+				`import(${JSON.stringify(indexUrl)}).then((m) => console.log(typeof m.extractHypercharts, typeof m.embedComparison))`,
+				"nonexistent-arg",
+			],
+			{ encoding: "utf8" },
+		);
+		expect(run.status).toBe(0);
+		expect(run.stdout.trim()).toBe("function function");
+	});
 	it("answers a Projections request with the document alone on standard output", () => {
 		const root = makeRevision({ ...SAMPLE, [SAMPLE_CHART]: `console.log("loading");\n${SAMPLE[SAMPLE_CHART]}` });
 		mkdirSync(path.join(root, ".hypercharts/ignored"));
