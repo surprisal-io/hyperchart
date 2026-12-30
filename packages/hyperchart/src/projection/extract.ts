@@ -112,12 +112,12 @@ function agentEntity(key: string, agent: AgentFile): ProjectionEntity {
 	};
 }
 
-function codeEntity([file, { language, bytes, sha256 }]: [string, CodeFile]): ProjectionEntity {
+function codeEntity([file, { language, sha256 }]: [string, CodeFile]): ProjectionEntity {
 	return {
 		id: `script:${file}`,
 		kind: "script",
 		label: file,
-		data: { language, bytes, sha256 },
+		data: { language, sha256 },
 		evidence: [{ kind: "file", source: file }],
 	};
 }

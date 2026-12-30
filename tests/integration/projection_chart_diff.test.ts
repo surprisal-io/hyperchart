@@ -9,6 +9,7 @@ import {
 	isNodeChanged,
 	type ItemDiff,
 } from "../../packages/hyperchart/src/projection/renderer/chart-diff.js";
+import { changedLineCounts } from "../../packages/hyperchart/src/projection/renderer/CodeDiffView.js";
 import { stateCodeOf } from "../../packages/hyperchart/src/projection/renderer/code-diff.js";
 import { type ChangeStatus, itemSections } from "../../packages/hyperchart/src/projection/renderer/sections.js";
 import { summaryCounts } from "../../packages/hyperchart/src/projection/renderer/summary.js";
@@ -176,6 +177,35 @@ describe("effects on states written as before", () => {
 		]);
 		expect(chart.changeCount).toBe(1);
 		expect(chart.nodes.get("each")?.changedInside).toBe(state.startsWith("each.") ? 1 : 0);
+	});
+
+	it("ignores comment-only edits in scripts and reports only real changes when mixed", async () => {
+		const commentedOnly = await extract({
+			...sampleWith(REVIEW_SCRIPT, "const LIMIT = 3;", "// Header note\nconst LIMIT = 3; // inline"),
+			[PUBLISH_SCRIPT]: (SAMPLE[PUBLISH_SCRIPT] ?? "").replace('echo "published"', '# note\necho "published"'),
+		});
+		const noChangeChart = onlyChart(before, commentedOnly);
+		expect(noChangeChart.changeCount).toBe(0);
+		expect([...noChangeChart.nodes.values()].filter(isCodeChanged)).toEqual([]);
+		expect(noChangeChart.nodes.get("each")?.changedInside).toBe(0);
+		expect(summaryCounts(before, commentedOnly, true).find((item) => item.kind === "script")?.modified).toBeUndefined();
+
+		const mixed = await extract(
+			sampleWith(
+				REVIEW_SCRIPT,
+				"const LIMIT = 3;",
+				"// Added comment\n/* Block comment */\nconst LIMIT = 40; // inline comment",
+			),
+		);
+		const mixedChart = onlyChart(before, mixed);
+		expect(mixedChart.changeCount).toBe(1);
+		const reviewNode = mixedChart.nodes.get("review");
+		expect(reviewNode && isCodeChanged(reviewNode)).toBe(true);
+		const [codeDiff] = reviewNode?.code ?? [];
+		expect(codeDiff?.before && codeDiff?.after && changedLineCounts(codeDiff.before, codeDiff.after)).toEqual({
+			added: 1,
+			removed: 1,
+		});
 	});
 
 	it("compares a state's code with that of the file it moved to", async () => {
