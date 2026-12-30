@@ -2324,7 +2324,7 @@ function resolvePiRunnerModules(): HyperchartRunnerConfig["piModules"] {
 }
 
 async function spawnRunner(config: HyperchartRunnerConfig): Promise<number> {
-	const { hostServices: _hostServices, ...serializable } = config;
+	const { hostServices: _hostServices, startInitialBranches: _startInitialBranches, ...serializable } = config;
 	const env = { ...process.env };
 	delete env.HYPERCHART_PG_DSN;
 	const child = spawn(process.execPath, [runnerEntry], {

@@ -23,7 +23,7 @@ function runnerEntry(): string {
 
 /** Spawns the detached runner process, delivers config on stdin, and returns its pid. */
 export async function spawnDetachedRunner(config: HyperchartRunnerConfig): Promise<number> {
-	const { hostServices: _hostServices, ...serializable } = config;
+	const { hostServices: _hostServices, startInitialBranches: _startInitialBranches, ...serializable } = config;
 	const child = spawn(process.execPath, [runnerEntry()], {
 		cwd: config.workDir,
 		detached: true,

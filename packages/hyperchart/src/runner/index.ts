@@ -26,7 +26,7 @@ export {
 	rewindHyperchartRunToSeq,
 	semanticStatesForRecord,
 } from "./rewind.js";
-export type { RetryRewindReader } from "./rewind.js";
+export type { RetryRewindReader, RetryRollbackTarget } from "./rewind.js";
 export type { RunTerminalState } from "../execution/run_outcome.js";
 export type {
 	RewindMode,

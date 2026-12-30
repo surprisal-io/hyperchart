@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { start } from "../execution/execution_loop.js";
 import { BranchExecution } from "../execution/branch_execution.js";
-import { resolveRetryRollbackSeq } from "../execution/rewind.js";
+import { resolveRetryRollbackSeq, type RetryRollbackTarget } from "../execution/rewind.js";
 import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
@@ -94,9 +94,14 @@ export type RunnerCommonConfig = {
 	 * Whether `controller.start()` automatically reserves and launches the
 	 * configured `branchId` / `branchIds`. Defaults to `true`.
 	 *
-	 * Set to `false` when an embedding host wants to admit initial branches
-	 * explicitly via `controller.startBranch()` so every branch flows through
-	 * the host's unified lifecycle and failure handling.
+	 * In-process only: rejected by `parseRunnerConfig` and stripped by detached
+	 * runner spawners (just like `hostServices`). Set to `false` when an
+	 * embedding host wants to admit initial branches explicitly via
+	 * `controller.startBranch()` so every branch flows through the host's
+	 * unified lifecycle and failure handling. Hosts using
+	 * `startInitialBranches: false` must call `controller.acquireHold()` before
+	 * `controller.start()` so the controller stays open until branches are
+	 * admitted or the hold is released.
 	 */
 	startInitialBranches?: boolean;
 	/**
@@ -251,11 +256,14 @@ export interface HyperchartRunnerController {
 	/** Seal and drain the affected fork subtree, then atomically append one durable head move. */
 	moveBranch(branchId: BranchId, targetHeadSeqId: number | null): Promise<number>;
 	/**
-	 * Resolve the rollback sequence number immediately before a failed branch's retry target
+	 * Resolve the rollback head target immediately before a failed branch's retry target
 	 * using this controller's loaded chart AST and an independent read-only store handle.
-	 * Returns `null` when the branch does not exist, is empty, or does not end in `failure_intent`.
+	 *
+	 * Returns `undefined` when the branch does not exist, is empty, or does not end in `failure_intent`.
+	 * Otherwise returns `{ targetHeadSeqId }` in the exact shape accepted by `moveBranch(branchId, targetHeadSeqId)`
+	 * (`null` when the retry target is the root record).
 	 */
-	resolveRetryRollbackSeq(branchId: BranchId): Promise<number | null>;
+	resolveRetryRollbackSeq(branchId: BranchId): Promise<RetryRollbackTarget | undefined>;
 	/** Reserve, replay-gate, execute, dispose, and return this branch's outcome. A settled failure without a durable failure intent may be replay-gated and readmitted. */
 	startBranch(branchId: BranchId): Promise<RunnerBranchOutcome>;
 	/** Release an idle user-gated branch runtime without writing a new checkpoint. The branch remains replay-gated and eligible for readmission. */
@@ -342,6 +350,11 @@ export function parseRunnerConfig(value: unknown, source: string): HyperchartRun
 			`Invalid hyperchart runner config: ${source} (${error instanceof Error ? error.message : String(error)})`,
 		);
 	}
+	if (Object.hasOwn(value, "startInitialBranches") && value.startInitialBranches !== undefined) {
+		throw new Error(
+			`Invalid hyperchart runner config: ${source} (startInitialBranches is in-process only and cannot be set in a serialized runner config)`,
+		);
+	}
 	const storage = parseRunLogStorage(value.storage);
 	if (value.storage !== undefined && storage === undefined) {
 		throw new Error(
@@ -361,7 +374,6 @@ export function parseRunnerConfig(value: unknown, source: string): HyperchartRun
 		...(isRecord(value.modelRoles) ? { modelRoles: stringEntries(value.modelRoles) } : {}),
 		...(isRecord(value.toolsets) ? { toolsets: stringArrayEntries(value.toolsets) } : {}),
 		...(value.ignoreReplayWarnings === true ? { ignoreReplayWarnings: true } : {}),
-		...(typeof value.startInitialBranches === "boolean" ? { startInitialBranches: value.startInitialBranches } : {}),
 		...(storage === undefined ? {} : { storage }),
 	};
 	return hasBranchId
@@ -499,7 +511,7 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	async durableBranchIds(): Promise<readonly BranchId[]> {
 		return [...this.knownDurableBranches];
 	}
-	async resolveRetryRollbackSeq(branchId: BranchId): Promise<number | null> {
+	async resolveRetryRollbackSeq(branchId: BranchId): Promise<RetryRollbackTarget | undefined> {
 		assertRunnerBranchId(branchId);
 		const store = await openRunLogStore(this.config.runId, {
 			branchId,

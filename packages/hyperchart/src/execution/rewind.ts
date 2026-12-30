@@ -16,6 +16,14 @@ export type RewindMatch = { index: number; label: string; recordSeqId: number; t
 
 export type RetryRewindReader = Pick<RunHistoryStore, "getBranch" | "getRecord">;
 
+export type RetryRollbackTarget = Readonly<{
+	/**
+	 * Target head `seqId` to pass directly to `controller.moveBranch(branchId, targetHeadSeqId)`.
+	 * `null` when the retry target is the root record (`parentId === null`), meaning rewind before root.
+	 */
+	targetHeadSeqId: number | null;
+}>;
+
 type FailureIntentRecord = Extract<DurableLogRecord, { type: "failure_intent" }>;
 type CompleteStateActionRecord = Extract<DurableLogRecord, { type: "state_action"; kind: "complete" }>;
 
@@ -187,40 +195,42 @@ function isUnknownBranchError(error: unknown): boolean {
 }
 
 /**
- * Resolves the rollback `seqId` immediately before a failed branch's retry target.
+ * Resolves the rollback head target immediately before a failed branch's retry target,
+ * in the exact shape accepted by `controller.moveBranch(branchId, targetHeadSeqId)`.
  *
- * - Returns `null` when the branch does not exist, is empty, or does not end in
+ * - Returns `undefined` when the branch does not exist, is empty, or does not end in
  *   `failure_intent`.
  * - Resolves the retry target via {@link resolveRetryRewindSeq}: when the failed
  *   state declares a matching `retryFrom` (including `whenCodes` if set), targets
  *   the earliest `invoke` of that retry scope; otherwise targets the failed
  *   state's own `invoke` record (or the `failure_intent` itself if no contiguous
  *   `state_action` precedes it).
- * - Returns `targetRecord.parentId ?? 0` (so rewinding before the root record
- *   with `parentId === null` yields `0`).
+ * - Returns `{ targetHeadSeqId: targetRecord.parentId }` (`null` when the retry
+ *   target is the root record with `parentId === null`).
+ * - Throws if `resolveRetryRewindSeq` resolves a `seqId` whose record cannot be read.
  */
 export async function resolveRetryRollbackSeq(
 	reader: RetryRewindReader,
 	branchId: BranchId,
 	ast: ChartAst,
-): Promise<number | null> {
+): Promise<RetryRollbackTarget | undefined> {
 	let targetSeqId: number | null;
 	try {
 		targetSeqId = await resolveRetryRewindSeq(reader, branchId, ast);
 	} catch (error) {
 		if (isUnknownBranchError(error)) {
-			return null;
+			return undefined;
 		}
 		throw error;
 	}
 	if (targetSeqId === null) {
-		return null;
+		return undefined;
 	}
 	const target = await reader.getRecord(targetSeqId);
 	if (target === undefined) {
-		return null;
+		throw new Error(`Cannot find retry target seqId ${targetSeqId} in branch '${branchId}'`);
 	}
-	return target.parentId ?? 0;
+	return { targetHeadSeqId: target.parentId };
 }
 
 export async function findRewindMatch(

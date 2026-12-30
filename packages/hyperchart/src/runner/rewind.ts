@@ -8,6 +8,7 @@ export {
 	resolveRetryRewindSeq,
 	resolveRetryRollbackSeq,
 	type RetryRewindReader,
+	type RetryRollbackTarget,
 	semanticStatesForRecord,
 } from "../execution/rewind.js";
 import { collectBranches, type RunLogStore } from "../runtime/generic/log_store.js";

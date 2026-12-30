@@ -10,6 +10,7 @@ import type { ActionUID } from "../packages/hyperchart/src/core/types.js";
 import {
 	createHyperchartRunnerController,
 	findRewindMatch,
+	parseRunnerConfig,
 	resolveRetryRewindSeq,
 	resolveRetryRollbackSeq,
 	type HyperchartRunnerConfig,
@@ -302,7 +303,7 @@ describe("declarative retryFrom and to=retry rewind", () => {
 });
 
 describe("resolveRetryRollbackSeq", () => {
-	it("returns parentId of the matching retryFrom target record", async () => {
+	it("returns { targetHeadSeqId } with parentId of the matching retryFrom target record", async () => {
 		const parsed = normalizeChartConfig(experimentChart({ state: "experiment", whenCodes: ["EXPERIMENT_REJECTED"] }));
 		if (!parsed.ok) {
 			throw new Error("expected valid chart");
@@ -315,10 +316,10 @@ describe("resolveRetryRollbackSeq", () => {
 			failureIntent(114, 112, "experiment.route", { code: "EXPERIMENT_REJECTED" }),
 		]);
 
-		expect(await resolveRetryRollbackSeq(reader, "main", parsed.ast)).toBe(100);
+		expect(await resolveRetryRollbackSeq(reader, "main", parsed.ast)).toEqual({ targetHeadSeqId: 100 });
 	});
 
-	it("returns 0 when the retry target is the root record (parentId === null)", async () => {
+	it("returns { targetHeadSeqId: null } when the retry target is the root record (parentId === null)", async () => {
 		const parsed = normalizeChartConfig(experimentChart({ state: "experiment", whenCodes: ["EXPERIMENT_REJECTED"] }));
 		if (!parsed.ok) {
 			throw new Error("expected valid chart");
@@ -330,7 +331,7 @@ describe("resolveRetryRollbackSeq", () => {
 			failureIntent(114, 112, "experiment.route", { code: "EXPERIMENT_REJECTED" }),
 		]);
 
-		expect(await resolveRetryRollbackSeq(reader, "main", parsed.ast)).toBe(0);
+		expect(await resolveRetryRollbackSeq(reader, "main", parsed.ast)).toEqual({ targetHeadSeqId: null });
 	});
 
 	it("falls back to parentId of the failed state's invoke record when retryFrom does not match or is absent", async () => {
@@ -348,28 +349,30 @@ describe("resolveRetryRollbackSeq", () => {
 			failureIntent(114, 112, "experiment.route", { code: "OTHER_ERROR" }),
 		]);
 
-		expect(await resolveRetryRollbackSeq(reader, "main", withCodes.ast)).toBe(102);
-		expect(await resolveRetryRollbackSeq(reader, "main", withoutRetryFrom.ast)).toBe(102);
+		expect(await resolveRetryRollbackSeq(reader, "main", withCodes.ast)).toEqual({ targetHeadSeqId: 102 });
+		expect(await resolveRetryRollbackSeq(reader, "main", withoutRetryFrom.ast)).toEqual({ targetHeadSeqId: 102 });
 
-		// When no contiguous state_action precedes failure_intent, falls back to failure_intent.parentId ?? 0.
+		// When no contiguous state_action precedes failure_intent, falls back to failure_intent.parentId.
 		const bareFailureReader = makeReader(114, [
 			stateAction(102, null, "experiment.run", "complete"),
 			failureIntent(114, 102, "experiment.route", { code: "OTHER_ERROR" }),
 		]);
-		expect(await resolveRetryRollbackSeq(bareFailureReader, "main", withoutRetryFrom.ast)).toBe(102);
+		expect(await resolveRetryRollbackSeq(bareFailureReader, "main", withoutRetryFrom.ast)).toEqual({
+			targetHeadSeqId: 102,
+		});
 	});
 
-	it("returns null for non-failed, empty, or nonexistent branches", async () => {
+	it("returns undefined for non-failed, empty, or nonexistent branches", async () => {
 		const parsed = normalizeChartConfig(experimentChart("experiment"));
 		if (!parsed.ok) {
 			throw new Error("expected valid chart");
 		}
 
 		const emptyReader = makeReader(null, []);
-		expect(await resolveRetryRollbackSeq(emptyReader, "main", parsed.ast)).toBeNull();
+		expect(await resolveRetryRollbackSeq(emptyReader, "main", parsed.ast)).toBeUndefined();
 
 		const runningReader = makeReader(101, [stateAction(101, null, "experiment.run", "invoke")]);
-		expect(await resolveRetryRollbackSeq(runningReader, "main", parsed.ast)).toBeNull();
+		expect(await resolveRetryRollbackSeq(runningReader, "main", parsed.ast)).toBeUndefined();
 
 		const missingBranchReader: RetryRewindReader = {
 			getBranch: async (branchId) => {
@@ -377,7 +380,29 @@ describe("resolveRetryRollbackSeq", () => {
 			},
 			getRecord: async () => undefined,
 		};
-		expect(await resolveRetryRollbackSeq(missingBranchReader, "missing", parsed.ast)).toBeNull();
+		expect(await resolveRetryRollbackSeq(missingBranchReader, "missing", parsed.ast)).toBeUndefined();
+	});
+
+	it("throws when the resolved retry target record cannot be read", async () => {
+		const parsed = normalizeChartConfig(experimentChart("experiment"));
+		if (!parsed.ok) {
+			throw new Error("expected valid chart");
+		}
+		let getCount = 0;
+		const flakyReader: RetryRewindReader = {
+			getBranch: async () => ({ branchId: "main", headSeqId: 114, createdAt: 0 }),
+			getRecord: async (seqId) => {
+				getCount++;
+				// First call reads failure_intent (seq 114), second checks parent (null), third tries to load target seq 114.
+				if (seqId === 114 && getCount === 1) {
+					return failureIntent(114, null, "experiment.route");
+				}
+				return undefined;
+			},
+		};
+		await expect(resolveRetryRollbackSeq(flakyReader, "main", parsed.ast)).rejects.toThrow(
+			"Cannot find retry target seqId 114 in branch 'main'",
+		);
 	});
 
 	it("propagates real storage errors instead of swallowing them", async () => {
@@ -545,21 +570,21 @@ export async function check() {
 		if (runInvoke === undefined) {
 			throw new Error("expected experiment.run invoke record");
 		}
-		const expectedRollbackSeq = runInvoke.parentId ?? 0;
+		const expectedTarget = { targetHeadSeqId: runInvoke.parentId };
 
-		expect(await controller.resolveRetryRollbackSeq("main")).toBe(expectedRollbackSeq);
-		expect(await controller.resolveRetryRollbackSeq("nonexistent")).toBeNull();
+		expect(await controller.resolveRetryRollbackSeq("main")).toEqual(expectedTarget);
+		expect(await controller.resolveRetryRollbackSeq("nonexistent")).toBeUndefined();
 
 		hold.release();
 		const aggregate = await aggregatePromise;
 		expect(aggregate.state).toBe("failed");
 
 		// Strictly read-only: still works cleanly after the runner has closed its writer store.
-		expect(await controller.resolveRetryRollbackSeq("main")).toBe(expectedRollbackSeq);
+		expect(await controller.resolveRetryRollbackSeq("main")).toEqual(expectedTarget);
 
 		// Simulating controller restart after a crash between failure_intent and persisting halt_state:
 		// a new controller with startInitialBranches: false can explicitly startBranch("main"),
-		// immediately observes the durable failure without re-running actions, and resolves the same rollback seq.
+		// immediately observes the durable failure without re-running actions, and resolves the same rollback target.
 		const restarted = await createHyperchartRunnerController(fixture.config, () => new ControlledExecutor());
 		expect(restarted.canStartBranch("main")).toBe(true);
 		const restartedHold = restarted.acquireHold();
@@ -568,10 +593,72 @@ export async function check() {
 		expect(recoveredOutcome.outcome).toBe("failed");
 		expect(recoveredOutcome.failure?.origin).toBe("experiment.check");
 		expect(recoveredOutcome.failure?.code).toBe("EXPERIMENT_REJECTED");
-		expect(await restarted.resolveRetryRollbackSeq("main")).toBe(expectedRollbackSeq);
+		expect(await restarted.resolveRetryRollbackSeq("main")).toEqual(expectedTarget);
 
 		restartedHold.release();
 		expect((await restartedAggregate).state).toBe("failed");
+	});
+
+	it("rewinds via moveBranch(id, resolved.targetHeadSeqId) and completes on retry (including root-record failure)", async () => {
+		const chartSource = `
+import { chart, final, tsAction } from ${JSON.stringify(hyperchartUrl)};
+
+export default chart({
+	id: "root-retry-e2e",
+	initial: "work",
+	states: {
+		work: {
+			kind: "state",
+			action: tsAction("./step.mjs", "work"),
+			transitions: { DONE: "finished" },
+		},
+		finished: final(),
+	},
+});
+`;
+		const stepSource = `
+export async function work(_input, ctx) {
+	const attempt = ctx.hostServices.nextAttempt();
+	if (attempt === 1) {
+		throw new Error("transient root failure");
+	}
+	return { type: "DONE", output: { retried: true, attempt } };
+}
+`;
+		let attempts = 0;
+		const fixture = createRunnerFixture(
+			chartSource,
+			{ "step.mjs": stepSource },
+			{ chartId: "root-retry-e2e", startInitialBranches: false },
+		);
+
+		const controller = await createHyperchartRunnerController(
+			{ ...fixture.config, hostServices: { nextAttempt: () => ++attempts } },
+			() => new ControlledExecutor(),
+		);
+		const hold = controller.acquireHold();
+		const aggregatePromise = controller.start();
+
+		const firstOutcome = await controller.startBranch("main");
+		expect(firstOutcome.outcome).toBe("failed");
+		expect(firstOutcome.failure?.origin).toBe("work");
+
+		// Root state failed on first action, so the retry target is the root record (parentId === null).
+		const resolved = await controller.resolveRetryRollbackSeq("main");
+		expect(resolved).toEqual({ targetHeadSeqId: null });
+		if (resolved === undefined) {
+			throw new Error("expected retry rollback target");
+		}
+
+		// Pass resolved.targetHeadSeqId directly to moveBranch, then readmit and complete.
+		await controller.moveBranch("main", resolved.targetHeadSeqId);
+		const retryOutcome = await controller.startBranch("main");
+		expect(retryOutcome.outcome).toBe("complete");
+		expect(retryOutcome.results?.work).toEqual({ retried: true, attempt: 2 });
+		expect(await controller.resolveRetryRollbackSeq("main")).toBeUndefined();
+
+		hold.release();
+		expect((await aggregatePromise).state).toBe("failed");
 	});
 
 	it("is safe to call concurrently while a branch is actively running", async () => {
@@ -614,20 +701,20 @@ export default chart({
 			controller.resolveRetryRollbackSeq("main"),
 			controller.resolveRetryRollbackSeq("missing-branch"),
 		]);
-		expect(concurrentReads).toEqual([null, null, null]);
+		expect(concurrentReads).toEqual([undefined, undefined, undefined]);
 
 		executor.respond({ kind: "completed", event: { type: "DONE", output: { ok: true } } });
 		const outcome = await branchPromise;
 		expect(outcome.outcome).toBe("complete");
 
 		// Completed branch has no failure_intent.
-		expect(await controller.resolveRetryRollbackSeq("main")).toBeNull();
+		expect(await controller.resolveRetryRollbackSeq("main")).toBeUndefined();
 
 		hold.release();
 		expect((await aggregatePromise).state).toBe("complete");
 	});
 
-	it("completes cleanly when startInitialBranches: false has no branches started", async () => {
+	it("completes cleanly when startInitialBranches: false has no branches started and handles stop()", async () => {
 		const chartSource = `
 import { agent, chart, final } from ${JSON.stringify(hyperchartUrl)};
 
@@ -644,12 +731,42 @@ export default chart({
 	},
 });
 `;
-		const fixture = createRunnerFixture(chartSource, {}, { chartId: "empty-start-chart", startInitialBranches: false });
-		const controller = await createHyperchartRunnerController(fixture.config, () => new ControlledExecutor());
-		const hold = controller.acquireHold();
-		const aggregatePromise = controller.start();
-		hold.release();
-		const outcome = await aggregatePromise;
-		expect(outcome).toEqual({ state: "complete", branches: [] });
+		const fixture1 = createRunnerFixture(
+			chartSource,
+			{},
+			{ chartId: "empty-start-chart", startInitialBranches: false },
+		);
+		const controller1 = await createHyperchartRunnerController(fixture1.config, () => new ControlledExecutor());
+		const hold1 = controller1.acquireHold();
+		const aggregate1 = controller1.start();
+		hold1.release();
+		expect(await aggregate1).toEqual({ state: "complete", branches: [] });
+
+		const fixture2 = createRunnerFixture(
+			chartSource,
+			{},
+			{ runId: "empty-stop-run", chartId: "empty-start-chart", startInitialBranches: false },
+		);
+		const controller2 = await createHyperchartRunnerController(fixture2.config, () => new ControlledExecutor());
+		const _hold2 = controller2.acquireHold();
+		const aggregate2 = controller2.start();
+		await controller2.stop();
+		expect(await aggregate2).toEqual({ state: "stopped", branches: [] });
+	});
+
+	it("rejects startInitialBranches in parseRunnerConfig (in-process only)", () => {
+		const base = {
+			runId: "run-1",
+			branchId: "main",
+			chartPath: "/tmp/chart.ts",
+			chartId: "demo",
+			workDir: "/tmp",
+		};
+		expect(() => parseRunnerConfig({ ...base, startInitialBranches: false }, "stdin")).toThrow(
+			/startInitialBranches is in-process only/,
+		);
+		expect(() => parseRunnerConfig({ ...base, startInitialBranches: true }, "stdin")).toThrow(
+			/startInitialBranches is in-process only/,
+		);
 	});
 });
