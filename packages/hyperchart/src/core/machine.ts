@@ -3242,6 +3242,21 @@ function actorsTerminalForRun(state: MachineState): boolean {
 	return endpoints.every((actor) => actor.status === "stopped");
 }
 
+function isEventBinding(value: unknown): value is { readonly kind: "event"; readonly path?: string } {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const record = value as Record<string, unknown>;
+	if (record.kind !== "event") {
+		return false;
+	}
+	const keys = Object.keys(record);
+	if (keys.length === 1) {
+		return true;
+	}
+	return keys.length === 2 && typeof record.path === "string";
+}
+
 function resolveValueAst(
 	state: MachineState,
 	value: ValueAst,
@@ -3253,6 +3268,21 @@ function resolveValueAst(
 	}
 	if (Array.isArray(value)) {
 		return value.map((entry) => resolveValueAst(state, entry, stateId, acceptedEvent));
+	}
+	if (isEventBinding(value)) {
+		if (acceptedEvent === undefined) {
+			throw new Error(`Value in state ${stateId}: event() is only valid inside an emit() payload`);
+		}
+		if (!("output" in acceptedEvent) || acceptedEvent.output === undefined) {
+			throw new Error(`Emit in state ${stateId}: event() has no accepted output`);
+		}
+		const selected = selectPath(acceptedEvent.output, value.path);
+		if (selected === undefined) {
+			throw new Error(
+				`Emit in state ${stateId}: event(${value.path === undefined ? "" : `'${value.path}'`}) selector is missing`,
+			);
+		}
+		return selected;
 	}
 	if (isInputRef(value)) {
 		if (

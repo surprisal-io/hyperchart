@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+	agent,
 	chart,
+	emit,
+	event,
 	explainReplay,
 	final,
 	map,
@@ -8,6 +11,8 @@ import {
 	refs,
 	script,
 	type SeedEmit,
+	t,
+	z,
 } from "../packages/hyperchart/src/index.js";
 import { BranchExecution } from "../packages/hyperchart/src/execution/branch_execution.js";
 import { start } from "../packages/hyperchart/src/execution/execution_loop.js";
@@ -152,6 +157,56 @@ describe("seed emits and map progress", () => {
 			queued: 0,
 			active: 0,
 			completed: 4,
+		});
+	});
+
+	it("resolves event(path) inside emit() payloads", async () => {
+		const ast = mustParse(
+			chart({
+				kind: "chart",
+				id: "event-emit-test",
+				initial: "work",
+				states: {
+					work: {
+						kind: "state",
+						action: agent("worker", {
+							task: t`Produce envelope`,
+							reply: z.strictObject({
+								envelope: z.strictObject({
+									kind: z.string(),
+									score: z.number(),
+								}),
+							}),
+						}),
+						emit: [emit({ event: "OUTCOME", payload: event("envelope") })],
+						transitions: { ANSWERED: "done" },
+					},
+					done: final(),
+				},
+			}),
+		);
+		const store = new MemoryLogStore();
+		const execution = BranchExecution.fresh(ast, "main", store);
+		const agents = new FakeAgentExecutor({
+			work: [{ type: "ANSWERED", output: { envelope: { kind: "ok", score: 42 } } }],
+		});
+		const runtime = new ChartRuntime({
+			ast,
+			branchId: "main",
+			chartDir: process.cwd(),
+			workDir: process.cwd(),
+			logStore: store,
+			prepareStampedCommit: execution.prepareStampedCommit,
+			agentExecutor: agents,
+		});
+		await start(runtime, execution);
+		const snapshot = await store.captureSnapshot("main");
+		const records = (await store.readRecords({ snapshot })).items;
+		const emitted = records.find((r) => r.type === "emit" && r.event === "OUTCOME");
+		expect(emitted).toBeDefined();
+		expect(emitted && emitted.type === "emit" ? emitted.payload : null).toEqual({
+			kind: "ok",
+			score: 42,
 		});
 	});
 });
