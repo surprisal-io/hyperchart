@@ -128,7 +128,20 @@ describe("the code states run", () => {
 		const changed = await changesOf(REVIEW_SCRIPT, "LIMIT = 3", "LIMIT = 4");
 		expect(changed).toEqual({ [`script:${REVIEW_SCRIPT}`]: "modified" });
 		const entity = itemsById(await extract(SAMPLE)).get(`script:${REVIEW_SCRIPT}`);
-		expect(Object.keys(entity?.data ?? {})).toEqual(["language", "bytes", "sha256"]);
+		expect(Object.keys(entity?.data ?? {})).toEqual(["language", "sha256"]);
+	});
+
+	it("ignores comment-only edits in scripts and agent frontmatter", async () => {
+		expect(await changesOf(REVIEW_SCRIPT, "const LIMIT = 3;", "// Explain limit\nconst LIMIT = 3; // inline")).toEqual(
+			{},
+		);
+		expect(await changesOf(REVIEW_SCRIPT, "/** Accepts a finding that is short enough. */\n", "")).toEqual({});
+		expect(await changesOf(PUBLISH_SCRIPT, 'echo "published"', '# Publish step\necho "published" # inline')).toEqual(
+			{},
+		);
+		expect(
+			await changesOf(".hypercharts/sample/agents/writer.md", "name: writer", "# agent note\nname: writer"),
+		).toEqual({});
 	});
 
 	it("keeps the size of a file over the limit, but not its text", async () => {

@@ -3,6 +3,7 @@ import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } f
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { GuardRefAst, StateActionAst } from "../core/types.js";
+import { canonicalCodeForComparison } from "./code-comments.js";
 import type { CodeFile, CodeReference, StateCodeReferences } from "./document.js";
 
 /** A file over this is named with its size and hash, without its text. */
@@ -54,6 +55,12 @@ const SHELL_SEPARATORS = /[\s"'`;|&()<>=]+/;
 
 const SHEBANG_PROBE_BYTES = 256;
 const HASH_CHUNK_BYTES = 64 * 1024;
+/** Files up to this size are comment-stripped before hashing even when their text is omitted. */
+const MAX_COMMENT_STRIP_BYTES = 4 * MAX_CODE_FILE_BYTES;
+
+function hashCanonicalText(text: string, language: string): string {
+	return createHash("sha256").update(canonicalCodeForComparison(text, language)).digest("hex");
+}
 
 function readPrefix(file: string, maxBytes: number): string {
 	const fd = openSync(file, "r");
@@ -164,17 +171,21 @@ export function createCodeCollector(root: string, listed?: ReadonlySet<string>):
 		if (fits) {
 			const content = readFileSync(fullPath);
 			total += content.length;
+			const text = content.toString("utf8");
 			files[file] = {
 				language,
 				bytes: content.length,
-				sha256: createHash("sha256").update(content).digest("hex"),
-				text: content.toString("utf8"),
+				sha256: hashCanonicalText(text, language),
+				text,
 			};
 		} else {
 			files[file] = {
 				language,
 				bytes,
-				sha256: hashFile(fullPath),
+				sha256:
+					bytes <= MAX_COMMENT_STRIP_BYTES
+						? hashCanonicalText(readFileSync(fullPath, "utf8"), language)
+						: hashFile(fullPath),
 			};
 		}
 		return file;

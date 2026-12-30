@@ -1,5 +1,6 @@
 import manifest from "./renderer.json" with { type: "json" };
-import type { HyperchartExtraction } from "../document.js";
+import type { HyperchartExtraction, ProjectionEntity, ProjectionRelationship } from "../document.js";
+import { entityDataForComparison } from "./code-diff.js";
 import { type ChangeStatus, statusOf } from "./sections.js";
 
 interface Noun {
@@ -21,8 +22,17 @@ export interface SummaryCount {
 
 const COLLECTIONS = ["entities", "relationships"] as const;
 
-function facts(item: { from?: string; to?: string; data?: unknown }) {
-	return { from: item.from, to: item.to, data: item.data };
+function facts(
+	extraction: HyperchartExtraction | undefined,
+	collection: SummaryCount["collection"],
+	item: ProjectionEntity | ProjectionRelationship,
+) {
+	if (collection === "entities") {
+		const entity = item as ProjectionEntity;
+		return { from: undefined, to: undefined, data: entityDataForComparison(extraction, entity) };
+	}
+	const relationship = item as ProjectionRelationship;
+	return { from: relationship.from, to: relationship.to, data: relationship.data };
 }
 
 function countKind(
@@ -35,7 +45,9 @@ function countKind(
 ): SummaryCount {
 	const ofKind = (extraction: HyperchartExtraction | undefined) =>
 		new Map(
-			(extraction?.[collection] ?? []).filter((item) => item.kind === kind).map((item) => [item.id, facts(item)]),
+			(extraction?.[collection] ?? [])
+				.filter((item) => item.kind === kind)
+				.map((item) => [item.id, facts(extraction, collection, item)]),
 		);
 	const left = ofKind(before);
 	const right = ofKind(after);

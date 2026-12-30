@@ -4,6 +4,7 @@ import { type DrawLine, HighlightedLines } from "../../react/components/inspecto
 import { codeLines, MissingText } from "../../react/components/inspector/code/SourceCodeView.js";
 import type { CodeSource } from "../../react/components/inspector/code/state-code.js";
 import { FullPreDialog } from "../../react/components/inspector/ui/FullPreDialog.js";
+import { stripCodeCommentsForDiff } from "../code-comments.js";
 import { FoldedLines } from "./FoldedLines.js";
 import { SegmentedControl } from "./SegmentedControl.js";
 import { diffText, foldUnchanged, type LineKind, type PlacedLine, placed } from "./text-diff.js";
@@ -17,30 +18,34 @@ const EXTENTS = [
 
 const SIGNS: Record<LineKind, string> = { context: " ", added: "+", removed: "−" };
 
-function lineNumber(index: number | undefined): number | undefined {
-	return index === undefined ? undefined : index + 1;
+function mappedLineNumber(index: number | undefined, lineNumbers: readonly number[]): number | undefined {
+	return index === undefined ? undefined : (lineNumbers[index] ?? index + 1);
 }
 
-/** How many lines a change adds and removes. */
+/** Without the newline that ends the file, with comments stripped so comment edits never show in diffs. */
+function strippedFile(source: CodeSource) {
+	return stripCodeCommentsForDiff(codeLines(source.text ?? "").join("\n"), source.language);
+}
+
+/** How many non-comment lines a change adds and removes. */
 export function changedLineCounts(before: CodeSource, after: CodeSource): { added: number; removed: number } {
-	const lines = diffText(fileText(before), fileText(after));
+	const lines = diffText(strippedFile(before).text, strippedFile(after).text);
 	const count = (kind: LineKind) => lines.filter((line) => line.kind === kind).length;
 	return { added: count("added"), removed: count("removed") };
-}
-
-/** Without the newline that ends the file, so it reads as the plain view does. */
-function fileText({ text = "" }: CodeSource): string {
-	return codeLines(text).join("\n");
 }
 
 function DiffLines({
 	lines,
 	extent,
+	beforeNumbers,
+	afterNumbers,
 	drawBefore,
 	drawAfter,
 }: {
 	lines: PlacedLine[];
 	extent: Extent;
+	beforeNumbers: readonly number[];
+	afterNumbers: readonly number[];
 	drawBefore: DrawLine;
 	drawAfter: DrawLine;
 }) {
@@ -54,7 +59,7 @@ function DiffLines({
 	const row = (line: PlacedLine) => (
 		<CodeLine
 			key={`${line.before}:${line.after}`}
-			numbers={[lineNumber(line.before), lineNumber(line.after)]}
+			numbers={[mappedLineNumber(line.before, beforeNumbers), mappedLineNumber(line.after, afterNumbers)]}
 			lineRef={line === first ? firstChange : undefined}
 			sign={SIGNS[line.kind]}
 			className="hcp-code-line"
@@ -77,20 +82,32 @@ function DiffLines({
 	);
 }
 
-/** Two versions of a file as one highlighted diff. */
+/** Two versions of a file as one highlighted diff, with comments excluded. */
 function CodeDiffView({ before, after, extent }: { before: CodeSource; after: CodeSource; extent: Extent }) {
-	const oldText = fileText(before);
-	const newText = fileText(after);
-	const lines = useMemo(() => placed(diffText(oldText, newText)), [oldText, newText]);
+	const oldStripped = useMemo(() => strippedFile(before), [before]);
+	const newStripped = useMemo(() => strippedFile(after), [after]);
+	const lines = useMemo(
+		() => placed(diffText(oldStripped.text, newStripped.text)),
+		[oldStripped.text, newStripped.text],
+	);
 	const missing = [before, after].find(({ text }) => text === undefined);
 	if (missing !== undefined) {
 		return <MissingText source={missing} />;
 	}
 	return (
-		<HighlightedLines text={oldText} language={before.language}>
+		<HighlightedLines text={oldStripped.text} language={before.language}>
 			{(drawBefore) => (
-				<HighlightedLines text={newText} language={after.language}>
-					{(drawAfter) => <DiffLines lines={lines} extent={extent} drawBefore={drawBefore} drawAfter={drawAfter} />}
+				<HighlightedLines text={newStripped.text} language={after.language}>
+					{(drawAfter) => (
+						<DiffLines
+							lines={lines}
+							extent={extent}
+							beforeNumbers={oldStripped.lineNumbers}
+							afterNumbers={newStripped.lineNumbers}
+							drawBefore={drawBefore}
+							drawAfter={drawAfter}
+						/>
+					)}
 				</HighlightedLines>
 			)}
 		</HighlightedLines>

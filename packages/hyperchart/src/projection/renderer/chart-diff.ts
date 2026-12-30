@@ -4,7 +4,7 @@ import type {
 	HyperchartInspectTransition,
 } from "../../core/inspect_ast.js";
 import type { HyperchartExtraction, JsonRecord, ProjectionEntity } from "../document.js";
-import { type CodeDiff, diffStateCode } from "./code-diff.js";
+import { type CodeDiff, diffStateCode, entityDataForComparison } from "./code-diff.js";
 import { type ChangeStatus, statusOf } from "./sections.js";
 
 export interface ItemDiff {
@@ -74,10 +74,12 @@ function pairItems(before: Extraction, after: Extraction, kinds: readonly string
 		const current = right.get(id);
 		const oldData = old && (old.data ?? {});
 		const currentData = current && (current.data ?? {});
+		const oldComparable = old && entityDataForComparison(before, old);
+		const currentComparable = current && entityDataForComparison(after, current);
 		return {
 			id,
 			label: (current ?? old)?.label ?? id,
-			status: comparing ? statusOf(oldData, currentData) : "unchanged",
+			status: comparing ? statusOf(oldComparable, currentComparable) : "unchanged",
 			...(oldData && { before: oldData }),
 			...(currentData && { after: currentData }),
 		};

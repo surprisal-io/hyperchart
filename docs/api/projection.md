@@ -75,7 +75,7 @@ A file is kept once per revision. Only regular files inside the repository are r
 
 The published page holds these sources, so publish it only where the repository's code may be read.
 
-In the page, a state names what it runs. On **Base** and **Head** the name opens the highlighted file at the called function. On **Changes** it opens a highlighted diff, of the changes only or of the full file. A state that is written as before but runs a changed file is marked **Script changed** on its card and in the list of changes, and the document reports the file as one changed `script` item.
+In the page, a state names what it runs. On **Base** and **Head** the name opens the highlighted file at the called function. On **Changes** it opens a highlighted diff, of the changes only or of the full file. Comment-only edits in scripts and modules are ignored and never shown in diffs. A state that is written as before but runs a changed file is marked **Script changed** on its card and in the list of changes, and the document reports the file as one changed `script` item.
 
 ## Library
 
