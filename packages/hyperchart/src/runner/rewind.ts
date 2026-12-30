@@ -6,7 +6,9 @@ import { findRewindMatch, type RewindMatch } from "../execution/rewind.js";
 export {
 	findRewindMatch,
 	resolveRetryRewindSeq,
+	resolveRetryRollbackSeq,
 	type RetryRewindReader,
+	type RetryRollbackTarget,
 	semanticStatesForRecord,
 } from "../execution/rewind.js";
 import { collectBranches, type RunLogStore } from "../runtime/generic/log_store.js";

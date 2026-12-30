@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { start } from "../execution/execution_loop.js";
 import { BranchExecution } from "../execution/branch_execution.js";
+import { resolveRetryRollbackSeq, type RetryRollbackTarget } from "../execution/rewind.js";
 import { artifactSnapshotValidator } from "../execution/artifact_admission.js";
 import { parseChartModuleSync } from "../core/inspect.js";
 import type { ReplayExplanation } from "../core/replay_check.js";
@@ -89,6 +90,20 @@ export type RunnerCommonConfig = {
 	storage?: RunLogStorage;
 	/** Retry and deadline policy for delivering open user() gates to host sessions. */
 	userGateDelivery?: Partial<UserGateDeliveryPolicy>;
+	/**
+	 * Whether `controller.start()` automatically reserves and launches the
+	 * configured `branchId` / `branchIds`. Defaults to `true`.
+	 *
+	 * In-process only: rejected by `parseRunnerConfig` and stripped by detached
+	 * runner spawners (just like `hostServices`). Set to `false` when an
+	 * embedding host wants to admit initial branches explicitly via
+	 * `controller.startBranch()` so every branch flows through the host's
+	 * unified lifecycle and failure handling. Hosts using
+	 * `startInitialBranches: false` must call `controller.acquireHold()` before
+	 * `controller.start()` so the controller stays open until branches are
+	 * admitted or the hold is released.
+	 */
+	startInitialBranches?: boolean;
 	/**
 	 * Services of this run that only the host has (a query engine, a database client, per-run state), handed as `context.hostServices` to every imported
 	 * guard and imported action the runner executes. In-process only: never journaled or serialized, and absent from
@@ -240,6 +255,15 @@ export interface HyperchartRunnerController {
 	): Promise<{ branch: BranchHead; response: UserInteractionResponseCommit; participant: T }>;
 	/** Seal and drain the affected fork subtree, then atomically append one durable head move. */
 	moveBranch(branchId: BranchId, targetHeadSeqId: number | null): Promise<number>;
+	/**
+	 * Resolve the rollback head target immediately before a failed branch's retry target
+	 * using this controller's loaded chart AST and an independent read-only store handle.
+	 *
+	 * Returns `undefined` when the branch does not exist, is empty, or does not end in `failure_intent`.
+	 * Otherwise returns `{ targetHeadSeqId }` in the exact shape accepted by `moveBranch(branchId, targetHeadSeqId)`
+	 * (`null` when the retry target is the root record).
+	 */
+	resolveRetryRollbackSeq(branchId: BranchId): Promise<RetryRollbackTarget | undefined>;
 	/** Reserve, replay-gate, execute, dispose, and return this branch's outcome. A settled failure without a durable failure intent may be replay-gated and readmitted. */
 	startBranch(branchId: BranchId): Promise<RunnerBranchOutcome>;
 	/** Release an idle user-gated branch runtime without writing a new checkpoint. The branch remains replay-gated and eligible for readmission. */
@@ -324,6 +348,11 @@ export function parseRunnerConfig(value: unknown, source: string): HyperchartRun
 	} catch (error) {
 		throw new Error(
 			`Invalid hyperchart runner config: ${source} (${error instanceof Error ? error.message : String(error)})`,
+		);
+	}
+	if (Object.hasOwn(value, "startInitialBranches") && value.startInitialBranches !== undefined) {
+		throw new Error(
+			`Invalid hyperchart runner config: ${source} (startInitialBranches is in-process only and cannot be set in a serialized runner config)`,
 		);
 	}
 	const storage = parseRunLogStorage(value.storage);
@@ -481,6 +510,20 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 
 	async durableBranchIds(): Promise<readonly BranchId[]> {
 		return [...this.knownDurableBranches];
+	}
+	async resolveRetryRollbackSeq(branchId: BranchId): Promise<RetryRollbackTarget | undefined> {
+		assertRunnerBranchId(branchId);
+		const store = await openRunLogStore(this.config.runId, {
+			branchId,
+			access: "read",
+			onWarn: (message) => console.warn(message),
+			...(this.config.storage === undefined ? {} : { storage: this.config.storage }),
+		});
+		try {
+			return await resolveRetryRollbackSeq(store, branchId, this.ast);
+		} finally {
+			await store.close();
+		}
 	}
 	get liveBranchIds(): readonly BranchId[] {
 		return [...this.live.keys()];
@@ -1134,6 +1177,9 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 			// Dynamic admissions may reserve immediately after start(), but cannot
 			// inspect or execute their branch until every initial replay has gated.
 			this.initialReplayBarrier.resolve();
+			if (entries.length === 0) {
+				this.finishIfDrained();
+			}
 		}
 	}
 
@@ -1630,18 +1676,24 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 	}
 
 	private finishIfDrained(): void {
-		if (this.phase !== "accepting" || this.live.size > 0 || this.holdCount > 0 || this.movingBranches.size > 0) {
+		if (
+			!this.started ||
+			this.phase !== "accepting" ||
+			this.live.size > 0 ||
+			this.holdCount > 0 ||
+			this.movingBranches.size > 0
+		) {
 			return;
 		}
 		const representative = this.outcomes.at(-1);
-		if (representative === undefined) {
+		if (representative === undefined && this.initialBranchIds.length > 0) {
 			return;
 		}
 		this.phase = "closing";
 		void this.finishAggregate(representative);
 	}
 
-	private async finishAggregate(finalOutcome: RunnerBranchOutcome): Promise<void> {
+	private async finishAggregate(finalOutcome?: RunnerBranchOutcome): Promise<void> {
 		if (this.stopping) {
 			return;
 		}
@@ -1655,16 +1707,19 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 		let state = terminalState;
 		this.stopOperationalResources();
 		try {
-			const renderNotification = this.notificationRenderers.get(representative.branchId);
+			const renderNotification =
+				representative === undefined ? undefined : this.notificationRenderers.get(representative.branchId);
 			const terminalNotification =
-				renderNotification === undefined
-					? defaultFailedTerminalNotificationPayload({
-							runId: this.config.runId,
-							branchId: representative.branchId,
-							chartId: this.ast.id,
-							error: representative.error ?? "branch runtime failed",
-						})
-					: renderNotification(terminalState, error);
+				renderNotification !== undefined
+					? renderNotification(terminalState, error)
+					: representative === undefined
+						? undefined
+						: defaultFailedTerminalNotificationPayload({
+								runId: this.config.runId,
+								branchId: representative.branchId,
+								chartId: this.ast.id,
+								error: representative.error ?? "branch runtime failed",
+							});
 			await this.rootStore.patchRunStatus({
 				chartId: this.ast.id,
 				state: terminalState,
@@ -1673,14 +1728,14 @@ class HyperchartRunnerControllerImpl implements HyperchartRunnerController {
 				heartbeatAt: Date.now(),
 				exitCode: terminalState === "failed" ? 1 : 0,
 				error,
-				terminalNotification,
+				...(terminalNotification === undefined ? {} : { terminalNotification }),
 			});
 			this.events.broadcast({ kind: "terminal", runId: this.config.runId });
 		} catch (terminalError) {
 			const message = terminalError instanceof Error ? terminalError.message : String(terminalError);
 			const fallbackNotification = defaultFailedTerminalNotificationPayload({
 				runId: this.config.runId,
-				branchId: representative.branchId,
+				branchId: representative?.branchId ?? this.rootStore.branchId,
 				chartId: this.ast.id,
 				error: message,
 			});
@@ -1986,7 +2041,8 @@ async function prepareRunnerController(
 	config: HyperchartRunnerConfig & { runDir: string },
 	buildExecutor: ExecutorFactory,
 ): Promise<HyperchartRunnerController> {
-	const initialBranchIds = runnerBranchIds(config);
+	const configuredBranchIds = runnerBranchIds(config);
+	const initialBranchIds = config.startInitialBranches === false ? [] : configuredBranchIds;
 	const attemptId = config.attemptId ?? randomUUID();
 	const agentDefaults: RunAgentDefaults | undefined =
 		config.defaultModel !== undefined || config.modelRoles !== undefined || config.toolsets !== undefined
@@ -2017,7 +2073,7 @@ async function prepareRunnerController(
 			throw new Error(parsed.diagnostics.map((diagnostic) => diagnostic.message).join("\n"));
 		}
 		const rootStore = await openRunLogStore(config.runId, {
-			...(initialBranchIds[0] === undefined ? {} : { branchId: initialBranchIds[0] }),
+			...(configuredBranchIds[0] === undefined ? {} : { branchId: configuredBranchIds[0] }),
 			onWarn: (message) => console.warn(message),
 			access: "writer",
 			...(config.storage === undefined ? {} : { storage: config.storage }),
@@ -2044,7 +2100,7 @@ async function prepareRunnerController(
 		const message = error instanceof Error ? error.message : String(error);
 		const terminalNotification = defaultFailedTerminalNotificationPayload({
 			runId: config.runId,
-			branchId: initialBranchIds[0]!,
+			branchId: configuredBranchIds[0]!,
 			chartId: config.chartId,
 			error: message,
 		});
