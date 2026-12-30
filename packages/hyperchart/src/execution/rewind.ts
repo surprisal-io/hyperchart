@@ -182,6 +182,47 @@ export async function resolveRetryRewindSeq(
 	return resolveSameStateInvokeSeq(reader, head);
 }
 
+function isUnknownBranchError(error: unknown): boolean {
+	return error instanceof Error && error.message.startsWith("Unknown Hyperchart branch '");
+}
+
+/**
+ * Resolves the rollback `seqId` immediately before a failed branch's retry target.
+ *
+ * - Returns `null` when the branch does not exist, is empty, or does not end in
+ *   `failure_intent`.
+ * - Resolves the retry target via {@link resolveRetryRewindSeq}: when the failed
+ *   state declares a matching `retryFrom` (including `whenCodes` if set), targets
+ *   the earliest `invoke` of that retry scope; otherwise targets the failed
+ *   state's own `invoke` record (or the `failure_intent` itself if no contiguous
+ *   `state_action` precedes it).
+ * - Returns `targetRecord.parentId ?? 0` (so rewinding before the root record
+ *   with `parentId === null` yields `0`).
+ */
+export async function resolveRetryRollbackSeq(
+	reader: RetryRewindReader,
+	branchId: BranchId,
+	ast: ChartAst,
+): Promise<number | null> {
+	let targetSeqId: number | null;
+	try {
+		targetSeqId = await resolveRetryRewindSeq(reader, branchId, ast);
+	} catch (error) {
+		if (isUnknownBranchError(error)) {
+			return null;
+		}
+		throw error;
+	}
+	if (targetSeqId === null) {
+		return null;
+	}
+	const target = await reader.getRecord(targetSeqId);
+	if (target === undefined) {
+		return null;
+	}
+	return target.parentId ?? 0;
+}
+
 export async function findRewindMatch(
 	reader: RunHistoryStore,
 	opts: RewindSelector,

@@ -21,6 +21,7 @@ export {
 	findRewindMatch,
 	planHyperchartRunRewindToSeq,
 	resolveRetryRewindSeq,
+	resolveRetryRollbackSeq,
 	rewindHyperchartRun,
 	rewindHyperchartRunToSeq,
 	semanticStatesForRecord,
